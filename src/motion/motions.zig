@@ -38,6 +38,8 @@ pub const Ease = motion.Ease;
 pub const Curve = curve_mod.Curve;
 
 const none = std.math.maxInt(u32);
+/// `General.callback` of a slot without callbacks.
+const no_callbacks = std.math.maxInt(u8);
 
 pub const Handle = extern struct {
     index: u32,
@@ -56,9 +58,10 @@ pub const Kind = enum(u8) {
     /// A rotation (`Quat`): the four lanes run on the shorter way round and `get(Quat, h)` normalises them, as
     /// LitMotion's `Quaternion.LerpUnclamped` does. Tweens only.
     quat,
-    /// Double precision: the value runs in f64 (`get(f64, h)`); `Reading.lanes[0]` holds it rounded to f32.
+    /// Double precision: `from + (to - from) * progress` in f64 (`get(f64, h)`), where the progress (the eased time) is an
+    /// f32, as in LitMotion. `Reading.lanes[0]` holds the value rounded to f32.
     f64,
-    /// A 64-bit integer, run in f64 and rounded (`get(i64, h)`): exact up to 2^53.
+    /// A 64-bit integer, run like `f64` and rounded (`get(i64, h)`): exact up to 2^53.
     i64,
 };
 pub const Shape = enum(u8) { tween, punch, shake, ring };
@@ -136,13 +139,16 @@ pub const Options = struct {
     decay: f32 = 0.12,
     /// Shake noise seed; 0 draws one from the bank's `Rng` when the motion starts.
     seed: u64 = 0,
-    /// Called at the end of the `step` in which the motion completed (or the next `step` after `complete`, or after a
-    /// `seek` to the end). Callbacks run after every motion has advanced, in the order of their events; they may start,
-    /// cancel and complete motions. A motion with any callback takes an entry of `Config.callback_capacity`.
+    /// Called at the end of the `step` in which the motion completed. After a `complete` or a `seek` to the end between
+    /// steps, it is called at the start of the next `step`, before anything advances, while the motion still reads its
+    /// end value. Callbacks run after every motion has advanced, in the order of their events; they may start, cancel,
+    /// complete, seek and read motions, but must not call `step` or `deinit` of the bank (a debug assert checks). A
+    /// motion with any callback takes an entry of `Config.callback_capacity` and a general slot.
     on_complete: ?Callback = null,
     /// Called for every `loop` event; setting it also queues the polled `loop` events (`loop_events`).
     on_loop: ?Callback = null,
-    /// Called at the end of the next `step` after the motion was cancelled.
+    /// Called at the start of the next `step` after the motion was cancelled between steps, or at the end of the `step`
+    /// whose callbacks cancelled it. The handle is already stale.
     on_cancel: ?Callback = null,
 
     fn hasCallbacks(o: Options) bool {
@@ -257,15 +263,16 @@ pub const Config = struct {
     capacity: u32 = 256,
     /// Slots for sequences and for the motions that take the general path: the items of a sequence, punches, rings,
     /// shakes, tweens on a `Curve`, tweens with a duration of zero, `flip` loops, a delay on every loop, the `f64` and
-    /// `i64` kinds, and a tween that was paused or given a speed. A plain tween (a root tween without any of those) does
-    /// not take one. A general slot costs 103 bytes, a plain one about 180. `null` means a quarter of `capacity`, rounded
+    /// `i64` kinds, motions with callbacks, and a tween that was paused or given a speed. A plain tween (a root tween
+    /// without any of those) does not take one. A general slot costs 104 bytes, a plain one about 180. `null` means a quarter of `capacity`, rounded
     /// up. A larger value counts as `capacity`. When this pool is full, starting any of those returns
     /// `error.CapacityExceeded` even if `capacity` has room, so raise it for a bank that runs many sequences.
     general_capacity: ?u32 = null,
     /// Pending events that fit before new ones are dropped.
     event_capacity: u32 = 64,
-    /// Motions with callbacks (`Options.on_complete`, `on_loop`, `on_cancel`) that can run at once. A start with
-    /// callbacks when every entry is taken is `error.CapacityExceeded`.
+    /// Motions with callbacks (`Options.on_complete`, `on_loop`, `on_cancel`) that can run at once, at most 255 (a larger
+    /// value counts as 255). A start with callbacks when every entry is taken is `error.CapacityExceeded`. A motion with
+    /// callbacks takes a general slot too.
     callback_capacity: u32 = 16,
     /// Seeds the bank's `Rng` (shake seeds drawn when `Options.seed` is 0).
     seed: u64 = 1,
@@ -462,7 +469,7 @@ const Columns = struct {
 
     comptime {
         std.debug.assert(slot_bytes == 175);
-        std.debug.assert(general_slot_bytes == 103);
+        std.debug.assert(general_slot_bytes == 104);
     }
 
     fn take(comptime S: type, off: *usize, n: usize, base: ?[*]u8, comptime line: bool) S {
@@ -526,6 +533,7 @@ const Columns = struct {
         x.every_loop[g] = false;
         x.paused[g] = false;
         x.speed[g] = 1;
+        x.callback[g] = no_callbacks;
         x.frequency[g] = 0;
         x.damping[g] = 0;
         x.parent[g] = none;
@@ -608,6 +616,9 @@ const General = struct {
     paused: []bool,
     /// Roots: the factor on the clock's dt (`setSpeed`); below zero plays backwards.
     speed: []f32,
+    /// Roots: the entry of `Motions.callbacks`, `no_callbacks` for none. It stays set while the motion's last callback
+    /// waits to run, so a finished slot is not freed under it.
+    callback: []u8,
     frequency: []f32,
     /// Punch and shake: `Options.damping`. Ring: `Options.decay`.
     damping: []f32,
@@ -771,9 +782,11 @@ inline fn punchAt(c: *const Columns, g: usize, t: f32) f32 {
     return dmath.sin(std.math.tau * c.g.frequency[g] * t) * envelope(t, c.g.damping[g]);
 }
 
-/// The weight of a ring at `time` seconds into the loop.
-inline fn ringAt(c: *const Columns, g: usize, time: f64) f32 {
-    return motion.wobble(@floatCast(time), c.g.frequency[g], c.g.damping[g]);
+/// The weight of a ring in pass `p`: `wobble` at `p.time` seconds into the loop, and 0 once the pass is finished, so a
+/// ring ends at rest whatever its frequency (as a punch and a shake do by their fade).
+inline fn ringAt(c: *const Columns, g: usize, p: Pass) f32 {
+    if (p.finished) return 0;
+    return motion.wobble(@floatCast(p.time), c.g.frequency[g], c.g.damping[g]);
 }
 
 /// The ease progress of a tween in pass `p`, flipped on a flip loop's odd loops, plus the loop index of an incremental one.
@@ -807,7 +820,7 @@ fn evalWide64(noalias c: *const Columns, i: usize, g: usize, p: Pass) void {
     const v = if (!p.started) from else switch (c.g.shape[g]) {
         .tween => from + delta * @as(f64, tweenAt(c, i, g, p)),
         .punch => from + delta * @as(f64, punchAt(c, g, @floatCast(p.t))),
-        .ring => from + delta * @as(f64, ringAt(c, g, p.time)),
+        .ring => from + delta * @as(f64, ringAt(c, g, p)),
         .shake => blk: {
             const sample: u64 = @intFromFloat(@min(@floor(p.time * @as(f64, c.g.frequency[g])), 1e18));
             var rng = Rng.init(c.g.seed[g] ^ (sample *% 0x9e3779b97f4a7c15));
@@ -836,7 +849,7 @@ inline fn evalLanes(comptime lanes: usize, noalias c: *const Columns, i: usize, 
             inline for (0..lanes) |l| c.value[l][i] = c.from[l][i] + c.delta[l][i] * w;
         },
         .ring => {
-            const w = ringAt(c, g, p.time);
+            const w = ringAt(c, g, p);
             inline for (0..lanes) |l| c.value[l][i] = c.from[l][i] + c.delta[l][i] * w;
         },
         .shake => {
@@ -1070,6 +1083,10 @@ pub const Motions = struct {
     due: []Due,
     due_head: u32 = 0,
     due_len: u32 = 0,
+    /// Callbacks that did not fit in `due`. Always 0: the bound above holds by construction; counted, never overwritten.
+    callbacks_dropped: u64 = 0,
+    /// Set while callbacks run: `step` and `deinit` must not be called from a callback.
+    in_callbacks: bool = false,
     rng: Rng,
     /// Set by the first `hold`: the address the bank has been used at. Owners that keep a pointer to the bank (the UI
     /// binding) need it not to move; a later `hold` on a moved bank asserts.
@@ -1088,10 +1105,10 @@ pub const Motions = struct {
         @memset(bits, 0);
         const events = try gpa.alloc(Event, config.event_capacity);
         errdefer gpa.free(events);
-        const callbacks = try gpa.alloc(CallbackEntry, config.callback_capacity);
+        const callbacks = try gpa.alloc(CallbackEntry, @min(config.callback_capacity, no_callbacks));
         errdefer gpa.free(callbacks);
         @memset(callbacks, .{});
-        const due = try gpa.alloc(Due, 2 * @as(usize, config.callback_capacity));
+        const due = try gpa.alloc(Due, 2 * callbacks.len);
         const col = Columns.carve(n, gn, mem.ptr).cols;
         @memset(col.generation, 1);
         for (0..n) |i| col.reset(i);
@@ -1103,6 +1120,7 @@ pub const Motions = struct {
     }
 
     pub fn deinit(m: *Motions, gpa: std.mem.Allocator) void {
+        std.debug.assert(!m.in_callbacks); // not from a callback
         gpa.free(m.mem);
         gpa.free(m.free);
         gpa.free(m.bits);
@@ -1523,6 +1541,9 @@ pub const Motions = struct {
     /// walked in index order, so events and frees come out in slot order. A general root reads and writes only its own
     /// tree and a plain tween only itself, so doing the plain ones first changes no value.
     pub fn step(m: *Motions, dt_game: f32, dt_real: f32) u32 {
+        std.debug.assert(!m.in_callbacks); // not from a callback
+        // Callbacks of events raised since the last step (`complete`, `cancel`, `seek`), while their slots are readable.
+        if (m.due_len != 0) m.runCallbacks();
         const game = sanitize(dt_game);
         const real = sanitize(dt_real);
         var running = m.stepPlain(game, real);
@@ -1567,6 +1588,7 @@ pub const Motions = struct {
 
     /// `step` one slot at a time, the reference of the vector path (tests only).
     fn stepScalar(m: *Motions, dt_game: f32, dt_real: f32) u32 {
+        if (m.due_len != 0) m.runCallbacks();
         const game = sanitize(dt_game);
         const real = sanitize(dt_real);
         var running: u32 = 0;
@@ -1652,8 +1674,9 @@ pub const Motions = struct {
         if (w.paused[g]) return 1;
         const factor = w.speed[g];
         // A factor of 1 leaves the dt as it is, bit for bit.
-        const el = w.elapsed[n] + (if (fl.real_clock) real else game) * factor;
-        if (factor < 0 and !(el > 0)) {
+        const dt = if (fl.real_clock) real else game;
+        const el = w.elapsed[n] + dt * factor;
+        if (factor < 0 and dt > 0 and !(el > 0)) {
             // Played backwards to its start: it ends there.
             m.finishAt(i, 0);
             return 0;
@@ -1949,7 +1972,7 @@ pub const Motions = struct {
     /// A root tween without a curve, with a duration above zero, a restart, yoyo or incremental loop, a delay only before
     /// the first loop and f32 lanes: the only motion that runs among the packed tweens and needs no general slot.
     fn plainTween(spec: Spec) bool {
-        return fastSpec(spec) and spec.opt.duration > 0;
+        return fastSpec(spec) and spec.opt.duration > 0 and !spec.opt.hasCallbacks();
     }
 
     /// `plainTween` whatever the duration: a root of this spec evaluates with `evalFast`.
@@ -1985,13 +2008,19 @@ pub const Motions = struct {
     /// Frees finished motions nobody has stepped past yet, to make room. Held ones stay.
     fn reap(m: *Motions) void {
         const c = &m.col;
-        for (c.flags[0..m.high], 0..) |fl, n| if (fl.state == .done and c.parentOf(n) == none and c.holds[n] == 0) m.release(@intCast(n));
+        for (c.flags[0..m.high], 0..) |fl, n| if (fl.state == .done and c.parentOf(n) == none and c.holds[n] == 0 and !m.callbackPending(n)) m.release(@intCast(n));
+    }
+
+    /// Whether finished slot `n` still waits for its last callback (a start from a callback must not free it first).
+    fn callbackPending(m: *const Motions, n: usize) bool {
+        const g = m.col.gen_of[n];
+        return g != none and m.col.g.callback[g] != no_callbacks;
     }
 
     /// `reap` for the finished roots that hold a general slot.
     fn reapGeneral(m: *Motions) void {
         const c = &m.col;
-        for (c.flags[0..m.high], 0..) |fl, n| if (fl.state == .done and c.gen_of[n] != none and c.parentOf(n) == none and c.holds[n] == 0) m.release(@intCast(n));
+        for (c.flags[0..m.high], 0..) |fl, n| if (fl.state == .done and c.gen_of[n] != none and c.parentOf(n) == none and c.holds[n] == 0 and !m.callbackPending(n)) m.release(@intCast(n));
     }
 
     fn arm(m: *Motions, s: Slots, spec: Spec, is_seq: bool, item: bool) void {
@@ -2059,7 +2088,7 @@ pub const Motions = struct {
         c.ease[i] = o.ease;
         c.user[i] = o.user;
         // A plain tween (`plainTween`) has no general slot; every other motion has one.
-        std.debug.assert((s.g == none) == (fast and o.duration > 0));
+        std.debug.assert((s.g == none) == (fast and o.duration > 0 and !o.hasCallbacks()));
         if (s.g != none) {
             const g = s.g;
             c.resetGeneral(g);
@@ -2074,10 +2103,10 @@ pub const Motions = struct {
             x.damping[g] = if (spec.shape == .ring) o.decay else o.damping;
             x.seed[g] = if (spec.shape == .shake) (if (o.seed != 0) o.seed else m.rng.next()) else 0;
         }
-        if (o.hasCallbacks()) m.takeCallbacks(i, o);
+        if (o.hasCallbacks()) m.takeCallbacks(i, s.g, o);
         if (!is_seq) _ = evalAt(&m.col, i, 0, false, 0);
         // A zero-length tween has no pass to vectorize (`passOf`): it steps as a general root and ends on its first step.
-        if (fast and o.duration > 0) m.denseInsert(i) else if (!item) m.setBit(gen_set, i);
+        if (s.g == none) m.denseInsert(i) else if (!item) m.setBit(gen_set, i);
     }
 
     fn handleOf(m: *const Motions, i: u32) Handle {
@@ -2135,25 +2164,34 @@ pub const Motions = struct {
 
     // ---- callbacks -----------------------------------------------------------------------------------------------
 
-    /// The callback entry of slot `i`, if it has one that is not closing.
+    /// The callback entry of slot `i`, if it has one that is not closing: one look-up through its general slot.
     fn callbackEntry(m: *const Motions, i: u32) ?u32 {
-        if (m.callbacks_used == 0) return null;
-        const gen = m.col.generation[i];
-        for (m.callbacks, 0..) |e, n| if (e.slot == i and e.generation == gen and !e.closing) return @intCast(n);
-        return null;
+        const g = m.col.gen_of[i];
+        if (g == none) return null;
+        const n = m.col.g.callback[g];
+        if (n == no_callbacks or m.callbacks[n].closing) return null;
+        return n;
     }
 
-    /// Takes a free entry for slot `i` (`start` checked there is one).
-    fn takeCallbacks(m: *Motions, i: u32, o: Options) void {
-        for (m.callbacks) |*e| if (e.slot == none) {
+    /// Takes a free entry for slot `i`, whose general slot is `g` (`start` checked there is one).
+    fn takeCallbacks(m: *Motions, i: u32, g: u32, o: Options) void {
+        for (m.callbacks, 0..) |*e, n| if (e.slot == none) {
             e.* = .{ .slot = i, .generation = m.col.generation[i], .on_complete = o.on_complete, .on_loop = o.on_loop, .on_cancel = o.on_cancel };
+            m.col.g.callback[g] = @intCast(n);
             m.callbacks_used += 1;
             return;
         };
         unreachable;
     }
 
+    /// Frees entry `n`, and the mark on its motion's general slot if the motion still has it.
     fn freeCallbacks(m: *Motions, n: u32) void {
+        const e = m.callbacks[n];
+        const c = &m.col;
+        if (c.flags[e.slot].state != .free and c.generation[e.slot] == e.generation) {
+            const g = c.gen_of[e.slot];
+            if (g != none and c.g.callback[g] == n) c.g.callback[g] = no_callbacks;
+        }
         m.callbacks[n] = .{};
         m.callbacks_used -= 1;
     }
@@ -2172,9 +2210,14 @@ pub const Motions = struct {
             if (last) m.freeCallbacks(n);
             return;
         };
-        if (last) e.closing = true;
-        // At most one loop event per entry from a step plus one last event per entry (see `due`).
+        // At most one loop event per entry from a step plus one last event per entry (see `due`), so it always fits.
         std.debug.assert(m.due_len < m.due.len);
+        if (m.due_len == m.due.len) {
+            m.callbacks_dropped += 1;
+            if (last) m.freeCallbacks(n);
+            return;
+        }
+        if (last) e.closing = true;
         const tail = (m.due_head + m.due_len) % @as(u32, @intCast(m.due.len));
         m.due[tail] = .{ .callback = cb, .event = event, .entry = if (last) n else none };
         m.due_len += 1;
@@ -2182,6 +2225,8 @@ pub const Motions = struct {
 
     /// Runs the queued callbacks, oldest first, the ones they queue included.
     fn runCallbacks(m: *Motions) void {
+        m.in_callbacks = true;
+        defer m.in_callbacks = false;
         while (m.due_len != 0) {
             const d = m.due[m.due_head];
             m.due_head = (m.due_head + 1) % @as(u32, @intCast(m.due.len));

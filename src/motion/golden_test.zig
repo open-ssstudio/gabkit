@@ -134,7 +134,7 @@ test "mixed scenario hash, scalar specs with zero extra lanes" {
 
 /// The mixed scenario with what 0.3.0 added: flip loops, a delay on every loop, rings, rotations, f64 and i64, endless
 /// items, gaps, pause, seek, speed and reverse. Recorded on their first implementation.
-const expected_hash_030: u64 = 0x2e4cbc5e961a66b;
+const expected_hash_030: u64 = 0xe344a0d38c93543;
 
 test "mixed scenario hash with pause, seek, speed, reverse and the 0.3.0 kinds and loops" {
     try std.testing.expectEqual(expected_hash_030, try scenarioHash(true, true));

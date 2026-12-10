@@ -229,6 +229,14 @@ test "speed scales the dt, and a negative speed plays backwards to the start, wi
     try testing.expectEqual(@as(?f32, 0), b.get(f32, h));
     try testing.expectEqual(m.EventKind.completed, b.pollEvent().?.kind);
     try testing.expectError(error.InvalidArgument, b.setSpeed(ref, std.math.inf(f32)));
+    // Backwards at time zero, a step of no time leaves it running; the next real step ends it.
+    const z = try b.start(Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    try b.setSpeed(z, -1);
+    step(&b, 0);
+    try testing.expect(b.isActive(z));
+    step(&b, 0.1);
+    try testing.expect(!b.isActive(z));
+    try testing.expectEqual(m.EventKind.completed, b.pollEvent().?.kind);
     // Speed 1 on a plain tween changes nothing.
     try r.setSpeed(ref, 1);
     try testing.expectEqual(@as(u32, 0), r.generalUsed());
@@ -243,6 +251,8 @@ test "speed scales the dt, and a negative speed plays backwards to the start, wi
     try b.setSpeed(l, 1);
     step(&b, 1);
     try testing.expectEqual(m.EventKind.loop, b.pollEvent().?.kind);
+    _ = b.cancel(l);
+    while (b.pollEvent()) |_| {}
 
     // A sequence played backwards ends with every item on its start.
     const seq = try b.sequence(.{});
@@ -254,6 +264,28 @@ test "speed scales the dt, and a negative speed plays backwards to the start, wi
     try testing.expect(!b.isActive(seq));
     try testing.expectEqual(@as(?f32, 3), b.get(f32, a));
     try testing.expectEqual(@as(?f32, 5), b.get(f32, c));
+    while (b.pollEvent()) |_| {}
+
+    // A looping sequence played backwards goes back through its loops, with no loop events, and ends on its start.
+    const looped = try b.sequence(.{ .loops = .{ .count = 3 }, .loop_events = true });
+    const x = try b.append(looped, Spec.tween(f32, 0, 1, .{ .duration = 1 }));
+    const y = try b.append(looped, Spec.tween(f32, 10, 20, .{ .duration = 1 }));
+    try b.seek(looped, 5.5); // loop 2, half way through y
+    try near(15, b.get(f32, y));
+    try b.setSpeed(looped, -1);
+    step(&b, 1); // 4.5: loop 2, half way through x
+    try near(0.5, b.get(f32, x));
+    try testing.expectEqual(@as(?u32, 2), b.completedLoops(looped));
+    step(&b, 2); // 2.5: loop 1
+    try near(0.5, b.get(f32, x));
+    try testing.expectEqual(@as(?u32, 1), b.completedLoops(looped));
+    try testing.expectEqual(@as(u32, 0), b.pendingEvents());
+    step(&b, 3);
+    try testing.expect(!b.isActive(looped));
+    try testing.expectEqual(@as(?f32, 0), b.get(f32, x));
+    try testing.expectEqual(@as(?f32, 10), b.get(f32, y));
+    try testing.expectEqual(m.EventKind.completed, b.pollEvent().?.kind);
+    try testing.expectEqual(@as(?m.Event, null), b.pollEvent());
 }
 
 test "a rotation runs the shorter way round and reads normalised" {
@@ -331,6 +363,15 @@ test "a ring is the motion standard's formula, bit for bit, and lands on its ori
     try testing.expectEqual(@as(?f32, 1), b.get(f32, h));
     try testing.expectEqual(@as(f32, 1), b.endLanes(h).?[0]);
     try testing.expectError(error.InvalidArgument, b.start(Spec.ring(f32, 0, 1, .{ .decay = 0 })));
+    // A frequency that does not fit a whole number of swings in the duration still ends at rest, in f32 and in f64.
+    const odd = try b.start(Spec.ring(f32, 2, 0.5, .{ .duration = 0.55, .frequency = 2.3, .decay = 0.4 }));
+    const wide = try b.start(Spec.ring(f64, 1e12, 3, .{ .duration = 0.55, .frequency = 2.3, .decay = 0.4, .loops = .{ .count = 2 } }));
+    step(&b, 0.5);
+    try testing.expect(b.get(f32, odd).? != 2);
+    step(&b, 0.5);
+    try testing.expectEqual(@as(?f32, 2), b.get(f32, odd));
+    step(&b, 0.25);
+    try testing.expectEqual(@as(?f64, 1e12), b.get(f64, wide));
 }
 
 const Log = struct {
@@ -409,6 +450,73 @@ test "a callback may cancel another motion; its own callback runs in the same di
     // Items take their events from the sequence.
     const seq = try b.sequence(.{ .on_complete = cb });
     try testing.expectError(error.InvalidArgument, b.append(seq, Spec.tween(f32, 0, 1, .{ .on_complete = cb })));
+}
+
+/// Reads the value of the event's own motion, and starts one more motion with callbacks from the first call.
+const Reader = struct {
+    bank: *Motions,
+    values: [8]?f32 = @splat(null),
+    n: usize = 0,
+    spawn: bool = false,
+    spawned: Handle = Handle.invalid,
+    spawn_error: ?m.Error = null,
+
+    fn read(ctx: ?*anyopaque, e: m.Event) void {
+        const r: *Reader = @ptrCast(@alignCast(ctx.?));
+        r.values[r.n] = r.bank.get(f32, e.handle);
+        r.n += 1;
+        if (r.spawn) {
+            r.spawn = false;
+            r.spawned = r.bank.start(Spec.tween(f32, 0, 1, .{ .duration = 0.1, .on_complete = .{ .function = read, .context = r } })) catch |err| blk: {
+                r.spawn_error = err;
+                break :blk Handle.invalid;
+            };
+        }
+    }
+
+    fn callback(r: *Reader) m.Callback {
+        return .{ .function = read, .context = r };
+    }
+};
+
+test "on_complete after a complete between steps reads the end value" {
+    var b = try bank(8);
+    defer b.deinit(testing.allocator);
+    var r: Reader = .{ .bank = &b };
+    const h = try b.start(Spec.tween(f32, 0, 7, .{ .duration = 5, .on_complete = r.callback() }));
+    step(&b, 1);
+    try testing.expect(b.complete(h));
+    step(&b, 1);
+    try testing.expectEqual(@as(usize, 1), r.n);
+    try testing.expectEqual(@as(?f32, 7), r.values[0]);
+    try testing.expectEqual(@as(?f32, null), b.get(f32, h));
+}
+
+test "a callback may start a motion with callbacks; a start that needs room does not free a slot whose callback waits" {
+    var b = try Motions.init(testing.allocator, .{ .capacity = 2, .general_capacity = 2, .callback_capacity = 4 });
+    defer b.deinit(testing.allocator);
+    var r: Reader = .{ .bank = &b, .spawn = true };
+    _ = try b.start(Spec.tween(f32, 0, 3, .{ .duration = 0.5, .on_complete = r.callback() }));
+    _ = try b.start(Spec.tween(f32, 0, 4, .{ .duration = 0.5, .on_complete = r.callback() }));
+    step(&b, 1);
+    // The first callback found the bank full of finished motions, one of them still waiting for its callback.
+    try testing.expectEqual(@as(?m.Error, error.CapacityExceeded), r.spawn_error);
+    try testing.expectEqualSlices(?f32, &.{ 3, 4 }, r.values[0..2]);
+
+    // With room, the motion started from a callback runs, and its own callback comes later.
+    r.spawn = true;
+    r.spawn_error = null;
+    step(&b, 0); // frees the two finished slots
+    _ = try b.start(Spec.tween(f32, 0, 5, .{ .duration = 0.5, .on_complete = r.callback() }));
+    step(&b, 1);
+    try testing.expectEqual(@as(?m.Error, null), r.spawn_error);
+    try testing.expect(b.isActive(r.spawned));
+    try testing.expectEqual(@as(usize, 3), r.n);
+    step(&b, 0.2);
+    try testing.expectEqual(@as(usize, 4), r.n);
+    try testing.expectEqual(@as(?f32, 1), r.values[3]);
+    try testing.expectEqual(@as(u32, 0), b.callbacks_used);
+    try testing.expectEqual(@as(u64, 0), b.callbacks_dropped);
 }
 
 test "pause, seek, speed, callbacks and the new kinds allocate nothing per step" {
