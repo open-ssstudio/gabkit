@@ -14,6 +14,8 @@
 - `addUiBake` takes `.rich_names`, the `names.zon` of `ui-bake --rich-names`, so a game can bake `<icon=name/>` texts without calling the tool itself. The `ui/tests/consumer` fixture bakes an icon through it.
 - devrun `fx2d` variant `text only` drew nothing, because its labels came from blocks, crits and the reward flight, all off. `fx2d.Options.labels` draws the block numbers on their own, `fx2d.set labels=N` sets it live, and the `docs/host.md` row is marked as waiting for a phone run (GKIT-117).
 
+- **Font sets: swap fonts at run time.** `gk_ui_text.Engine.addFontSet` registers a named set of per-style font changes and global fallbacks (also as `.font_sets` in a style catalog), and `useFontSet(name)` makes it current, or `null` the registered fonts. Styles keep their ids, so screens are not recreated. The switch drops coverage results of changed styles and the shaped words and glyphs of fonts no style names any more, keeps the rest, and allocates only during the switch. `ui.Screen.useFontSet(&engine, name)` switches and refreshes the screen's text. `ui-shot` takes `--font-sets FILE --use-font-set NAME` and writes a second picture after the switch (docs/text.md "Font sets").
+
 ## 0.2.2 (2026-12-09)
 
 Nothing breaks at compile time, but a `Motions` bank that runs many sequences, punches or shakes may need `general_capacity` (see Changed). Two names are deprecated and stay until 0.3.0, listed in [migrations/0.2.2.md](docs/migrations/0.2.2.md).

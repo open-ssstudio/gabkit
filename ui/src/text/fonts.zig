@@ -70,8 +70,32 @@ pub const Style = struct {
     language: []const u8 = "",
 };
 
+/// One style's replacement inside a `FontSet`. Only `fonts` is required; a null field keeps the style's own value.
+pub const FontVariant = struct {
+    /// The name of a style registered before the set.
+    style: []const u8,
+    fonts: []const provider.File,
+    size: ?f32 = null,
+    weight: ?f32 = null,
+    width: ?f32 = null,
+    features: ?[]const []const u8 = null,
+    language: ?[]const u8 = null,
+};
+
+/// A named font configuration (typically one per locale or script) that `useFontSet` makes current at run time.
+/// A style not listed in `variants` keeps its own fonts.
+pub const FontSet = struct {
+    name: []const u8,
+    variants: []const FontVariant = &.{},
+    /// Appended after the chain of every style, listed or not (a global fallback list for the set).
+    fallbacks: []const provider.File = &.{},
+};
+
+pub const SetError = api.Error || error{UnknownFontSet};
+
 pub const Catalog = struct {
     styles: []const Style,
+    font_sets: []const FontSet = &.{},
 };
 
 pub const Asset = struct {
@@ -284,6 +308,14 @@ pub fn newLibrary(memory: *c.FT_MemoryRec_) api.Error!c.FT_Library {
     return ft;
 }
 
+const StoredVariant = struct { style: api.StyleId, resolved: Resolved };
+
+const StoredSet = struct {
+    name: []const u8,
+    variants: []const StoredVariant,
+    fallbacks: []const provider.File,
+};
+
 pub const Fonts = struct {
     a: Allocator,
     arena: std.heap.ArenaAllocator,
@@ -296,7 +328,16 @@ pub const Fonts = struct {
     blobs: std.ArrayList(FontData) = .empty,
     faces: std.ArrayList(Face) = .empty,
     bad_faces: std.ArrayList(FaceKey) = .empty,
+    /// The styles as registered, before any font set. `styles` holds what is in effect now.
+    base: std.ArrayList(Resolved) = .empty,
     styles: std.ArrayList(Resolved) = .empty,
+    sets: std.ArrayList(StoredSet) = .empty,
+    /// Index into `sets` of the font set in effect, null for the registered styles.
+    active: ?u32 = null,
+    /// Backs the font lists of `styles` while a set with `fallbacks` is active.
+    chains: std.heap.ArenaAllocator,
+    /// `reserve` asked for the bold and italic faces too, so a switch warms them as well.
+    attributed: bool = false,
     names: std.StringHashMapUnmanaged(api.StyleId) = .empty,
     coverage: std.array_hash_map.Custom(SavedCoverageKey, ?FaceId, SavedCoverageKey.Context, true) = .empty,
     coverage_victim: usize = 0,
@@ -314,6 +355,7 @@ pub const Fonts = struct {
         return .{
             .a = a,
             .arena = .init(a),
+            .chains = .init(a),
             .io = io,
             .ft = ft,
             .ft_memory = memory,
@@ -333,6 +375,9 @@ pub const Fonts = struct {
         fonts.bad_faces.deinit(fonts.a);
         fonts.blobs.deinit(fonts.a);
         fonts.styles.deinit(fonts.a);
+        fonts.base.deinit(fonts.a);
+        fonts.sets.deinit(fonts.a);
+        fonts.chains.deinit();
         fonts.names.deinit(fonts.a);
         fonts.coverage.deinit(fonts.a);
         fonts.a.free(fonts.chain_misses);
@@ -354,18 +399,23 @@ pub const Fonts = struct {
             .diagnostics = &diagnostics,
         });
         const start = fonts.styles.items.len;
+        const sets_start = fonts.sets.items.len;
         errdefer {
             for (fonts.styles.items[start..]) |entry| {
                 const removed = fonts.names.remove(entry.style.name);
                 std.debug.assert(removed);
             }
             fonts.styles.shrinkRetainingCapacity(start);
+            fonts.base.shrinkRetainingCapacity(start);
+            fonts.sets.shrinkRetainingCapacity(sets_start);
         }
         for (catalog.styles) |entry| _ = try fonts.add(entry);
+        for (catalog.font_sets) |set| try fonts.addSet(set);
     }
 
-    pub fn add(fonts: *Fonts, style: Style) api.Error!api.StyleId {
-        if (style.name.len == 0 or fonts.names.contains(style.name) or style.fonts.len == 0 or style.language.len >= 128 or std.mem.indexOfScalar(u8, style.language, 0) != null or
+    /// Validate `style` and copy it, with its parsed features, into `own`.
+    fn makeResolved(own: Allocator, style: Style) api.Error!Resolved {
+        if (style.name.len == 0 or style.fonts.len == 0 or style.language.len >= 128 or std.mem.indexOfScalar(u8, style.language, 0) != null or
             !positive(style.size) or !positive(style.weight) or !positive(style.width)) return error.UnknownStyle;
         for (style.fonts) |file| if (file.path.len == 0) return error.UnknownStyle;
         var feature_buffer: [32]c.hb_feature_t = undefined;
@@ -375,7 +425,6 @@ pub const Fonts = struct {
             if (source.len > std.math.maxInt(c_int) or c.hb_feature_from_string(source.ptr, @intCast(source.len), feature) == 0 or
                 feature.start != 0 or feature.end != std.math.maxInt(c_uint)) return error.UnknownStyle;
         }
-        const own = fonts.arena.allocator();
         const features = try own.dupe(c.hb_feature_t, parsed);
         var saved = style;
         const files = try own.dupe(provider.File, style.fonts);
@@ -386,11 +435,135 @@ pub const Fonts = struct {
         const sources = try own.dupe([]const u8, style.features);
         for (sources) |*feature| feature.* = try own.dupe(u8, feature.*);
         saved.features = sources;
+        return .{ .style = saved, .features = features };
+    }
+
+    pub fn add(fonts: *Fonts, style: Style) api.Error!api.StyleId {
+        if (fonts.names.contains(style.name)) return error.UnknownStyle;
+        const base = try makeResolved(fonts.arena.allocator(), style);
         const id: api.StyleId = @intCast(fonts.styles.items.len);
+        // While a set is active a new style gets the set's fallbacks like every other.
+        const current = try fonts.effective(base, null, fonts.active, fonts.chains.allocator());
         try fonts.styles.ensureUnusedCapacity(fonts.a, 1);
-        try fonts.names.put(fonts.a, saved.name, id);
-        fonts.styles.appendAssumeCapacity(.{ .style = saved, .features = features });
+        try fonts.base.ensureUnusedCapacity(fonts.a, 1);
+        try fonts.names.put(fonts.a, base.style.name, id);
+        fonts.base.appendAssumeCapacity(base);
+        fonts.styles.appendAssumeCapacity(current);
         return id;
+    }
+
+    /// Register a font set. Its variants name styles that are already registered.
+    pub fn addSet(fonts: *Fonts, set: FontSet) api.Error!void {
+        if (set.name.len == 0 or fonts.findSet(set.name) != null) return error.UnknownStyle;
+        for (set.fallbacks) |file| if (file.path.len == 0) return error.UnknownStyle;
+        const own = fonts.arena.allocator();
+        const variants = try own.alloc(StoredVariant, set.variants.len);
+        for (set.variants, variants, 0..) |variant, *stored, i| {
+            const id = fonts.names.get(variant.style) orelse return error.UnknownStyle;
+            for (variants[0..i]) |earlier| if (earlier.style == id) return error.UnknownStyle;
+            var merged = fonts.base.items[id].style;
+            merged.fonts = variant.fonts;
+            if (variant.size) |v| merged.size = v;
+            if (variant.weight) |v| merged.weight = v;
+            if (variant.width) |v| merged.width = v;
+            if (variant.features) |v| merged.features = v;
+            if (variant.language) |v| merged.language = v;
+            stored.* = .{ .style = id, .resolved = try makeResolved(own, merged) };
+        }
+        const fallbacks = try own.dupe(provider.File, set.fallbacks);
+        for (fallbacks) |*file| file.path = try own.dupe(u8, file.path);
+        const name = try own.dupe(u8, set.name);
+        try fonts.sets.append(fonts.a, .{ .name = name, .variants = variants, .fallbacks = fallbacks });
+    }
+
+    pub fn findSet(fonts: *const Fonts, name: []const u8) ?u32 {
+        for (fonts.sets.items, 0..) |set, i| if (std.mem.eql(u8, set.name, name)) return @intCast(i);
+        return null;
+    }
+
+    /// The style `base` (registered as `id`, or null for one being added) as `set` configures it; the font list of a
+    /// style that gains fallbacks is allocated from `arena`.
+    fn effective(fonts: *const Fonts, base: Resolved, id: ?api.StyleId, set_index: ?u32, arena: Allocator) api.Error!Resolved {
+        var resolved = base;
+        const set = fonts.sets.items[set_index orelse return resolved];
+        if (id) |style| for (set.variants) |variant| {
+            if (variant.style == style) resolved = variant.resolved;
+        };
+        if (set.fallbacks.len == 0) return resolved;
+        const chain = try arena.alloc(provider.File, resolved.style.fonts.len + set.fallbacks.len);
+        @memcpy(chain[0..resolved.style.fonts.len], resolved.style.fonts);
+        var n = resolved.style.fonts.len;
+        for (set.fallbacks) |file| {
+            const present = for (chain[0..n]) |have| {
+                if (have.index == file.index and std.mem.eql(u8, have.path, file.path)) break true;
+            } else false;
+            if (present) continue;
+            chain[n] = file;
+            n += 1;
+        }
+        resolved.style.fonts = chain[0..n];
+        return resolved;
+    }
+
+    /// Make font set `name` current, or the registered styles for null. Returns the faces no style uses any more
+    /// (indexed by `FaceId`; the caller frees it with `fonts.a` and drops their cached words and glyphs), or null when
+    /// `name` is already current. The fonts of every style the switch changes are opened first, so a failure leaves
+    /// the old set in effect; `error.FontLoad` means none of a changed style's fonts could be opened. Allocates; layouts that used the old fonts are stale.
+    pub fn useSet(fonts: *Fonts, name: ?[]const u8) SetError!?[]bool {
+        const index: ?u32 = if (name) |n| fonts.findSet(n) orelse return error.UnknownFontSet else null;
+        if (index == fonts.active) return null;
+        var next = std.heap.ArenaAllocator.init(fonts.a);
+        errdefer next.deinit();
+        const count = fonts.styles.items.len;
+        const current = try fonts.a.alloc(Resolved, count);
+        defer fonts.a.free(current);
+        for (current, fonts.base.items[0..count], 0..) |*slot, base, id| {
+            slot.* = try fonts.effective(base, @intCast(id), index, next.allocator());
+        }
+        const stale = try fonts.a.alloc(bool, count);
+        defer fonts.a.free(stale);
+        for (stale, current, fonts.styles.items) |*is_stale, new, old| {
+            is_stale.* = !sameFaces(old.style, new.style);
+            // A style none of whose fonts open would fail every layout, so the switch is refused.
+            if (is_stale.* and !try fonts.warmSpec(new.style, fonts.attributed)) return error.FontLoad;
+        }
+        const dead = try fonts.deadFaces(current);
+        // Nothing below fails.
+        @memcpy(fonts.styles.items, current);
+        fonts.active = index;
+        fonts.chains.deinit();
+        fonts.chains = next;
+        var at = fonts.coverage.count();
+        while (at > 0) {
+            at -= 1;
+            if (stale[fonts.coverage.keys()[at].style]) fonts.coverage.swapRemoveAt(at);
+        }
+        return dead;
+    }
+
+    fn sameFaces(a: Style, b: Style) bool {
+        if (a.weight != b.weight or a.width != b.width or a.fonts.len != b.fonts.len) return false;
+        for (a.fonts, b.fonts) |x, y| if (x.index != y.index or !std.mem.eql(u8, x.path, y.path)) return false;
+        return true;
+    }
+
+    /// Faces whose font file no style in `current` names. System fallback faces and the default fonts stay live.
+    fn deadFaces(fonts: *Fonts, current: []const Resolved) api.Error![]bool {
+        const named = try fonts.a.alloc(bool, fonts.blobs.items.len);
+        defer fonts.a.free(named);
+        for (named, fonts.blobs.items) |*is_named, blob| {
+            is_named.* = blob.system or listed(fonts.defaults, blob.path) or for (current) |resolved| {
+                if (listed(resolved.style.fonts, blob.path)) break true;
+            } else false;
+        }
+        const dead = try fonts.a.alloc(bool, fonts.faces.items.len);
+        for (dead, fonts.faces.items) |*is_dead, face| is_dead.* = !named[face.key.data];
+        return dead;
+    }
+
+    fn listed(files: []const provider.File, path: []const u8) bool {
+        for (files) |file| if (std.mem.eql(u8, file.path, path)) return true;
+        return false;
     }
 
     pub fn resolveStyle(fonts: *Fonts, name: []const u8) api.Error!api.StyleId {
@@ -412,6 +585,7 @@ pub const Fonts = struct {
     }
 
     pub fn reserve(fonts: *Fonts, attributed: bool) api.Error!void {
+        fonts.attributed = fonts.attributed or attributed;
         try fonts.coverage.ensureTotalCapacity(fonts.a, max_coverage_entries);
         try fonts.reserveChainMisses();
         if (fonts.fallback.candidate(0) != null) try fonts.reserveSystemMisses();
@@ -445,26 +619,33 @@ pub const Fonts = struct {
     }
 
     pub fn warmStyle(fonts: *Fonts, id: api.StyleId, attributed: bool) api.Error!void {
-        const spec = fonts.styles.items[id].style;
+        _ = try fonts.warmSpec(fonts.styles.items[id].style, attributed);
+    }
+
+    /// Open every loadable font of `spec`. Returns false when none of them opened.
+    fn warmSpec(fonts: *Fonts, spec: Style, attributed: bool) api.Error!bool {
+        var opened = false;
         for (spec.fonts) |file| {
             const data = fonts.dataFor(file.path, false) catch |err| switch (err) {
                 error.FontLoad => continue,
                 else => return err,
             };
-            try fonts.warmFace(data, file.index, spec, false);
+            opened = try fonts.warmFace(data, file.index, spec, false) or opened;
             if (attributed) {
                 for (0..4) |emphasis| {
-                    try fonts.warmFace(data, file.index, emphasisStyle(spec, @intCast(emphasis)), true);
+                    _ = try fonts.warmFace(data, file.index, emphasisStyle(spec, @intCast(emphasis)), true);
                 }
             }
         }
+        return opened;
     }
 
-    fn warmFace(fonts: *Fonts, data: u32, index: u32, spec: Style, paint_synthesis: bool) api.Error!void {
+    fn warmFace(fonts: *Fonts, data: u32, index: u32, spec: Style, paint_synthesis: bool) api.Error!bool {
         _ = fonts.openFace(data, index, spec, paint_synthesis) catch |err| switch (err) {
-            error.FontLoad => return,
+            error.FontLoad => return false,
             else => return err,
         };
+        return true;
     }
 
     fn loadData(fonts: *Fonts, file: []const u8, system: bool) api.Error!u32 {

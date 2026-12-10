@@ -131,6 +131,13 @@ pub const Cache = struct {
         c.hb_buffer_destroy(cache.buffer);
     }
 
+    /// Forget the shaped words of the faces `dead` marks (indexed by face id; faces past its end stay).
+    pub fn dropFaces(cache: *Cache, dead: []const bool) void {
+        for (cache.entries) |*entry| {
+            if (entry.valid and entry.face < dead.len and dead[entry.face]) entry.valid = false;
+        }
+    }
+
     pub fn reserve(cache: *Cache, max_bytes: usize, max_glyphs: usize) api.Error!void {
         const buffer_size = std.math.cast(c_uint, @max(max_bytes, max_glyphs)) orelse return error.OutOfMemory;
         if (c.hb_buffer_pre_allocate(cache.buffer, buffer_size) == 0) return error.OutOfMemory;

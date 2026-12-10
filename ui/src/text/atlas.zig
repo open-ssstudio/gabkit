@@ -336,6 +336,26 @@ pub const Atlas = struct {
         return freed;
     }
 
+    /// Evict the dynamic glyphs of the faces `dead` marks (indexed by face id; faces past its end stay), and forget
+    /// their empty glyphs. A glyph a layout still pins stays until that layout is released and it ages out. Baked
+    /// sets are not touched. Returns the number of glyphs evicted. Allocates nothing.
+    pub fn dropFaces(atlas: *Atlas, dead: []const bool) usize {
+        var dropped: usize = 0;
+        for (atlas.entries.items, 0..) |entry, id| {
+            if (entry.active and entry.refs == 0 and entry.key.face < dead.len and dead[entry.key.face]) {
+                atlas.evict(@intCast(id));
+                dropped += 1;
+            }
+        }
+        var at = atlas.empty_glyphs.count();
+        while (at > 0) {
+            at -= 1;
+            const face = atlas.empty_glyphs.keys()[at].face;
+            if (face < dead.len and dead[face]) atlas.empty_glyphs.swapRemoveAt(at);
+        }
+        return dropped;
+    }
+
     pub fn bytesUsed(atlas: *const Atlas) usize {
         var used: usize = 0;
         for (atlas.pages) |page| used += page.pixels.len;

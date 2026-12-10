@@ -300,6 +300,37 @@ done
 
 The Arabic shaping test uses a subset of Fedora’s Noto Sans Arabic variable face from `google-noto-vf` for U+0628, which retains its joining forms and dot glyph. The italic fixture subsets the Fedora `google-noto` Noto Sans Italic face for the text `Real italic`. Both were generated with `hb-subset` 14.1.0, `--notdef-outline` and `--name-IDs=0,1,2,4,6,13,14`. The fixtures carry the Noto OFL notice.
 
+### Font sets
+
+A game that changes locale may need other fonts: a Latin pixel face for English, a Japanese face for Japanese, a Thai fallback. A font set is a named list of font changes the game makes current at run time. Styles keep their names and ids, so no screen is recreated.
+
+```zig
+try text.addFontSet(.{
+    .name = "ja",
+    .variants = &.{
+        .{ .style = "title", .fonts = &.{.{ .path = "NotoSansJP.ttf.zst" }}, .size = 24 },
+    },
+    .fallbacks = &.{.{ .path = "NotoSansJP.ttf.zst" }}, // appended to every other style's chain
+});
+// Later, on a locale change, before the screens relayout:
+_ = try text.useFontSet("ja"); // null returns to the fonts the styles were registered with
+```
+
+A `FontVariant` replaces the font list of one registered style and may also replace its `size`, `weight`, `width`, `features` and `language`. `fallbacks` are added after the chain of every style, including styles a variant already changed and styles added while the set is active. A style that no variant names keeps its own fonts. A catalog can declare sets too: a top-level `.font_sets = .{ .{ .name = "ja", .variants = .{ ... } } }` beside `.styles`. Games that bake their UI call `addFontSet` after the engine exists. A font that only a set names must be in the assets the engine has (the `assets` passed to `createEngine` or `Options.assets`), as no style names it. A style the engine imports lazily from a `gum:` name keeps its own fonts unless a variant names it, which needs the style imported before `addFontSet`; it gets the set's fallbacks like any other style. The default fonts stay available to every set.
+
+`useFontSet` returns whether the current set changed (false when `name` is already current, and nothing is done). It opens the fonts the switch needs first, so a failure leaves the old fonts in effect: `error.UnknownFontSet` for an unknown name, `error.FontLoad` when none of the fonts of a style the switch changes can be opened (a misspelled path), and `error.OutOfMemory`. A running async prewarm ends. Then it drops what the old fonts left behind and keeps the rest:
+
+| Cache | After a switch |
+|---|---|
+| Style ids, shaped words of faces another style still names, baked glyph atlases | Kept |
+| Coverage results of the styles the switch changed | Dropped (they name the old chain) |
+| Shaped words and atlas glyphs of faces no style names any more | Dropped; a glyph a live layout still pins goes once that layout is released, and `trim` frees the pages |
+| Opened faces and font bytes | Kept, so switching back reopens nothing. Mapped files cost only the pages touched; a decompressed asset stays in memory |
+
+The live layouts are stale, as after `setTextScale`. `ui.Screen.useFontSet(&engine, name)` switches and calls `refreshText` for that screen, also when the engine already has that set current, so with several screens on one engine call it on each. Texts are laid out once, at the next frame, so a font set and a locale switch in the same frame cost one layout per text whatever their order. Call `prewarmSet` for the new language right after the switch (a Japanese glyph set, a `Request.lang`) so the first frame does not rasterize. A baked glyph atlas resolves its faces against the styles in effect, so make the font set current before `GlyphAtlases.switchTo`.
+
+The switch allocates: new faces and font bytes, the chain lists of styles that gain fallbacks (kept until the next switch) and a few scratch arrays. Once the new text is warm, layouts allocate nothing again (a test counts bytes over warm frames after switching to a Japanese set and back).
+
 ## Verification
 
 Run `zig build test --summary all`, `zig build text-bench`, `zig build text-demo` and `zig build cross` from `ui/`. The demo is controlled by the `renderer` build option and exports plain samples to `artifacts/u3-demo/` and the EN, VI and JA rich samples and a synthetic-bold outline comparison to `artifacts/u3b-fix/`. It uses surfaceless EGL on Linux when available. The cross step is a Debug compile check (`-Dcross-optimize=safe` for libraries to ship) for Android arm64 and x86_64 at API 29 and iOS device and simulator arm64. Each iOS output directory contains the Zig and native C/C++ archives. The cross symbols exercise the module and are verification entry points.
