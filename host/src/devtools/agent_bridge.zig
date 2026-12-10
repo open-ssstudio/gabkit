@@ -5,6 +5,7 @@ const Console = @import("console.zig");
 const log_ring = @import("log.zig");
 const overrides = @import("overrides.zig");
 const Agent = host.agent.Agent;
+const motion_list = @import("motion_list.zig");
 
 const set_name = "tune.set";
 const reset_name = "tune.reset";
@@ -48,7 +49,7 @@ pub fn addCommand(item: *Binding, agent: *Agent) !void {
 pub fn attach(dev: *Dev, agent: *Agent) !void {
     if (2 + dev.commands.command_count > Agent.max_commands - agent.command_count or
         agent.action_count + 3 > Agent.max_commands or
-        agent.query_count + 2 > Agent.max_queries) return error.TooManyCommands;
+        agent.query_count + 2 + @intFromBool(dev.motion_banks.len != 0) > Agent.max_queries) return error.TooManyCommands;
     try checkName(agent, set_name);
     try checkName(agent, log_name);
     try checkName(agent, log_query_name);
@@ -57,6 +58,7 @@ pub fn attach(dev: *Dev, agent: *Agent) !void {
     try checkName(agent, mark_name);
     for (agent.queries[0..agent.query_count]) |entry| {
         if (std.mem.eql(u8, entry.name, query_name) or std.mem.eql(u8, entry.name, log_query_name)) return error.DuplicateCommand;
+        if (dev.motion_banks.len != 0 and std.mem.eql(u8, entry.name, motion_list.query_name)) return error.DuplicateCommand;
     }
     const registered = dev.agent_bindings[0..dev.commands.command_count];
     for (registered) |item| try checkName(agent, item.command.name);
@@ -101,7 +103,24 @@ pub fn attach(dev: *Dev, agent: *Agent) !void {
         .description = "Read current tunable values keyed by dotted path.",
         .example = "gk-ctl get tune",
     });
+    if (dev.motion_banks.len != 0) try addMotionsQuery(dev, agent);
     for (registered) |*item| try addCommand(item, agent);
+}
+
+/// Adds `get motions` (the banks of `Dev.addMotions`).
+pub fn addMotionsQuery(dev: *Dev, agent: *Agent) !void {
+    for (agent.queries[0..agent.query_count]) |entry| {
+        if (std.mem.eql(u8, entry.name, motion_list.query_name)) return error.DuplicateCommand;
+    }
+    try agent.registerQueryWithSpec(motion_list.query_name, dev, motionsQuery, .{
+        .description = "Live motions of the banks the game listed with dev.addMotions, in slot order: handle, debug name, kind, shape, parent sequence, phase, time, duration, loops, value, and the UI node and target each one drives.",
+        .example = "gk-ctl get motions",
+    });
+}
+
+fn motionsQuery(ctx: ?*anyopaque, writer: *std.Io.Writer) !void {
+    const dev = owner(ctx);
+    try motion_list.writeJson(dev.motion_banks.slice(), if (dev.agent) |a| a.screens.items else &.{}, writer);
 }
 
 pub fn detach(dev: *Dev, agent: *Agent) void {
@@ -128,7 +147,7 @@ pub fn detach(dev: *Dev, agent: *Agent) void {
 
     var queries: u16 = 0;
     for (agent.queries[0..agent.query_count]) |entry| {
-        if ((entry.run == query or entry.run == logQuery) and entry.userdata == userdata) continue;
+        if ((entry.run == query or entry.run == logQuery or entry.run == motionsQuery) and entry.userdata == userdata) continue;
         agent.queries[queries] = entry;
         queries += 1;
     }
