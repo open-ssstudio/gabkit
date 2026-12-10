@@ -107,12 +107,11 @@ it can parse. See [UI stack §3](../ui-stack.md#3-source-format-uizon) for a com
 
 Version history — v1 (`392ca7a`), v2 (rich text with a baked style and FX catalog), v3 (shrink-to-fit text), v4 (node paint rotation), v5 (document canvas scaler), v6 (dynamic paint hints), v7 (state transitions), v8 (soft masks: node fields `mask`, `mask_show_graphic`, `mask_invert` and their properties), v9 (UI particles: the node field `particles`; pinned, schema id `0x8cbe1ee5859f6713` = `particles_schema_id` in `ui/src/uib.zig`), v10 (hit padding: the node field `hit_padding`, an f32 pair of canvas px each side, and the `hit_padding` property tag, the last property ordinal, `pair` value tag; pinned, schema id `0x33d9ddab93ad7caf` = `hit_padding_schema_id`), v11 (3D views: the node field `view3d`, a `u16` id appended after `hit_padding`, and the `view3d` property tag, the last property ordinal, whose patch value is a `count`; pinned, schema id `0x132195791c8b3edd` = `view3d_schema_id`). Each pinned version has a compile-time check that fails when its schema changes (a change needs the next version; write, decode and size each have an explicit arm per version). The writer emits v8 only when a node or patch uses a mask, v9 only when a node has `particles` (it carries mask data too, if any), and v10 only when a node, patch or exposure uses `hit_padding` (it carries particles and mask data too, if any); and v11 only when a node, override, exposure or state patch uses `view3d` (it carries the older data too, if any); v12 (node fill, filter and tile: the node fields `fill` (`?Fill`: `f32 amount`, `enum kind`, `f32 start_angle`, `bool clockwise`), `filter` (`?Filter`: `point`, `linear`, `sharp`) and `tile` (`?Tile`: `f32 scale`, `f32[2] offset`), appended in that order after `view3d`, and the property tags `fill_amount` (a `number`) and `tile_offset` (a `pair`, any finite numbers), the last two property ordinals; pinned, schema id `0x4e52df830a198fa3` = `fill_schema_id`). The writer emits v12 only when a node has one of the three fields, or an override, exposure, state patch, state reset or authored-default bit names `fill_amount` or `tile_offset` (it carries the older data too, if any). Any other model keeps its older bytes, and an older reader path rejects the data of a newer version. The reader still takes v1 to v12.
 
-v13 (clips and flip; pinned, schema id `0xa0329b2f0cf48934` = `clip_schema_id`): the node fields `flip_x` and `flip_y`
+v13 (clips and flip; pinned, schema id `0x1cf435d15a73ddb7` = `clip_schema_id`): the node fields `flip_x` and `flip_y`
 (booleans, appended after `tile`) and the property tags `flip_x` and `flip_y` (`boolean` values, the last two property
 ordinals); the document fields `clip_names` (a slice of strings), `first_clip` (u32) and `events` (a slice of strings),
 appended after the scaler; and seven model slices after the nodes (see the grammar below). The schema signature lists the
-clip target as an opaque word, like the ease, so a later target joins v13 without a new schema id; the reader rejects a
-target number it does not know. The writer emits v13 only when a document has clips, events or curves, or a node,
+clip target's tags like any other enum, so a new target (material parameters) re-pins the schema id. The writer emits v13 only when a document has clips, events or curves, or a node,
 override, exposure, state patch, state reset or authored-default bit uses `flip_x` or `flip_y`. Every other model keeps
 its v12 or older bytes.
 
@@ -222,6 +221,13 @@ curve_key := f32(time) f32(value) f32(in_tangent) f32(out_tangent) enum(interp)
   no `from`, `duration` and `hz` above zero, `decay` above zero for a ring and zero otherwise, a `seed` only on a shake and
   a `fade` (`none`, `in`, `out`) only on a wobble; `tint` and `visible` take none. Each curve is a valid `gk_motion.Curve`
   and the curves tile `curve_keys`.
+  The reader checks the values the baker checks, so a player can trust a loaded blob: finite lengths, times, values,
+  amounts, `hz`, `decay` and pivots; `alpha` 0 to 255, `squash` above 0, `w` and `h` not negative, `visible` 0 or 1 and
+  `tint` channels 0 to 1 in a tween's `to`, and in its `from` unless it captures (then `from` is zero); a step has
+  `from == to` and a linear ease. It also instantiates each document with clips and checks the rules that depend on its
+  nodes: `fill_amount` needs a fill, `tile_offset` a tile and `w`/`h` a pixel size on that axis; a burst node has
+  `particles` with `play = false`; no two tracks of one node write the same value (`scale` with `scale_x`, `offset`
+  with `offset_y`); and `reduced` names neither its own clip nor a clip with a `reduced` of its own.
 - Documents are sorted by UTF-8 name bytes. Each document's local nodes occupy one contiguous pre-order range.
   `subtree_end` is the exclusive end index of the node and its local descendants, so the next sibling is
   at that index. The base and component references are document indices. Reusable component nodes are

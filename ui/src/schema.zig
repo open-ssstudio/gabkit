@@ -493,9 +493,10 @@ pub const Node = struct {
     /// Repeats the sprite across the node (docs/ui-stack.md, "Tile"). Wire v12.
     tile: ?Tile = null,
     /// Draws the sprite or nine-slice mirrored left to right, as if the texture were flipped (docs/ui-stack.md, "Flip").
-    /// Layout, fill and hit testing do not change. Wire v13.
+    /// Layout, fill and hit testing do not change. A tiled sprite's pattern is mirrored, and `tile.offset` still scrolls
+    /// it the same way on screen as unflipped, like a mirrored world sprite. Wire v13.
     flip_x: bool = false,
-    /// Draws the sprite or nine-slice mirrored top to bottom. Wire v13.
+    /// Draws the sprite or nine-slice mirrored top to bottom, with the same rules as `flip_x`. Wire v13.
     flip_y: bool = false,
 };
 
@@ -736,6 +737,54 @@ pub const ClipTarget = enum {
             .tint => .color,
             .visible => .boolean,
             else => .number,
+        };
+    }
+
+    /// The values the target writes, one bit each: two tracks on one node may not share a bit (`.scale` with `.scale_x`).
+    pub fn channels(target: ClipTarget) u32 {
+        comptime std.debug.assert(std.enums.values(ClipTarget).len + 4 <= 32);
+        return switch (target) {
+            .offset => 0b11,
+            .offset_x => 0b01,
+            .offset_y => 0b10,
+            .scale => 0b1100,
+            .scale_x => 0b0100,
+            .scale_y => 0b1000,
+            else => @as(u32, 1) << @intCast(@as(u32, @intFromEnum(target)) + 4),
+        };
+    }
+
+    /// Why `node` cannot take this target, or null when it can.
+    pub fn missing(target: ClipTarget, node: Node) ?[]const u8 {
+        return switch (target) {
+            .fill_amount => if (node.fill == null) "the node has no .fill" else null,
+            .tile_offset => if (node.tile == null) "the node has no .tile" else null,
+            .w => if (node.size.w != .px) "the node's width is not a pixel size" else null,
+            .h => if (node.size.h != .px) "the node's height is not a pixel size" else null,
+            else => null,
+        };
+    }
+
+    /// Whether `lanes` (as `uib.Block` stores a value) is a value this target takes: finite, alpha 0 to 255, squash
+    /// above 0, sizes not negative, a flag 0 or 1, colour channels 0 to 1, and unused lanes 0.
+    pub fn validLanes(target: ClipTarget, lanes: [4]f32) bool {
+        const used: usize = switch (target.valueKind()) {
+            .number, .boolean => 1,
+            .pair => 2,
+            .color => 4,
+        };
+        for (lanes[used..]) |v| if (v != 0) return false;
+        for (lanes[0..used]) |v| if (!std.math.isFinite(v)) return false;
+        const v = lanes[0];
+        return switch (target) {
+            .alpha => v >= 0 and v <= 255,
+            .squash => v > 0,
+            .w, .h => v >= 0,
+            .visible => v == 0 or v == 1,
+            .tint => for (lanes) |c| {
+                if (c < 0 or c > 1) break false;
+            } else true,
+            else => true,
         };
     }
 };

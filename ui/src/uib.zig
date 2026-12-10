@@ -23,6 +23,7 @@ const letterbox_version: u16 = 4;
 const letterbox_schema_id: u64 = 0xfd3b53c3ff3fc2ff;
 const text = @import("gk_ui_text_api");
 const motion = @import("gk_motion");
+const tree = @import("tree.zig");
 const rich_wire = text.rich_wire;
 const header_size = 32;
 
@@ -89,8 +90,7 @@ pub const Clip = struct {
     pivots: Range,
 };
 
-/// What a track animates. The wire stores its number and the schema signature does not list the targets, so new targets
-/// (material parameters) can join v13; a reader rejects a number it does not know.
+/// What a track animates.
 pub const ClipTarget = schema.ClipTarget;
 
 pub const Track = struct {
@@ -386,8 +386,6 @@ fn signature(comptime T: type, comptime wire_version: u16) []const u8 {
     if (T == []const u8) return "string;";
     // The ease tag list grows with gk_motion. A blob stores the numeric value and the reader checks it is named.
     if (T == motion.Ease) return "u8;";
-    // Clip targets grow without a new version (material parameters); the reader rejects a number it does not know.
-    if (T == ClipTarget) return "clip_target;";
     return switch (@typeInfo(T)) {
         .void => "void;",
         .int => @typeName(T) ++ ";",
@@ -442,7 +440,7 @@ comptime {
 const mask_schema_id: u64 = 0xe49465153f3ef9ee;
 const view3d_schema_id: u64 = 0x132195791c8b3edd;
 const fill_schema_id: u64 = 0x4e52df830a198fa3;
-const clip_schema_id: u64 = 0xa0329b2f0cf48934;
+const clip_schema_id: u64 = 0x1cf435d15a73ddb7;
 comptime {
     if (version != clip_version) @compileError("pin the schema id of the new wire version");
 }
@@ -1060,9 +1058,16 @@ fn validateClips(arena: Allocator, graph_allocator: Allocator, model: Model) Rea
         if (d.first_clip != first_clip) return error.BadUiBinary;
         const end = first_clip + d.clip_names.len;
         if (end > model.clips.len) return error.BadUiBinary;
-        const nodes = if (d.clip_names.len != 0) try countInstances(graph_allocator, model, @intCast(i), null) else 0;
-        const scope: ClipScope = .{ .first = d.first_clip, .end = @intCast(end), .nodes = nodes, .events = d.events.len };
-        for (model.clips[d.first_clip..@intCast(end)]) |clip| try validateClip(model, clip, scope, &next);
+        if (d.clip_names.len != 0) {
+            // Node-dependent rules are checked here, on an instance of the document, so a player checks nothing per frame.
+            var t = tree.Tree.initDocument(graph_allocator, model, @intCast(i), null, null) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.BadUiBinary,
+            };
+            defer t.deinit();
+            const scope: ClipScope = .{ .first = d.first_clip, .end = @intCast(end), .nodes = t.nodes[0..t.static_count], .events = d.events.len };
+            for (model.clips[d.first_clip..@intCast(end)], d.first_clip..) |clip, index| try validateClip(model, clip, @intCast(index), scope, &next);
+        }
         first_clip = end;
     }
     if (first_clip != model.clips.len or next.tracks != model.tracks.len or next.blocks != model.blocks.len or
@@ -1077,7 +1082,7 @@ fn validateClips(arena: Allocator, graph_allocator: Allocator, model: Model) Rea
 }
 
 const Cursors = struct { tracks: u64 = 0, blocks: u64 = 0, keys: u64 = 0, pivots: u64 = 0 };
-const ClipScope = struct { first: u32, end: u32, nodes: usize, events: usize };
+const ClipScope = struct { first: u32, end: u32, nodes: []const tree.Node, events: usize };
 
 /// A range that starts where the previous one of its kind ended and fits in `len` items.
 fn nextRange(cursor: *u64, r: Range, len: usize) ReadError!void {
@@ -1085,22 +1090,28 @@ fn nextRange(cursor: *u64, r: Range, len: usize) ReadError!void {
     cursor.* = r.end();
 }
 
-fn validateClip(model: Model, clip: Clip, scope: ClipScope, next: *Cursors) ReadError!void {
-    if (!(clip.length > 0)) return error.BadUiBinary;
+fn validateClip(model: Model, clip: Clip, index: u32, scope: ClipScope, next: *Cursors) ReadError!void {
+    if (!(std.math.isFinite(clip.length) and clip.length > 0)) return error.BadUiBinary;
     for ([_]u32{ clip.then, clip.reduced }) |ref| {
         if (ref != no_index and (ref < scope.first or ref >= scope.end)) return error.BadUiBinary;
     }
     if (clip.loop and clip.then != no_index) return error.BadUiBinary;
+    if (clip.reduced != no_index and (clip.reduced == index or model.clips[clip.reduced].reduced != no_index)) return error.BadUiBinary;
     try nextRange(&next.tracks, clip.tracks, model.tracks.len);
     try nextRange(&next.keys, clip.keys, model.clip_keys.len);
     try nextRange(&next.pivots, clip.pivots, model.pivots.len);
-    for (clip.tracks.of(Track, model.tracks), 0..) |track, i| {
-        if (track.node >= scope.nodes or track.param != 0 or track.blocks.len == 0) return error.BadUiBinary;
-        if (i != 0) {
-            const prev = model.tracks[clip.tracks.start + i - 1];
-            if (prev.node > track.node or (prev.node == track.node and @intFromEnum(prev.target) >= @intFromEnum(track.target)))
+    const tracks = clip.tracks.of(Track, model.tracks);
+    for (tracks, 0..) |track, i| {
+        if (track.node >= scope.nodes.len or track.param != 0 or track.blocks.len == 0) return error.BadUiBinary;
+        if (track.target.missing(scope.nodes[track.node].p) != null) return error.BadUiBinary;
+        // Sorted by node then target, and no two tracks of one node write the same value.
+        var k = i;
+        while (k > 0 and tracks[k - 1].node == track.node) {
+            k -= 1;
+            if (@intFromEnum(tracks[k].target) >= @intFromEnum(track.target) or tracks[k].target.channels() & track.target.channels() != 0)
                 return error.BadUiBinary;
         }
+        if (i != 0 and tracks[i - 1].node > track.node) return error.BadUiBinary;
         try nextRange(&next.blocks, track.blocks, model.blocks.len);
         var last_tween: ?Block = null;
         var start: f32 = 0;
@@ -1115,23 +1126,22 @@ fn validateClip(model: Model, clip: Clip, scope: ClipScope, next: *Cursors) Read
     }
     var time: f32 = 0;
     for (clip.keys.of(ClipKey, model.clip_keys)) |key| {
-        if (!(key.time >= time) or key.time > clip.length or key.event >= scope.events or
-            (key.burst != no_index and key.burst >= scope.nodes)) return error.BadUiBinary;
+        if (!(key.time >= time) or key.time > clip.length or key.event >= scope.events) return error.BadUiBinary;
+        if (key.burst != no_index) {
+            if (key.burst >= scope.nodes.len) return error.BadUiBinary;
+            const particles = scope.nodes[key.burst].p.particles orelse return error.BadUiBinary;
+            if (particles.play) return error.BadUiBinary;
+        }
         time = key.time;
     }
     for (clip.pivots.of(Pivot, model.pivots), 0..) |pivot, i| {
-        if (pivot.node >= scope.nodes or (i != 0 and model.pivots[clip.pivots.start + i - 1].node >= pivot.node)) return error.BadUiBinary;
+        if (pivot.node >= scope.nodes.len or (i != 0 and model.pivots[clip.pivots.start + i - 1].node >= pivot.node)) return error.BadUiBinary;
+        if (!std.math.isFinite(pivot.pivot[0]) or !std.math.isFinite(pivot.pivot[1])) return error.BadUiBinary;
     }
 }
 
+/// The rules the baker checks on a block's own fields, so a loaded block can be played without checks.
 fn validateBlock(model: Model, target: ClipTarget, block: Block, first_tween: bool) ReadError!void {
-    const lanes: usize = switch (target.valueKind()) {
-        .number, .boolean => 1,
-        .pair => 2,
-        .color => 4,
-    };
-    for (block.from[lanes..]) |v| if (v != 0) return error.BadUiBinary;
-    for (block.to[lanes..]) |v| if (v != 0) return error.BadUiBinary;
     if (block.kind != .tween and (target == .tint or target == .visible)) return error.BadUiBinary;
     switch (block.kind) {
         .tween => {
@@ -1139,13 +1149,25 @@ fn validateBlock(model: Model, target: ClipTarget, block: Block, first_tween: bo
             if ((block.ease == .custom_curve) != (block.curve != no_index) or (block.curve != no_index and block.curve >= model.curves.len))
                 return error.BadUiBinary;
             if (block.capture and !first_tween) return error.BadUiBinary;
-            if (target == .visible and block.duration != 0) return error.BadUiBinary;
             if (block.hz != 0 or block.decay != 0 or block.seed != 0 or block.fade != .none) return error.BadUiBinary;
+            if (!target.validLanes(block.to)) return error.BadUiBinary;
+            // A step jumps to `to`; a capturing tween's `from` is read at play.
+            if (block.duration == 0) {
+                if (block.capture or block.ease != .linear or !std.meta.eql(block.from, block.to)) return error.BadUiBinary;
+            } else if (target == .visible) {
+                return error.BadUiBinary;
+            } else if (block.capture) {
+                for (block.from) |v| if (v != 0) return error.BadUiBinary;
+            } else if (!target.validLanes(block.from)) return error.BadUiBinary;
         },
         .ring, .shake, .wobble => {
-            if (!(block.duration > 0) or !(block.hz > 0) or block.capture or block.curve != no_index or block.ease != .unset) return error.BadUiBinary;
+            if (!(block.duration > 0) or !(std.math.isFinite(block.hz) and block.hz > 0) or block.capture or
+                block.curve != no_index or block.ease != .unset) return error.BadUiBinary;
             for (block.from) |v| if (v != 0) return error.BadUiBinary;
-            if (if (block.kind == .ring) !(block.decay > 0) else block.decay != 0) return error.BadUiBinary;
+            const lanes: usize = if (target.valueKind() == .pair) 2 else 1;
+            for (block.to[0..lanes]) |v| if (!std.math.isFinite(v)) return error.BadUiBinary;
+            for (block.to[lanes..]) |v| if (v != 0) return error.BadUiBinary;
+            if (if (block.kind == .ring) !(std.math.isFinite(block.decay) and block.decay > 0) else block.decay != 0) return error.BadUiBinary;
             if (block.kind != .shake and block.seed != 0) return error.BadUiBinary;
             if (block.kind != .wobble and block.fade != .none) return error.BadUiBinary;
         },

@@ -1425,7 +1425,9 @@ transform. Layout, hit testing, the pivot and children do not move, only the tex
 The emitter writes the command's `src` rectangle with a negative width or height, the same rule the host batch uses for
 world sprites, so neither renderer needs a new field. A nine-slice reads its border from the far edge of a mirrored source
 (`draw.NineSlice.sourceEdges`): its border is the same on every side, so the mirrored source is exactly the mirrored image.
-A tiled sprite mirrors its sampling window. A fill keeps its geometry and direction, and only the texture under it is
+A tiled sprite mirrors its pattern, and its `tile_offset` scrolls it the same way on screen as unflipped, as a
+mirrored world sprite's pattern keeps its scroll direction in `host/src/gpu/batch.zig`: the emitter runs the offset
+backwards on a flipped axis because that axis reads the window backwards. A fill keeps its geometry and direction, and only the texture under it is
 mirrored. Text and empty nodes reject a flip: a mirrored glyph is never what a layout wants, and RTL already mirrors text.
 
 ### Clips
@@ -1464,7 +1466,7 @@ bindings name them. Playing them is a later milestone.
 **Clip.** `length` (seconds, required), `loop` (default `false`), `marks`, `pivots`, `tracks`, `uses`, `keys`, and the
 optional `then` (a clip of the document that starts when this one ends) and `reduced` (the clip played instead when reduced
 motion is on). A looping clip has no `then` and no other clip can use it; a reduced variant cannot have one of its own.
-Clip ids follow authoring order.
+Clip ids follow authoring order, counting only the clips that play on their own.
 
 **Times.** A time is seconds, a mark name, or `.{ "mark", offset }`. Marks are named times in the same forms, resolved at
 bake; a mark defined through itself is an error. Every block, key and use must lie within `0..length`.
@@ -1472,6 +1474,10 @@ bake; a mark defined through itself is an error. Every block, key and use must l
 **Node paths.** Track, pivot, key and `uses` paths are relative to the clip's root: `""` is the document root for a clip
 played on a screen, and the `on` node inside a used clip. `pivots` maps a path to a 0 to 1 point (from the left and top)
 that `scale`, `squash` and `rotation` turn about; it becomes `PaintTransform.pivot` when the clip plays.
+A clip that other clips use is checked at each node it is used on, so it can name children such as `Label` and be used
+on `Rule1` to `Rule5`. Such a clip is also a clip of its own, played from the document root and listed in `Clip`, only
+when every one of its paths resolves from the root. Otherwise it is left out of the document's clips without an error,
+and naming it in `then` or `reduced` is an error.
 
 **Tracks.** `.{ "path", .target, .{ blocks } }`, one per node and target. Paint targets are relative and never lay the
 screen out again: `offset` (a pair of canvas pixels), `offset_x`, `offset_y`, `scale`, `scale_x`, `scale_y`, `squash` (height
@@ -1510,7 +1516,7 @@ clip and event names are kept beside them for the bindings and hot reload. An ex
 base's clips.
 
 **Bindings.** A document with clips gets `pub const Clip = enum(u32) { ... }`, and one with events gets
-`pub const Event = enum(u32) { ... }`, in authoring order. Both are part of the bindings' structure hash.
+`pub const Event = enum(u32) { ... }`, in authoring order. `Clip` lists only the clips that play on their own. Both are part of the bindings' structure hash.
 
 ### View navigation
 

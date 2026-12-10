@@ -52,11 +52,29 @@ pub fn run(gpa: Allocator, diag: *zon.Diagnostics, inputs: []const bake.Input, d
         };
         defer t.deinit();
         d.tree = &t;
-        const names = try a.alloc([]const u8, source.clips.len);
-        for (source.clips, names) |clip, *name| name.* = clip.name;
-        for (source.clips) |clip| try d.bakeClip(clip, doc.first_clip, &out);
+        // A clip that other clips use may name nodes below its `on` node. It is also a clip of its own, playable from
+        // the root, only when every path resolves from there; otherwise it is left out without an error.
+        const ids = try a.alloc(?u32, source.clips.len);
+        var names: std.ArrayList([]const u8) = .empty;
+        for (source.clips, ids, 0..) |clip, *id, ci| {
+            if (d.isUsed(ci)) {
+                var scratch: Expansion = .{};
+                d.quiet = true;
+                d.unresolved = false;
+                try d.expand(&scratch, clip, ci, "", 0, null);
+                d.quiet = false;
+                if (d.unresolved) {
+                    id.* = null;
+                    continue;
+                }
+            }
+            id.* = @intCast(names.items.len);
+            try names.append(a, clip.name);
+        }
+        d.ids = ids;
+        for (source.clips, ids) |clip, id| if (id != null) try d.bakeClip(clip, doc.first_clip, &out);
         if (diag.messages.items.len != before) continue;
-        doc.clip_names = names;
+        doc.clip_names = names.items;
         doc.events = source.events;
     }
     model.clips = out.clips.items;
@@ -105,8 +123,15 @@ const Doc = struct {
     curve_base: u32,
     marks: []const ?Marks = &.{},
     tree: *const Tree = undefined,
+    /// Each source clip's id among the document's playable clips, or null for a clip only other clips use.
+    ids: []const ?u32 = &.{},
+    /// Expanding to test whether a clip resolves from the root: problems are not reported.
+    quiet: bool = false,
+    /// Set when a node path did not resolve or a node did not fit its target.
+    unresolved: bool = false,
 
     fn problem(d: *Doc, field: []const u8, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+        if (d.quiet) return;
         // A list item may not be marked; the list itself is.
         const at = d.diag.locate(d.file, field, field[0 .. std.mem.indexOfScalar(u8, field, '[') orelse field.len]);
         try d.diag.add("{s}:{d}:{d}: {s}: " ++ fmt, .{ d.file, at.line, at.column, field } ++ args);
@@ -115,6 +140,11 @@ const Doc = struct {
     fn clipField(d: *Doc, clip: schema.Clip, comptime rest: []const u8, args: anytype) Allocator.Error![]const u8 {
         const base = try zon.mapField(d.a, ".clips", clip.name);
         return std.fmt.allocPrint(d.a, "{s}" ++ rest, .{base} ++ args);
+    }
+
+    fn isUsed(d: *const Doc, ci: usize) bool {
+        for (d.source.clips) |clip| for (clip.uses) |use| if (eql(use.clip, d.source.clips[ci].name)) return true;
+        return false;
     }
 
     fn clipIndex(d: *const Doc, name: []const u8) ?usize {
@@ -178,10 +208,9 @@ const Doc = struct {
     fn resolveMarks(d: *Doc, clip: schema.Clip) !?Marks {
         const marks_field = try d.clipField(clip, ".marks", .{});
         var marks: Marks = .empty;
-        for (clip.marks, 0..) |mark, i| {
+        for (clip.marks) |mark| {
             const field = try zon.mapField(d.a, marks_field, mark.name);
             if (!schema.validString(mark.name, false)) try d.problem(field, "clip '{s}': invalid mark name", .{clip.name});
-            for (clip.marks[0..i]) |prev| if (eql(prev.name, mark.name)) try d.problem(field, "clip '{s}': duplicate mark '{s}'", .{ clip.name, mark.name });
             // Follow the chain of marks down to a plain number; a chain longer than the list loops.
             var at = mark.at;
             var total: f32 = 0;
@@ -199,7 +228,12 @@ const Doc = struct {
                     return null;
                 };
             }
-            try marks.put(d.a, mark.name, total + at.offset);
+            total += at.offset;
+            if (!std.math.isFinite(total)) {
+                try d.problem(field, "clip '{s}': mark '{s}' is not a finite number of seconds", .{ clip.name, mark.name });
+                return null;
+            }
+            try marks.put(d.a, mark.name, total);
         }
         return marks;
     }
@@ -216,6 +250,10 @@ const Doc = struct {
             try d.problem(field, "{s}: no mark '{s}' in clip '{s}'", .{ label, at.mark, d.source.clips[clip_index].name });
             return null;
         };
+        if (!std.math.isFinite(base + at.offset)) {
+            try d.problem(field, "{s}: the time must be a finite number of seconds", .{label});
+            return null;
+        }
         return base + at.offset;
     }
 
@@ -399,8 +437,8 @@ const Doc = struct {
         var record: uib.Clip = .{
             .length = clip.length,
             .loop = clip.loop,
-            .then = if (clip.then) |name| first_clip + @as(u32, @intCast(d.clipIndex(name).?)) else uib.no_index,
-            .reduced = if (clip.reduced) |name| first_clip + @as(u32, @intCast(d.clipIndex(name).?)) else uib.no_index,
+            .then = try d.reference(clip, clip.then, first_clip, ".then"),
+            .reduced = try d.reference(clip, clip.reduced, first_clip, ".reduced"),
             .tracks = .{ .start = @intCast(out.tracks.items.len) },
             .keys = .{ .start = @intCast(out.keys.items.len), .len = @intCast(x.keys.items.len) },
             .pivots = .{ .start = @intCast(out.pivots.items.len) },
@@ -444,6 +482,15 @@ const Doc = struct {
         try out.clips.append(d.a, record);
     }
 
+    /// The model index of the clip `name` names, which must be playable on its own.
+    fn reference(d: *Doc, clip: schema.Clip, name: ?[]const u8, first_clip: u32, comptime field: []const u8) !u32 {
+        const id = d.ids[d.clipIndex(name orelse return uib.no_index).?] orelse {
+            try d.problem(try d.clipField(clip, field, .{}), "clip '{s}': '{s}' does not play on its own (a node path of it resolves only below the nodes it is used on)", .{ clip.name, name.? });
+            return uib.no_index;
+        };
+        return first_clip + id;
+    }
+
     /// Reports a node whose tracks write one value twice, such as `.scale` and `.scale_x`. `items[from]` starts a track,
     /// and earlier tracks of the same node come before it.
     fn checkChannels(d: *Doc, items: []const Item, from: usize, clip: schema.Clip) !void {
@@ -453,7 +500,7 @@ const Doc = struct {
             k -= 1;
             const other = items[k];
             if (other.target == here.target) continue;
-            if (channels(other.target) & channels(here.target) != 0) {
+            if (other.target.channels() & here.target.channels() != 0) {
                 try d.problem(here.field, "clip '{s}': {s} and {s} write the same value of one node", .{ clip.name, here.label, other.label });
                 return;
             }
@@ -521,7 +568,7 @@ const Doc = struct {
                         baked.kind = .shake;
                         baked.to = d.lanes(shake.amount);
                         baked.hz = shake.hz;
-                        baked.seed = shake.seed orelse seed(top.name, path, track.target, bi);
+                        baked.seed = shake.seed orelse seed(top.name, clip.name, path, track.target, bi);
                     },
                     .wobble => |wobble| {
                         baked.kind = .wobble;
@@ -535,6 +582,8 @@ const Doc = struct {
                 if (baked.start + baked.duration > top.length) baked.duration = @max(0, @min(baked.duration, top.length - baked.start));
                 while (baked.start + baked.duration > top.length and baked.duration > 0)
                     baked.duration = std.math.nextAfter(f32, baked.duration, 0);
+                if (baked.kind != .tween and baked.duration == 0)
+                    try d.problem(block_field, "{s}: starts at the clip's end, so it has no time to run", .{block_label});
                 if (!(baked.start >= 0 and baked.start + baked.duration <= top.length))
                     try d.problem(block_field, "{s}: ends after the clip's {d} s", .{ block_label, top.length });
                 try x.items.append(d.a, .{
@@ -555,6 +604,7 @@ const Doc = struct {
                 const node = try d.resolve(try join(d.a, prefix, path), field, top.name) orelse continue;
                 const particles = d.tree.nodes[node].p.particles;
                 if (particles == null or particles.?.play) {
+                    d.unresolved = true;
                     try d.problem(field, "clip '{s}': burst node '{s}' needs .particles with .play = false", .{ top.name, path });
                     continue;
                 }
@@ -577,6 +627,7 @@ const Doc = struct {
 
     fn resolve(d: *Doc, path: []const u8, field: []const u8, clip: []const u8) !?u32 {
         const id = d.tree.find(path) orelse {
+            d.unresolved = true;
             try d.problem(field, "clip '{s}': no node '{s}' in this document", .{ clip, path });
             return null;
         };
@@ -585,40 +636,22 @@ const Doc = struct {
 
     /// Whether the node has what the target writes.
     fn fits(d: *Doc, node: u32, target: schema.ClipTarget, field: []const u8, label: []const u8) !bool {
-        const p = d.tree.nodes[node].p;
-        const missing: ?[]const u8 = switch (target) {
-            .fill_amount => if (p.fill == null) "the node has no .fill" else null,
-            .tile_offset => if (p.tile == null) "the node has no .tile" else null,
-            .w => if (p.size.w != .px) "the node's width is not a pixel size" else null,
-            .h => if (p.size.h != .px) "the node's height is not a pixel size" else null,
-            else => null,
-        };
-        if (missing) |message| try d.problem(field, "{s}: {s}", .{ label, message });
-        return missing == null;
+        const message = target.missing(d.tree.nodes[node].p) orelse return true;
+        d.unresolved = true;
+        try d.problem(field, "{s}: {s}", .{ label, message });
+        return false;
     }
 };
 
-/// Shake seeds left out of the source: the same clip, node path, target and block always shake the same way.
-fn seed(clip: []const u8, path: []const u8, target: schema.ClipTarget, block: usize) u32 {
+/// Shake seeds left out of the source: the same clip, used clip, node path, target and block always shake the same way.
+fn seed(clip: []const u8, used: []const u8, path: []const u8, target: schema.ClipTarget, block: usize) u32 {
     var h: u64 = Hash.hash(0, clip);
+    h = Hash.hash(h, used);
     h = Hash.hash(h, path);
     h = Hash.hash(h, @tagName(target));
     h = Hash.hash(h, std.mem.asBytes(&@as(u32, @intCast(block))));
     const out: u32 = @truncate(h ^ (h >> 32));
     return if (out == 0) 1 else out;
-}
-
-/// The paint and property values a target writes, as bits: two targets of one node may not share one.
-fn channels(target: schema.ClipTarget) u16 {
-    return switch (target) {
-        .offset => 0b11,
-        .offset_x => 0b01,
-        .offset_y => 0b10,
-        .scale => 0b1100,
-        .scale_x => 0b0100,
-        .scale_y => 0b1000,
-        else => @as(u16, 1) << @intCast(@intFromEnum(target) + 4),
-    };
 }
 
 fn finite(v: schema.ClipValue) bool {
