@@ -380,7 +380,7 @@ fn lanesOf(target: Target, param: u32) usize {
 
 fn isPaint(target: Target) bool {
     return switch (target) {
-        .offset, .offset_x, .offset_y, .scale, .scale_x, .scale_y, .squash, .rotation, .tint => true,
+        .offset, .offset_x, .offset_y, .scale, .scale_x, .scale_y, .squash, .rotation, .tint, .parent_axes => true,
         else => false,
     };
 }
@@ -450,10 +450,11 @@ pub fn paintBits(channels: Tree.PaintChannels) u32 {
     if (channels.offset) bits |= claimBits(.offset);
     if (channels.rotation) bits |= claimBits(.rotation);
     if (channels.tint) bits |= claimBits(.tint);
+    if (channels.parent_axes) bits |= claimBits(.parent_axes);
     return bits;
 }
 
-pub const all_paint_bits: u32 = paintBits(.{ .scale = true, .offset = true, .rotation = true, .tint = true });
+pub const all_paint_bits: u32 = paintBits(.{ .scale = true, .offset = true, .rotation = true, .tint = true, .parent_axes = true });
 
 fn neutral(target: Target) [4]f32 {
     return switch (target) {
@@ -477,6 +478,7 @@ fn current(t: *const Tree, index: Index, target: Target, param: u32) [4]f32 {
         .squash => .{ 1, 0, 0, 0 },
         .rotation => .{ p.rotation, 0, 0, 0 },
         .tint => .{ unit(p.tint.r), unit(p.tint.g), unit(p.tint.b), unit(p.tint.a) },
+        .parent_axes => .{ @floatFromInt(@intFromBool(p.parent_axes)), 0, 0, 0 },
         else => blk: {
             const prop = targetProperty(target).?;
             const value = schema.property(t.nodes[index].p, prop) orelse break :blk @splat(0);
@@ -644,6 +646,7 @@ fn writePaint(t: *Tree, index: Index, tracks: []const uib.Track, states_: []cons
                 scaled = true;
             },
             .rotation => p.rotation = v[0],
+            .parent_axes => p.parent_axes = v[0] != 0,
             .tint => p.tint = .{
                 .r = transition.channel(v[0] * 255),
                 .g = transition.channel(v[1] * 255),
@@ -721,6 +724,7 @@ fn restoreAll(t: *Tree, slot: usize) void {
                 paint.sy = 1;
             },
             .rotation => paint.rotation = 0,
+            .parent_axes => paint.parent_axes = false,
             .tint => paint.tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
             else => unreachable,
         }

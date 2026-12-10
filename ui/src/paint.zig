@@ -36,9 +36,11 @@ pub const Paint = struct {
             const sc = sinCos(angle);
             const sin = sc[0];
             const cos = sc[1];
+            // The turn times the stretch: on the node's own axes the stretch comes first (R * S), on the parent's axes
+            // it comes after the turn (S * R), which shears a turned node.
             const xx = cos * p.sx;
-            const xy = sin * p.sy;
-            const yx = -sin * p.sx;
+            const xy = sin * (if (p.parent_axes) p.sx else p.sy);
+            const yx = -sin * (if (p.parent_axes) p.sy else p.sx);
             const yy = cos * p.sy;
             const pivot_x: f64 = n.p.pivot[0];
             const x = @as(f64, n.rect.x) + (if (rtl) 1 - pivot_x else pivot_x) * n.rect.w;
@@ -54,6 +56,14 @@ pub const Paint = struct {
                 const ry = -a[0] * (qx - x) + a[1] * (qy - y);
                 tx = x + rx - (xx * qx + xy * qy) + dx;
                 ty = y + ry - (yx * qx + yy * qy) + dy;
+            } else if (p.parent_axes) {
+                // Turn about the node's authored pivot, then stretch about the centre where the turn put it.
+                const cx = @as(f64, n.rect.x) + 0.5 * n.rect.w;
+                const cy = @as(f64, n.rect.y) + 0.5 * n.rect.h;
+                const rx = cos * (cx - x) + sin * (cy - y);
+                const ry = -sin * (cx - x) + cos * (cy - y);
+                tx = x + rx - (xx * cx + xy * cy) + dx;
+                ty = y + ry - (yx * cx + yy * cy) + dy;
             } else {
                 // Scale about the centre, then rotate about the node's authored pivot.
                 const scale_dx = (@as(f64, n.rect.x) + 0.5 * n.rect.w) * (1 - @as(f64, p.sx));

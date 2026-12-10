@@ -37,6 +37,12 @@ pub const PaintTransform = struct {
     pivot: ?[2]f32 = null,
     /// Degrees counterclockwise around the node pivot, added to its authored rotation.
     rotation: f32 = 0,
+    /// Stretch `sx` and `sy` along the parent's axes instead of the node's own. When false (the default) the scale turns
+    /// with the node, so a turned card squashes along its own tilted edges. When true the stretch stays on the parent's
+    /// horizontal and vertical while the node is turned: a tilted card that squashes on landing goes flat against the
+    /// parent's floor, and the turn and the stretch together shear it. A node that is not turned draws the same either
+    /// way. The stretch is about the paint pivot when it is set, otherwise about the node's centre after the turn.
+    parent_axes: bool = false,
     /// Multiply the subtree color, including coverage alpha.
     tint: draw.Color = .white,
 };
@@ -2078,8 +2084,9 @@ pub const Tree = struct {
         t.storePaint(id, transform);
     }
 
-    /// The paint channels a write takes: the scale (both axes), the translation, the rotation, the tint, the paint pivot.
-    pub const PaintChannels = struct { scale: bool = false, offset: bool = false, rotation: bool = false, tint: bool = false, pivot: bool = false };
+    /// The paint channels a write takes: the scale (both axes), the translation, the rotation, the tint, the paint pivot,
+    /// and whether the scale follows the parent's axes (`PaintTransform.parent_axes`).
+    pub const PaintChannels = struct { scale: bool = false, offset: bool = false, rotation: bool = false, tint: bool = false, pivot: bool = false, parent_axes: bool = false };
 
     /// A direct write of only the `channels` of the node's paint transform: the other fields keep their values and the
     /// motions bound to them keep running; the motions bound to the written channels are cancelled. Allocation-free.
@@ -2097,6 +2104,7 @@ pub const Tree = struct {
         if (channels.rotation) p.rotation = transform.rotation;
         if (channels.tint) p.tint = transform.tint;
         if (channels.pivot) p.pivot = transform.pivot;
+        if (channels.parent_axes) p.parent_axes = transform.parent_axes;
         try validatePaint(p);
         var keep: usize = 0;
         for (0..t.bind_len) |i| {

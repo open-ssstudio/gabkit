@@ -500,7 +500,7 @@ comptime {
 const mask_schema_id: u64 = 0xe49465153f3ef9ee;
 const view3d_schema_id: u64 = 0x132195791c8b3edd;
 const fill_schema_id: u64 = 0x4e52df830a198fa3;
-const clip_schema_id: u64 = 0x558d4fb974e7390a;
+const clip_schema_id: u64 = 0x2b1b3f88a95ce74e;
 comptime {
     if (version != clip_version) @compileError("pin the schema id of the new wire version");
 }
@@ -1247,7 +1247,8 @@ fn validateBlock(model: Model, track: Track, block: Block, first_tween: bool) Re
     if (target == .material) for ([_][4]f32{ block.from, block.to }) |lanes| {
         for (lanes[used..]) |v| if (v != 0) return error.BadUiBinary;
     };
-    if (block.kind != .tween and (target == .tint or target == .visible)) return error.BadUiBinary;
+    const flag = target.valueKind() == .boolean;
+    if (block.kind != .tween and (target == .tint or flag)) return error.BadUiBinary;
     switch (block.kind) {
         .tween => {
             if (std.enums.tagName(motion.Ease, block.ease) == null or block.ease == .unset) return error.BadUiBinary;
@@ -1259,7 +1260,7 @@ fn validateBlock(model: Model, track: Track, block: Block, first_tween: bool) Re
             // A step jumps to `to`; a capturing tween's `from` is read at play.
             if (block.duration == 0) {
                 if (block.capture or block.ease != .linear or !std.meta.eql(block.from, block.to)) return error.BadUiBinary;
-            } else if (target == .visible) {
+            } else if (flag) {
                 return error.BadUiBinary;
             } else if (block.capture) {
                 for (block.from) |v| if (v != 0) return error.BadUiBinary;

@@ -464,7 +464,7 @@ const Doc = struct {
             .tween => |tween| {
                 if (block.dur == null and (tween.from != null or tween.ease != .linear or tween.curve.len != 0))
                     try d.problem(field, "{s}: a step (no dur) takes no from, ease or curve", .{label});
-                if (target == .visible and block.dur != null) try d.problem(field, "{s}: .visible takes step blocks only (leave out dur)", .{label});
+                if (kind == .boolean and block.dur != null) try d.problem(field, "{s}: .{s} takes step blocks only (leave out dur)", .{ label, @tagName(target) });
                 if (tween.ease == .unset or tween.ease == .custom_curve or std.enums.tagName(motion.Ease, tween.ease) == null)
                     try d.problem(field, "{s}: expected a named ease other than unset and custom_curve", .{label});
                 if (tween.curve.len != 0) {

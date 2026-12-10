@@ -771,13 +771,16 @@ pub const ClipTarget = enum {
     /// A parameter of the node's material, written `.@"material.NAME"`: a `float`, `vec2`, `vec3` or `vec4` of the shader's
     /// block (`ClipTrack.param` names it). Absolute, like a property.
     material,
+    /// `PaintTransform.parent_axes`: `true` stretches the paint scale (and squash) along the parent's axes while the node is
+    /// turned, `false` along the node's own. Step blocks only.
+    parent_axes,
 
     /// The kind of value its blocks take.
     pub fn valueKind(target: ClipTarget) std.meta.Tag(ClipValue) {
         return switch (target) {
             .offset, .tile_offset => .pair,
             .tint => .color,
-            .visible => .boolean,
+            .visible, .parent_axes => .boolean,
             // The parameter's type decides: a number, a pair, or three or four numbers or a colour.
             .material => .numbers,
             else => .number,
@@ -825,7 +828,7 @@ pub const ClipTarget = enum {
             .alpha => v >= 0 and v <= 255,
             .squash => v > 0,
             .w, .h => v >= 0,
-            .visible => v == 0 or v == 1,
+            .visible, .parent_axes => v == 0 or v == 1,
             .tint => for (lanes) |c| {
                 if (c < 0 or c > 1) break false;
             } else true,
