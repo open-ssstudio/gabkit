@@ -1,6 +1,6 @@
-//! Text effects demo (X2): the four built-in effects on the public text FX hook, on one 480 x 440 screen built in code.
+//! Text effects demo (X2): the five built-in effects on the public text FX hook, on one 480 x 500 screen built in code.
 //!
-//!   wave, shake, typewriter (with a fade), rainbow, a plain control line, and one line mixing three effects.
+//!   wave, shake, typewriter (with a fade), rainbow, a plain control line, one line mixing three effects, and scramble.
 //!
 //!   zig build text-fx-demo -- --shot FILE.png [--time T]   one frame, 960 x 880, at clock T seconds (default 1.2)
 //!   zig build text-fx-demo -- --frames DIR N               N frames at 60 fps (frame-000.png ...), for a video
@@ -18,7 +18,7 @@ const ui = host.ui;
 const uib = ui.uib;
 const fx = ui.text_fx;
 
-const canvas: [2]f32 = .{ 480, 440 };
+const canvas: [2]f32 = .{ 480, 500 };
 const scale = 2;
 const usage = "usage: zig build text-fx-demo -- [--shot FILE.png [--time T] | --frames DIR N | --check]\n";
 const bg: ui.draw.Color = .{ .r = 18, .g = 20, .b = 28, .a = 255 };
@@ -27,15 +27,17 @@ const wave_id = 1;
 const shake_id = 2;
 const typewriter_id = 3;
 const rainbow_id = 4;
+const scramble_id = 5;
 const catalog = [_]ui.rich.Named(u16){
     .{ .name = "wave", .value = wave_id },
     .{ .name = "shake", .value = shake_id },
     .{ .name = "typewriter", .value = typewriter_id },
     .{ .name = "rainbow", .value = rainbow_id },
+    .{ .name = "scramble", .value = scramble_id },
 };
 
 /// Row names, top to bottom; each is a text node at `row_top + i * row_pitch`.
-const rows = [_][]const u8{ "Wave", "Shake", "Typewriter", "Rainbow", "Plain", "Mixed" };
+const rows = [_][]const u8{ "Wave", "Shake", "Typewriter", "Rainbow", "Plain", "Mixed", "Scramble" };
 const row_top = 70;
 const row_pitch = 60;
 const row_height = 50;
@@ -51,7 +53,7 @@ fn build(a: std.mem.Allocator) ![]uib.Node {
         .name = "Title",
         .offset = .{ 24, 14 },
         .size = px(432, 40),
-        .text = .{ .style = "label", .str = .{ .literal = "Text effects: wave, shake, typewriter, rainbow" }, .tint = "#7E93B5", .wrap = .none },
+        .text = .{ .style = "label", .str = .{ .literal = "Text effects: wave, shake, typewriter, rainbow, scramble" }, .tint = "#7E93B5", .wrap = .none },
     } };
     for (rows, 0..) |name, i| nodes[2 + i] = .{ .end = @intCast(3 + i), .component = null, .local = .{
         .name = name,
@@ -67,7 +69,7 @@ const Demo = struct {
     engine: *host.text.Engine,
     screen: ui.Screen,
     set: *fxm.text.Set,
-    entries: *[4]fx.Entry,
+    entries: *[5]fx.Entry,
     registry: *fx.Registry,
     model_documents: []uib.Document,
     layer: [1]gpu.Layer = undefined,
@@ -88,8 +90,8 @@ const Demo = struct {
         // The registry, its entries and the parameter set outlive the screen; the demo retunes two parameters.
         d.set = try a.create(fxm.text.Set);
         errdefer a.destroy(d.set);
-        d.set.* = .{ .wave = .{ .amplitude = 6, .speed = 0.7, .period = 9 }, .typewriter = .{ .chars_per_second = 14, .fade = 3 } };
-        d.entries = try a.create([4]fx.Entry);
+        d.set.* = .{ .wave = .{ .amplitude = 6, .speed = 0.7, .period = 9 }, .typewriter = .{ .chars_per_second = 14, .fade = 3 }, .scramble = .{ .chars_per_second = 12 } };
+        d.entries = try a.create([5]fx.Entry);
         errdefer a.destroy(d.entries);
         d.registry = try a.create(fx.Registry);
         errdefer a.destroy(d.registry);
@@ -150,6 +152,7 @@ const Demo = struct {
         try d.single("Typewriter", "Typed one by one", typewriter_id);
         try d.single("Rainbow", "Rainbow colours", rainbow_id);
         try d.single("Plain", "Plain control", 0);
+        try d.single("Scramble", "Scrambled letters decode", scramble_id);
         var b = ui.rich.Builder.init(d.buffers);
         try b.text("Mix ");
         for ([_]struct { []const u8, u16 }{ .{ "wave ", wave_id }, .{ "shake ", shake_id }, .{ "hue", rainbow_id } }) |part| {
@@ -304,6 +307,7 @@ fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Off
     defer a.free(start);
     try expect(ink(start, 2) == 0, "the typewriter shows nothing at clock zero");
     try expect(ink(start, 0) > 200 and ink(start, 4) > 200, "wave and plain text draw at clock zero");
+    try expect(ink(start, 6) > 200, "the scramble draws letters at clock zero");
     for (0..9) |_| _ = try drawer.render(target.*, try live.frame(1.0 / 60.0));
     const early = try read(a, target);
     defer a.free(early);
@@ -312,6 +316,7 @@ fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Off
     try expect(!bandEqual(start, early, 0), "the wave moved");
     try expect(!bandEqual(start, early, 1), "the shake moved");
     try expect(bandEqual(start, early, 4), "the plain control did not change");
+    try expect(!bandEqual(start, early, 6), "the scramble changed");
     // Let the typewriter finish; its band grows and then stops changing.
     for (0..150) |_| _ = try drawer.render(target.*, try live.frame(1.0 / 60.0));
     const late = try read(a, target);
@@ -320,6 +325,7 @@ fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Off
     try expect(spectrum(late, 3), "the rainbow row shows red, green and blue");
     try expect(spectrum(late, 5) or ink(late, 5) > 200, "the mixed row draws");
     try expect(bandEqual(start, late, 4), "the plain control never changed");
+    try expect(!bandEqual(start, late, 6) and !bandEqual(early, late, 6), "the scramble settled on its text");
     common.keepCheckPng(io, a, target, "artifacts/text-fx-demo-check.png");
     const before = live.screen.textFxStats();
     try expect(before.unknown_runs == 0 and before.applied_runs > 0, "every run found its effect");
@@ -352,6 +358,8 @@ fn check(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, target: *gpu.Off
     try expect(bandEqual(calm_start, calm_later, 0) and bandEqual(calm_start, calm_later, 1), "reduced motion keeps wave and shake still");
     try expect(ink(calm_start, 2) > 200 and bandEqual(calm_start, calm_later, 2), "reduced motion shows the typewriter text at once");
     try expect(!bandEqual(start, calm_start, 2), "the live typewriter differed at clock zero");
+    try expect(bandEqual(late, calm_later, 6), "a settled scramble equals the reduced-motion text");
+    try expect(bandEqual(calm_start, calm_later, 6) and !bandEqual(start, calm_start, 6), "reduced motion shows the scramble text at once");
     std.debug.print("text-fx-demo: all checks passed\n", .{});
 }
 
