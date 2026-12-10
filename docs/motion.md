@@ -55,8 +55,10 @@ On the development machine (i5-13600KF), with 64,000 motions:
 | Sequence, punch, shake or curve tween | 14.0 ns | 15.4 ns |
 
 User instructions per motion and `step` (ReleaseFast, 64,000 motions; with a read of every value in brackets). The
-0.3.0 playback, loop and callback features left the plain path as it was and cost the general path about 26 instructions
-a step (the pause, speed and every-loop checks and the wider evaluation):
+0.3.0 playback, loop and callback features left the plain path as it was. On the general path they first cost about 26
+instructions a step (238.1, the pause, speed and every-loop checks and the wider evaluation); a general slot now keeps
+one byte of timing flags (paused, sped up, flip, delay on every loop, endless sequence), and a root or item with none
+of them set takes a step without those checks, which won back about half of it:
 
 | Kind | 0.2.2 | 0.3.0 |
 |---|---|---|
@@ -64,13 +66,13 @@ a step (the pause, speed and every-loop checks and the wider evaluation):
 | f32 tween with `out_quad` | 26.0 (54.0) | 26.0 (54.0) |
 | vec2 tween | 23.6 (54.6) | 23.6 (54.6) |
 | colour tween | 23.6 (81.6) | 23.6 (77.6) |
-| Sequence, punch, shake or curve tween | 212.6 (244.8) | 238.1 (273.2) |
-| Half plain, half general | 142.2 (177.1) | 157.3 (191.0) |
+| Sequence, punch, shake or curve tween | 212.6 (244.8) | 226.1 (261.3) |
+| Half plain, half general | 142.2 (177.1) | 150.4 (184.1) |
 
 A plain tween takes about 180 bytes, all allocated in `init` (175 bytes of columns, 4 for the free list and half a byte for
-the bit sets). A general slot takes 104 bytes more, which is why only a quarter of the slots have one by default. A bank of
-64,000 slots with the default pool holds about 206 bytes per slot, and about 180 with `general_capacity = 0`. Give a bank that runs
-many sequences, punches or shakes a bigger `general_capacity`; a bank with `general_capacity = capacity` holds about 284 bytes per slot.
+the bit sets). A general slot takes 103 bytes more, which is why only a quarter of the slots have one by default. A bank of
+64,000 slots with the default pool holds about 205 bytes per slot, and about 180 with `general_capacity = 0`. Give a bank that runs
+many sequences, punches or shakes a bigger `general_capacity`; a bank with `general_capacity = capacity` holds about 283 bytes per slot.
 The callback table (`callback_capacity`, 16 by default) adds about 3 KB per bank.
 
 ### Values

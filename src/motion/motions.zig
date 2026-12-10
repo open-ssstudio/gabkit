@@ -265,7 +265,7 @@ pub const Config = struct {
     /// Slots for sequences and for the motions that take the general path: the items of a sequence, punches, rings,
     /// shakes, tweens on a `Curve`, tweens with a duration of zero, `flip` loops, a delay on every loop, the `f64` and
     /// `i64` kinds, motions with callbacks, and a tween that was paused or given a speed. A plain tween (a root tween
-    /// without any of those) does not take one. A general slot costs 104 bytes, a plain one about 180. `null` means a
+    /// without any of those) does not take one. A general slot costs 103 bytes, a plain one about 180. `null` means a
     /// quarter of `capacity`, rounded up. A larger value counts as `capacity`. When this pool is full, starting any of those returns
     /// `error.CapacityExceeded` even if `capacity` has room, so raise it for a bank that runs many sequences.
     general_capacity: ?u32 = null,
@@ -470,7 +470,7 @@ const Columns = struct {
 
     comptime {
         std.debug.assert(slot_bytes == 175);
-        std.debug.assert(general_slot_bytes == 104);
+        std.debug.assert(general_slot_bytes == 103);
     }
 
     fn take(comptime S: type, off: *usize, n: usize, base: ?[*]u8, comptime line: bool) S {
@@ -531,8 +531,7 @@ const Columns = struct {
         x.shape[g] = .tween;
         x.is_seq[g] = false;
         x.width[g] = .one;
-        x.every_loop[g] = false;
-        x.paused[g] = false;
+        x.timing[g] = .{};
         x.speed[g] = 1;
         x.callback[g] = no_callbacks;
         x.frequency[g] = 0;
@@ -581,7 +580,7 @@ const Columns = struct {
 
     fn everyLoop(noalias c: *const Columns, i: usize) bool {
         const g = c.gen_of[i];
-        return g != none and c.g.every_loop[g];
+        return g != none and c.g.timing[g].every_loop;
     }
 
     /// Delay plus all loops, seconds (the delay once per loop with `delay_every_loop`); infinite for infinite loops and
@@ -611,10 +610,7 @@ const General = struct {
     shape: []Shape,
     is_seq: []bool,
     width: []Width,
-    /// `Options.delay_every_loop` (with a delay above zero).
-    every_loop: []bool,
-    /// Roots: `pause`d.
-    paused: []bool,
+    timing: []Timing,
     /// Roots: the factor on the clock's dt (`setSpeed`); below zero plays backwards.
     speed: []f32,
     /// Roots: the entry of `Motions.callbacks`, `no_callbacks` for none. It stays set while the motion's last callback
@@ -641,6 +637,26 @@ const General = struct {
     started: []bool,
     /// Whether the position in the current pass is at or past this slot's start (own delay included).
     reached: []bool,
+};
+
+/// What a general slot's timing adds to the loops of `passOf`. When none is set (`simple`), `step` and `evalAt` take a
+/// path without the pause, speed, every-loop, flip and endless checks, with the same results.
+const Timing = packed struct(u8) {
+    /// `Options.delay_every_loop`, with a delay above zero.
+    every_loop: bool = false,
+    /// `LoopType.flip`.
+    flip: bool = false,
+    /// A sequence with an endless item: one pass that never ends.
+    endless: bool = false,
+    /// Roots: `pause`d.
+    paused: bool = false,
+    /// Roots: a `setSpeed` factor other than 1.
+    sped: bool = false,
+    _: u3 = 0,
+
+    inline fn simple(t: Timing) bool {
+        return @as(u8, @bitCast(t)) == 0;
+    }
 };
 
 /// Which lanes of a general slot move.
@@ -814,8 +830,9 @@ fn get64(lanes: [4][]f32, i: usize) f64 {
     return @bitCast(lo | hi << 32);
 }
 
-/// `evalLanes` for the `f64` and `i64` kinds: the same weights, applied in f64.
-fn evalWide64(noalias c: *const Columns, i: usize, g: usize, p: Pass) void {
+/// `evalLanes` for the `f64` and `i64` kinds: the same weights, applied in f64. Kept out of line, so the common kinds'
+/// evaluation stays short.
+noinline fn evalWide64(noalias c: *const Columns, i: usize, g: usize, p: Pass) void {
     const from = get64(c.from, i);
     const delta = get64(c.delta, i);
     const v = if (!p.started) from else switch (c.g.shape[g]) {
@@ -996,9 +1013,15 @@ fn evalAt(noalias c: *const Columns, i: u32, elapsed: f64, later: bool, base: f6
     const x = &c.g;
     const seq = x.is_seq[g];
     const len = if (seq) x.length[g] else c.duration[i];
-    // A sequence with an endless item has one pass that never ends.
-    const endless = seq and std.math.isInf(len);
-    const p = if (endless) endlessPass(c.delay[i], elapsed) else passOf(c.delay[i], len, c.loops[i], loopTypeOf(fl.loop_type), x.every_loop[g], elapsed);
+    const tm = x.timing[g];
+    // Without anything in `tm` the pass needs neither the every-loop nor the flip arithmetic. `passOf` gets `restart` for
+    // `incremental`, which it treats the same.
+    const p = if (tm.simple())
+        passOf(c.delay[i], len, c.loops[i], if (fl.loop_type == .yoyo) .yoyo else .restart, false, elapsed)
+    else if (tm.endless)
+        endlessPass(c.delay[i], elapsed)
+    else
+        passOf(c.delay[i], len, c.loops[i], loopTypeOf(fl.loop_type), tm.every_loop, elapsed);
     // A root that is not a sequence derives these from its delay and time, like a fast slot (`read`).
     if (seq or fl.mode == .item) {
         x.started[g] = p.started or later;
@@ -1009,7 +1032,7 @@ fn evalAt(noalias c: *const Columns, i: u32, elapsed: f64, later: bool, base: f6
         var ch = x.first[g];
         const inner = later or (p.started and p.index > 0);
         const loop: f64 = @floatFromInt(p.index);
-        const origin = if (endless) x.start[g] else if (x.every_loop[g]) x.start[g] + loop * (@as(f64, c.delay[i]) + x.length[g]) else x.start[g] + loop * x.length[g];
+        const origin = if (tm.endless) x.start[g] else if (tm.every_loop) x.start[g] + loop * (@as(f64, c.delay[i]) + x.length[g]) else x.start[g] + loop * x.length[g];
         // A sequence that has not started shows every item before its start.
         while (ch != none) : (ch = x.next[c.gen_of[ch]]) _ = evalAt(c, ch, if (p.started) p.time - x.offset[c.gen_of[ch]] else -1, inner, origin);
     } else evalLeaf(c, i, g, p);
@@ -1025,10 +1048,10 @@ const Walk = struct {
     /// By general slot.
     is_seq: []bool,
     length: []f64,
-    paused: []bool,
+    timing: []Timing,
     speed: []f32,
     inline fn of(c: *const Columns) Walk {
-        return .{ .flags = c.flags, .elapsed = c.elapsed, .loops = c.loops, .loop_index = c.loop_index, .gen_of = c.gen_of, .is_seq = c.g.is_seq, .length = c.g.length, .paused = c.g.paused, .speed = c.g.speed };
+        return .{ .flags = c.flags, .elapsed = c.elapsed, .loops = c.loops, .loop_index = c.loop_index, .gen_of = c.gen_of, .is_seq = c.g.is_seq, .length = c.g.length, .timing = c.g.timing, .speed = c.g.speed };
     }
 };
 
@@ -1272,21 +1295,21 @@ pub const Motions = struct {
     pub fn pause(m: *Motions, h: Handle) Error!void {
         const i = try m.rootSlot(h);
         const g = try m.generalOf(i);
-        m.col.g.paused[g] = true;
+        m.col.g.timing[g].paused = true;
     }
 
     /// Lets a paused motion run again from where it stopped. A motion that is not paused is left as it is.
     pub fn unpause(m: *Motions, h: Handle) Error!void {
         const i = try m.rootSlot(h);
         const g = m.col.gen_of[i];
-        if (g != none) m.col.g.paused[g] = false;
+        if (g != none) m.col.g.timing[g].paused = false;
     }
 
     /// Whether the root motion or sequence of `h` is paused; false for a stale handle.
     pub fn isPaused(m: *const Motions, h: Handle) bool {
         const i = m.slotIndex(h) orelse return false;
         const g = m.col.gen_of[m.rootOf(i)];
-        return g != none and m.col.g.paused[g];
+        return g != none and m.col.g.timing[g].paused;
     }
 
     /// Multiplies the dt the motion advances by on each `step`: 2 runs twice as fast, 0 holds it (like `pause`), a
@@ -1299,7 +1322,9 @@ pub const Motions = struct {
         const g = m.col.gen_of[i];
         // A plain tween at the default speed stays where it is.
         if (g == none and factor == 1) return;
-        m.col.g.speed[try m.generalOf(i)] = factor;
+        const gs = try m.generalOf(i);
+        m.col.g.speed[gs] = factor;
+        m.col.g.timing[gs].sped = factor != 1;
     }
 
     /// The factor of `setSpeed` (1 unless set); null for a stale handle or an item.
@@ -1671,15 +1696,29 @@ pub const Motions = struct {
             m.release(i);
             return 0;
         }
-        if (w.paused[g]) return 1;
-        const factor = w.speed[g];
-        // A factor of 1 leaves the dt as it is, bit for bit.
         const dt = if (fl.real_clock) real else game;
-        const el = w.elapsed[n] + dt * factor;
-        if (factor < 0 and dt > 0 and !(el > 0)) {
-            // Played backwards to its start: it ends there.
-            m.finishAt(i, 0);
-            return 0;
+        // Most roots run forwards at speed 1: that path has no pause or speed to check.
+        return if (w.timing[g].simple()) m.advance(true, c, w, n, dt) else m.advance(false, c, w, n, dt);
+    }
+
+    /// Moves running general root `n` on by `dt` seconds of its clock. `simple`: its `Timing` has nothing set.
+    inline fn advance(m: *Motions, comptime simple: bool, noalias c: *const Columns, w: Walk, n: usize, dt: f64) u32 {
+        const i: u32 = @intCast(n);
+        const fl = w.flags[n];
+        var el = w.elapsed[n] + dt;
+        var forward = true;
+        if (!simple) {
+            const g = w.gen_of[n];
+            if (w.timing[g].paused) return 1;
+            // A factor of 1 leaves the dt as it is, bit for bit.
+            const factor = w.speed[g];
+            el = w.elapsed[n] + dt * factor;
+            if (factor < 0 and dt > 0 and !(el > 0)) {
+                // Played backwards to its start: it ends there.
+                m.finishAt(i, 0);
+                return 0;
+            }
+            forward = factor >= 0;
         }
         w.elapsed[n] = el;
         const p = evalAt(c, i, el, false, 0);
@@ -1691,8 +1730,8 @@ pub const Motions = struct {
         }
         if (p.index > w.loop_index[n]) {
             w.loop_index[n] = p.index;
-            if (fl.loop_events and factor >= 0) m.push(.loop, i);
-        } else if (p.index < w.loop_index[n]) w.loop_index[n] = p.index;
+            if (fl.loop_events and forward) m.push(.loop, i);
+        } else if (!simple and p.index < w.loop_index[n]) w.loop_index[n] = p.index;
         return 1;
     }
 
@@ -2095,7 +2134,7 @@ pub const Motions = struct {
             c.gen_of[i] = g;
             const x = &c.g;
             x.width[g] = if (spec.kind == .f64 or spec.kind == .i64) .f64 else if (wide) .four else .one;
-            x.every_loop[g] = o.delay_every_loop and o.delay > 0;
+            x.timing[g] = .{ .every_loop = o.delay_every_loop and o.delay > 0, .flip = o.loop_type == .flip };
             x.curve[g] = o.curve;
             x.shape[g] = spec.shape;
             x.is_seq[g] = is_seq;
@@ -2305,6 +2344,7 @@ pub const Motions = struct {
         x.last[gp] = ch;
         x.cursor[gp] = start_time;
         x.length[gp] = @max(x.length[gp], start_time + c.total(ch));
+        x.timing[gp].endless = std.math.isInf(x.length[gp]);
         // The new item shows its start until the sequence reaches it.
         _ = evalAt(&m.col, ch, -1 - start_time, false, 0);
     }

@@ -160,6 +160,36 @@ test "pause holds a plain tween, which moves to the general pool, and it goes on
     try testing.expect(b.isPaused(item));
 }
 
+// A general root takes the simple step only while it is neither paused nor sped: the two paths must agree.
+test "a sequence paused and sped, then back to speed 1, goes on with the bits of one that never was" {
+    var b = try bank(8);
+    defer b.deinit(testing.allocator);
+    var r = try bank(8);
+    defer r.deinit(testing.allocator);
+    var seqs: [2]Handle = undefined;
+    var items: [2][2]Handle = undefined;
+    for ([_]*Motions{ &b, &r }, &seqs, &items) |bk, *seq, *hs| {
+        seq.* = try bk.sequence(.{ .loops = .{ .count = 3 }, .loop_type = .yoyo, .loop_events = true });
+        hs[0] = try bk.append(seq.*, Spec.punch(f32, 0, 2, .{ .duration = 0.5, .frequency = 3 }));
+        hs[1] = try bk.join(seq.*, Spec.tween(f32, 1, 4, .{ .duration = 0.75, .ease = .in_out_sine }));
+    }
+    step(&b, 0.25);
+    try b.setSpeed(seqs[0], 2);
+    step(&b, 0.125);
+    try b.pause(seqs[0]);
+    step(&b, 0.5);
+    try b.unpause(seqs[0]);
+    try b.setSpeed(seqs[0], 1);
+    // `b` is now at 0.5 s, like `r` after the same total.
+    step(&r, 0.5);
+    for (0..12) |_| {
+        step(&b, 0.1);
+        step(&r, 0.1);
+        for (items[0], items[1]) |x, y| try testing.expectEqual(bitsOf(r.get(f32, y)), bitsOf(b.get(f32, x)));
+        try testing.expectEqual(r.pendingEvents(), b.pendingEvents());
+    }
+}
+
 test "seek shows the values of a time at once, reports no loop events, and completes at the end" {
     var b = try bank(8);
     defer b.deinit(testing.allocator);
