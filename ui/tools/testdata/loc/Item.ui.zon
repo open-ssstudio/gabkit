@@ -1,0 +1,12 @@
+.{
+    .kind = .component,
+    .name = "Item",
+    .root = .{
+        .name = "Item",
+        .size = .{ .w = 100, .h = 12 },
+        .text = .{
+            .str = .{ .rich_key = .{ .key = "Shop.apples", .source = "{0} apples" } },
+            .style = "title",
+        },
+    },
+}

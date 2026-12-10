@@ -1051,6 +1051,10 @@ fn addLocBakeTests(b: *std.Build, baker: std.Build.LazyPath, text_api: *std.Buil
     const clash = runLocBake(b, baker, loc, .{ .source = b.path("tests/fixtures/loc/clash") });
     gen_test.root_module.addImport("clash", clash.zig_module);
     gen_test.root_module.addAnonymousImport("blob_clash_vi", .{ .root_source_file = clash.blob(b, "vi") });
+    // Plural keys: the typed accessors, and the blobs of a language with one, three and five forms.
+    const plural = runLocBake(b, baker, loc, .{ .source = b.path("tests/fixtures/loc/plural") });
+    gen_test.root_module.addImport("baked_plural", plural.zig_module);
+    for ([_][]const u8{ "en", "ru", "ja" }) |code| gen_test.root_module.addAnonymousImport(b.fmt("blob_plural_{s}", .{code}), .{ .root_source_file = plural.blob(b, code) });
     const gen_run = b.addRunArtifact(gen_test);
 
     // Regenerate the committed goldens after an intentional format or fixture change.

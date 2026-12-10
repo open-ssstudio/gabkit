@@ -560,7 +560,7 @@ fn carry(old: *const tree.Tree, new: *tree.Tree, gpa: Allocator, scratch: *std.A
             report.carried += 1;
         }
         if (args) {
-            if (new.setTextArgs(id, &n.text_args.?.table)) report.carried += 1 else |err| {
+            if (new.setTextArgsForm(id, &n.text_args.?.table, n.text_args.?.form)) report.carried += 1 else |err| {
                 if (err == error.OutOfMemory) return err;
                 report.dropped += 1;
             }

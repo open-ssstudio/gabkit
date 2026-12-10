@@ -10,6 +10,8 @@
 
 - `Camera2d.punching` is now `punch_spring`.
 - A transform that moves from `px`/`py` to `pivot` now turns about that point too, not about the node's authored pivot. In the battle-result demo the hero sways about its feet instead of its top left corner, so it sits about 10 to 17 px differently while it sways.
+- A locale blob without plural keys is unchanged: still version 1, the same bytes. A blob with them is version 2, which a reader from before this release refuses.
+- A key ending in `#zero`, `#one`, `#two`, `#few`, `#many` or `#other` is now a plural key. See `docs/migrations/0.3.0.md`.
 
 ### Removed
 
@@ -26,6 +28,8 @@
 
 - **Font sets: swap fonts at run time.** `gk_ui_text.Engine.addFontSet` registers a named set of per-style font changes and global fallbacks (also as `.font_sets` in a style catalog), and `useFontSet(name)` makes it current, or `null` the registered fonts. Styles keep their ids, so screens are not recreated. The switch drops coverage results of changed styles and the shaped words and glyphs of fonts no style names any more, keeps the rest, and allocates only during the switch. `ui.Screen.useFontSet(&engine, name)` switches and refreshes the screen's text. `ui-shot` takes `--font-sets FILE --use-font-set NAME` and writes a second picture after the switch (docs/text.md "Font sets").
 - The Vulkan pipeline cache is now also saved once it is warm: after 120 frames with no new pipeline, a worker thread writes `pipeline-cache.bin` (temporary file, then rename), so an app killed in the foreground keeps what it compiled. Before, only background and quit wrote it. The frame thread pays one atomic load per frame and nothing else. The log line reads `saved N bytes in T ms`. The patched SDL gains `GK_GetVulkanPipelinesCreated`; `docs/host.md` "Pipeline cache" has the rule and the prior art.
+
+- **Plural forms in `gk_loc`** (F1). A key can have a form per CLDR plural category (`zero`, `one`, `two`, `few`, `many`, `other`). In the Lokate sheet a plural key is rows named `key#one`, `key#other` and so on. The baker knows the CLDR cardinal rules of every language by its code (`"plural"` in a `languages.json` locale picks another language's), checks that each language has the rows it needs, and writes them into a locale blob version 2. `Catalog.format` and `textArgs` pick the form their count argument selects, with no allocation. New: `Catalog.pluralText`, `category`, `isPlural`, `countArg`, `pluralMarkup`, `pluralPlain`, `pluralRules` and the `gk_loc.plural` module. In `dynamic.json` a param can say `"plural": true`. The generated `text_args` of a plural key returns the form, which `NodeHandle.setTextArgsForm` passes on so rich text shows it, and `LocBridge` keeps one wire per form. See `docs/loc.md` "Plurals" and `docs/formats/loc.md`.
 
 ## 0.2.2 (2026-12-09)
 

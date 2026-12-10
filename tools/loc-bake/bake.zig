@@ -12,6 +12,7 @@ const compare = api.rich_compare;
 const csv = @import("csv.zig");
 const pseudo = @import("pseudo.zig");
 const gen = @import("gen.zig");
+const plurals = @import("plurals.zig");
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 
@@ -87,7 +88,16 @@ pub const Source = struct {
     orphan_links: []const []const u8 = &.{},
 };
 
-pub const Locale = struct { code: []const u8, name: []const u8, pseudo: bool = false, length: bool = false, numbers: loc.numfmt.Symbols = .{} };
+pub const Locale = struct {
+    code: []const u8,
+    name: []const u8,
+    pseudo: bool = false,
+    length: bool = false,
+    numbers: loc.numfmt.Symbols = .{},
+    /// The CLDR plural rules of the language, or null when CLDR has none for the code (a plural key then needs a
+    /// `"plural"` field in languages.json). `--pseudo` and `--length` take the source language's.
+    rules: ?loc.plural.Rules = null,
+};
 
 pub const LocaleBlob = struct {
     locale: Locale,
@@ -113,6 +123,8 @@ const Ctx = struct {
     diags: std.ArrayList(Diag) = .empty,
     errors: u32 = 0,
     warnings: u32 = 0,
+    /// Some table has a plural key, so every language needs plural rules.
+    plural_used: bool = false,
 
     fn add(c: *Ctx, severity: Severity, d: Diag, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
         var full = d;
@@ -135,11 +147,19 @@ const Cell = struct {
 const Row = struct {
     key: []const u8,
     line: u32,
+    /// One cell per locale. For a plural key these are the `other` form's.
     cells: []const Cell,
+    plural: ?PluralRow = null,
+};
+
+/// The other forms of a plural key, by category (zero, one, two, few, many); null where the sheet has no such row.
+const PluralRow = struct {
+    count_arg: u8,
+    forms: [loc.plural.category_count - 1]?[]const Cell = @splat(null),
 };
 
 const DataType = enum { int, float, bool, string };
-const Param = struct { index: u8, source_token: []const u8, data_type: DataType };
+const Param = struct { index: u8, source_token: []const u8, data_type: DataType, plural: bool = false };
 
 const Table = struct {
     name: []const u8,
@@ -194,6 +214,9 @@ pub fn bake(a: Allocator, source: Source, options: Options) Allocator.Error!Resu
         }
     }
     try dyn_input.finish(&ctx);
+    if (ctx.plural_used) if (languages) |langs| for (langs.locales) |l| if (l.rules == null) {
+        try ctx.err(.{ .file = "languages.json", .locale = l.code }, "CLDR has no plural rules for '{s}'; add \"plural\": \"<CLDR locale code>\" to its entry to use another language's", .{l.code});
+    };
 
     const policy_severity: Severity = if (options.missing == .err) .err else .warn;
     if (languages) |langs| {
@@ -223,33 +246,16 @@ pub fn bake(a: Allocator, source: Source, options: Options) Allocator.Error!Resu
     var blobs: std.ArrayList(LocaleBlob) = .empty;
     var all_locales: std.ArrayList(Locale) = .empty;
     try all_locales.appendSlice(a, langs.locales);
-    if (options.pseudo) try all_locales.append(a, .{ .code = pseudo.code, .name = pseudo.name, .pseudo = true, .numbers = pseudo.numbers });
-    if (options.length) try all_locales.append(a, .{ .code = pseudo.length_code, .name = pseudo.length_name, .length = true });
+    // The preview locales show the source language's forms.
+    const source_rules = langs.locales[0].rules;
+    if (options.pseudo) try all_locales.append(a, .{ .code = pseudo.code, .name = pseudo.name, .pseudo = true, .numbers = pseudo.numbers, .rules = source_rules });
+    if (options.length) try all_locales.append(a, .{ .code = pseudo.length_code, .name = pseudo.length_name, .length = true, .rules = source_rules });
     var schema_hash: u64 = 0;
     for (all_locales.items, 0..) |l, li| {
         const specs = try a.alloc(loc.Builder.TableSpec, tables.items.len);
         for (specs, tables.items) |*spec, t| {
             const entries = try a.alloc(loc.Builder.EntrySpec, t.rows.len);
-            for (entries, t.rows) |*entry, row| {
-                const src = row.cells[0];
-                entry.* = .{ .key = row.key, .markup = "", .source_arg_mask = loc.markup.argMask(src.markup) };
-                if (l.pseudo or l.length) {
-                    entry.markup = try pseudo.transformMode(a, src.markup, if (l.pseudo) .pseudo else .length);
-                    continue;
-                }
-                const cell = row.cells[li];
-                switch (cell.kind) {
-                    .text => entry.markup = cell.markup,
-                    .empty => entry.markup = "",
-                    .missing => {
-                        entry.missing = true;
-                        entry.markup = switch (options.fallback) {
-                            .source_language => src.markup,
-                            .key => try keyMarkup(a, t.name, row.key),
-                        };
-                    },
-                }
-            }
+            for (entries, t.rows) |*entry, row| entry.* = try entrySpec(a, row, langs, l, li, options, t.name);
             spec.* = .{ .name = t.name, .entries = entries };
         }
         // Links are the same in every locale.
@@ -261,12 +267,19 @@ pub fn bake(a: Allocator, source: Source, options: Options) Allocator.Error!Resu
             .fallback_key = options.fallback == .key,
             .pseudo = l.pseudo,
             .numbers = l.numbers,
+            .plural_rules = l.rules orelse .{},
             .tables = specs,
             .links = links.items,
         }) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadNumberSymbols => {
                 try ctx.err(.{ .locale = l.code }, "the number symbols are not valid", .{});
+                result.diags = ctx.diags.items;
+                result.errors = ctx.errors;
+                return result;
+            },
+            error.BadPlural => {
+                try ctx.err(.{ .locale = l.code }, "the plural forms do not match the language's rules", .{});
                 result.diags = ctx.diags.items;
                 result.errors = ctx.errors;
                 return result;
@@ -289,8 +302,10 @@ pub fn bake(a: Allocator, source: Source, options: Options) Allocator.Error!Resu
         const keys = try a.alloc([]const u8, t.rows.len);
         const docs = try a.alloc([]const u8, t.rows.len);
         const dynamic = try a.alloc(?[]const gen.Param, t.rows.len);
+        const plural = try a.alloc(?u8, t.rows.len);
         for (t.rows, 0..) |row, i| {
             keys[i] = row.key;
+            plural[i] = if (row.plural) |p| p.count_arg else null;
             docs[i] = row.cells[0].markup;
             dynamic[i] = null;
             if (t.dynamic[i]) |params| {
@@ -299,7 +314,7 @@ pub fn bake(a: Allocator, source: Source, options: Options) Allocator.Error!Resu
                 dynamic[i] = out;
             }
         }
-        g.* = .{ .name = t.name, .first = first, .keys = keys, .docs = docs, .dynamic = dynamic };
+        g.* = .{ .name = t.name, .first = first, .keys = keys, .docs = docs, .dynamic = dynamic, .plural = plural };
         first += @intCast(t.rows.len);
     }
     const gen_locales = try a.alloc(gen.Locale, all_locales.items.len);
@@ -312,6 +327,66 @@ pub fn bake(a: Allocator, source: Source, options: Options) Allocator.Error!Resu
         .tables = gen_tables,
     });
     return result;
+}
+
+/// One entry of one locale's blob, from the validated cells.
+fn entrySpec(a: Allocator, row: Row, langs: Languages, l: Locale, li: usize, options: Options, table: []const u8) Allocator.Error!loc.Builder.EntrySpec {
+    const src = row.cells[0];
+    var entry: loc.Builder.EntrySpec = .{ .key = row.key, .markup = "", .source_arg_mask = loc.markup.argMask(src.markup) };
+    if (row.plural) |p| for (p.forms, 0..) |maybe, c| {
+        const form = maybe orelse continue;
+        if (sourceHasForm(langs, c)) entry.source_arg_mask.? |= loc.markup.argMask(form[0].markup);
+    };
+    const preview = l.pseudo or l.length;
+    if (preview) {
+        entry.markup = try pseudo.transformMode(a, src.markup, if (l.pseudo) .pseudo else .length);
+    } else switch (row.cells[li].kind) {
+        .text => entry.markup = row.cells[li].markup,
+        .empty => entry.markup = "",
+        .missing => {
+            entry.missing = true;
+            entry.markup = switch (options.fallback) {
+                .source_language => src.markup,
+                .key => try keyMarkup(a, table, row.key),
+            };
+        },
+    }
+    const p = row.plural orelse return entry;
+
+    // The forms the language has, `other` last. A form with no translation shows the language's own `other` when that
+    // is translated, else the source language's form, else `other` of the source.
+    const mask = (l.rules orelse loc.plural.Rules{}).mask();
+    // `other` is flagged by its own cell: a missing `few` before it must not mark it.
+    const other_missing = entry.missing;
+    var forms: std.ArrayList(loc.Builder.FormSpec) = .empty;
+    for (0..loc.plural.category_count) |c| {
+        if (mask & (@as(u8, 1) << @intCast(c)) == 0) continue;
+        const category: loc.Category = @enumFromInt(c);
+        if (category == .other) {
+            try forms.append(a, .{ .category = .other, .markup = entry.markup, .missing = other_missing });
+            continue;
+        }
+        const cells = p.forms[c].?;
+        const source_form = sourceHasForm(langs, c);
+        if (preview) {
+            try forms.append(a, .{ .category = category, .markup = try pseudo.transformMode(a, cells[0].markup, if (l.pseudo) .pseudo else .length) });
+            continue;
+        }
+        switch (cells[li].kind) {
+            .text => try forms.append(a, .{ .category = category, .markup = cells[li].markup }),
+            .empty => try forms.append(a, .{ .category = category, .markup = "" }),
+            .missing => {
+                entry.missing = true;
+                const markup = if (!(row.cells[li].kind == .missing)) entry.markup else switch (options.fallback) {
+                    .source_language => if (source_form) cells[0].markup else src.markup,
+                    .key => try keyMarkup(a, table, try std.fmt.allocPrint(a, "{s}#{s}", .{ row.key, @tagName(category) })),
+                };
+                try forms.append(a, .{ .category = category, .markup = markup, .missing = true });
+            },
+        }
+    }
+    entry.plural = .{ .count_arg = p.count_arg, .forms = forms.items };
+    return entry;
 }
 
 /// Names the generated module defines at its top level; a table of that name would collide with them.
@@ -425,7 +500,16 @@ fn parseLanguages(ctx: *Ctx, bytes: []const u8, options: Options) Allocator.Erro
             ok = false;
             continue;
         };
-        try locales.append(ctx.a, .{ .code = code.?.string, .name = name.?.string, .numbers = numbers });
+        var rules = plurals.rulesFor(code.?.string);
+        if (item.object.get("plural")) |chosen| {
+            rules = if (chosen == .string) plurals.rulesFor(chosen.string) else null;
+            if (rules == null) {
+                try ctx.err(.{ .file = file, .locale = code.?.string }, "\"plural\" must be a CLDR locale code that has plural rules, such as \"ru\"", .{});
+                ok = false;
+                continue;
+            }
+        }
+        try locales.append(ctx.a, .{ .code = code.?.string, .name = name.?.string, .numbers = numbers, .rules = rules });
     }
     if (!ok) return null;
     if (!std.mem.eql(u8, locales.items[0].code, src.?.string)) {
@@ -655,13 +739,26 @@ fn parseDynamicEntry(ctx: *Ctx, out: *Dynamic, table: []const u8, e: Value) Allo
             ok = false;
             continue;
         };
+        const selects = p.object.get("plural");
+        if (selects != null and selects.? != .bool) {
+            try ctx.err(diag, "param {d}: \"plural\" must be true or false", .{index.?.integer});
+            ok = false;
+            continue;
+        }
         try list.append(ctx.a, .{
             .index = @intCast(index.?.integer),
             .source_token = if (token != null and token.? == .string) token.?.string else "",
             .data_type = data_type,
+            .plural = selects != null and selects.?.bool,
         });
     }
     if (!ok) return;
+    var selecting: usize = 0;
+    for (list.items) |p| selecting += @intFromBool(p.plural);
+    if (selecting > 1) {
+        try ctx.err(diag, "only one param can have \"plural\": true (the count that picks the form)", .{});
+        return;
+    }
     std.mem.sort(Param, list.items, {}, struct {
         fn less(_: void, x: Param, y: Param) bool {
             return x.index < y.index;
@@ -732,10 +829,46 @@ fn bakeTable(ctx: *Ctx, ts: TableSource, langs: Languages, names: rich.Names, dy
     var dynamic: std.ArrayList(?[]const Param) = .empty;
     var seen: std.StringHashMapUnmanaged(u32) = .empty;
     const before = ctx.errors;
+
+    // Plural keys are several rows, `<key>#one`, `<key>#other` and so on. Gather them first so that the order of the
+    // rows does not matter: the key takes the place of its `other` row.
+    var groups: std.StringHashMapUnmanaged(*PluralGroup) = .empty;
+    for (rows[1..]) |row| {
+        const split = splitPluralKey(row.cells[0]) orelse continue;
+        const slot = try groups.getOrPut(a, split.base);
+        if (!slot.found_existing) {
+            slot.value_ptr.* = try a.create(PluralGroup);
+            slot.value_ptr.*.* = .{};
+        }
+        const g = slot.value_ptr.*;
+        const index = @intFromEnum(split.category);
+        if (g.rows[index]) |first| {
+            var d = base;
+            d.line = row.line;
+            d.key = row.cells[0];
+            try ctx.err(d, "duplicate key (first on line {d})", .{first.line});
+        } else g.rows[index] = row;
+    }
+
     for (rows[1..]) |row| {
         var d = base;
         d.line = row.line;
-        const key = row.cells[0];
+        var key = row.cells[0];
+        var group: ?*PluralGroup = null;
+        if (splitPluralKey(key)) |split| {
+            const g = groups.get(split.base).?;
+            if (split.category != .other) {
+                if (g.rows[@intFromEnum(loc.Category.other)] == null and !g.reported) {
+                    g.reported = true;
+                    d.key = key;
+                    try ctx.err(d, "the plural key '{s}' has no '{s}#other' row (every language has an `other` form)", .{ split.base, split.base });
+                }
+                continue;
+            }
+            key = split.base;
+            group = g;
+            ctx.plural_used = true;
+        }
         d.key = key;
         if (!validKey(key)) {
             d.key = "";
@@ -757,15 +890,7 @@ fn bakeTable(ctx: *Ctx, ts: TableSource, langs: Languages, names: rich.Names, dy
         }
         slot.value_ptr.* = row.line;
 
-        const cells = try a.alloc(Cell, langs.locales.len);
-        for (cells, row.cells[1..]) |*cell, raw| {
-            cell.* = if (raw.len == 0)
-                .{ .kind = .missing }
-            else if (std.mem.eql(u8, raw, "\\e"))
-                .{ .kind = .empty }
-            else
-                .{ .kind = .text, .markup = raw };
-        }
+        const cells = try parseCells(a, row.cells[1..]);
 
         // The source cell first: every locale falls back to it, so it must exist and parse.
         var source_ok = true;
@@ -777,7 +902,7 @@ fn bakeTable(ctx: *Ctx, ts: TableSource, langs: Languages, names: rich.Names, dy
                 source_ok = false;
             },
             .empty => {},
-            .text => source_ok = try checkCell(ctx, d, cells[0].markup, null, names),
+            .text => source_ok = try checkCell(ctx, d, cells[0].markup, null, names, null),
         }
         for (cells[1..], 1..) |cell, li| {
             d.locale = langs.locales[li].code;
@@ -789,7 +914,7 @@ fn bakeTable(ctx: *Ctx, ts: TableSource, langs: Languages, names: rich.Names, dy
                 },
                 .text => {
                     const src_markup: ?[]const u8 = if (source_ok and cells[0].kind == .text) cells[0].markup else null;
-                    _ = try checkCell(ctx, d, cell.markup, src_markup, names);
+                    _ = try checkCell(ctx, d, cell.markup, src_markup, names, null);
                 },
             }
         }
@@ -803,12 +928,35 @@ fn bakeTable(ctx: *Ctx, ts: TableSource, langs: Languages, names: rich.Names, dy
         };
 
         var params: ?[]const Param = null;
-        if (try dyn.find(a, ts.name, key)) |entry| {
+        const found = try dyn.find(a, ts.name, key);
+        var count_arg: u8 = 0;
+        if (found) |entry| {
             entry.used = true;
             params = entry.params;
-            if (source_ok) try checkDynamic(ctx, d, entry, cells[0], langs.locales[0].code);
+            for (entry.params) |p| if (p.plural) {
+                count_arg = p.index;
+            };
         }
-        try out.append(a, .{ .key = key, .line = row.line, .cells = cells });
+        var plural_row: ?PluralRow = null;
+        if (group) |g| {
+            if (found) |entry| try checkCountParam(ctx, d, entry, count_arg);
+            plural_row = try bakeForms(ctx, d, g, count_arg, langs, names, missing, cells, source_ok, header.cells.len);
+        } else if (found) |entry| for (entry.params) |p| if (p.plural) {
+            var diag = d;
+            diag.locale = "";
+            diag.column = 0;
+            try ctx.err(diag, "param {d} is marked \"plural\" but the key has no plural rows ('{s}#other' and so on)", .{ p.index, key });
+        };
+        if (found) |entry| if (source_ok) {
+            var texts: std.ArrayList([]const u8) = .empty;
+            try texts.append(a, cells[0].markup);
+            if (plural_row) |p| for (p.forms, 0..) |maybe, c| {
+                const form = maybe orelse continue;
+                if (sourceHasForm(langs, c) and form[0].kind == .text) try texts.append(a, form[0].markup);
+            };
+            try checkDynamic(ctx, d, entry, texts.items, langs.locales[0].code);
+        };
+        try out.append(a, .{ .key = key, .line = row.line, .cells = cells, .plural = plural_row });
         try dynamic.append(a, params);
     }
     if (ctx.errors != before) return null;
@@ -818,6 +966,111 @@ fn bakeTable(ctx: *Ctx, ts: TableSource, langs: Languages, names: rich.Names, dy
     return .{ .name = ts.name, .rows = out.items, .dynamic = dynamic.items, .links = links.items };
 }
 
+fn parseCells(a: Allocator, raw_cells: []const []const u8) Allocator.Error![]Cell {
+    const cells = try a.alloc(Cell, raw_cells.len);
+    for (cells, raw_cells) |*cell, raw| {
+        cell.* = if (raw.len == 0)
+            .{ .kind = .missing }
+        else if (std.mem.eql(u8, raw, "\\e"))
+            .{ .kind = .empty }
+        else
+            .{ .kind = .text, .markup = raw };
+    }
+    return cells;
+}
+
+// ---- plural keys -------------------------------------------------------------------------------------------
+
+/// The rows of one plural key by category; `reported` is set once its missing `other` row has been reported.
+const PluralGroup = struct {
+    rows: [loc.plural.category_count]?csv.Row = @splat(null),
+    reported: bool = false,
+};
+
+const SplitKey = struct { base: []const u8, category: loc.Category };
+
+/// `items#few` is the `few` form of the key `items`. Any other key, `#` included, is a plain key.
+fn splitPluralKey(key: []const u8) ?SplitKey {
+    const hash = std.mem.lastIndexOfScalar(u8, key, '#') orelse return null;
+    const category = std.meta.stringToEnum(loc.Category, key[hash + 1 ..]) orelse return null;
+    return .{ .base = key[0..hash], .category = category };
+}
+
+/// Whether the source language has the form of category index `c` (0..4, `other` excluded).
+fn sourceHasForm(langs: Languages, c: usize) bool {
+    const rules = langs.locales[0].rules orelse return false;
+    return rules.mask() & (@as(u8, 1) << @intCast(c)) != 0;
+}
+
+/// The count param must be a number.
+fn checkCountParam(ctx: *Ctx, d: Diag, entry: *DynEntry, count_arg: u8) Allocator.Error!void {
+    var diag = d;
+    diag.file = "dynamic.json";
+    diag.line = 0;
+    diag.locale = "";
+    diag.column = 0;
+    const param = for (entry.params) |p| {
+        if (p.index == count_arg) break p;
+    } else {
+        try ctx.err(diag, "the plural count is param {d}, which is not declared (mark the count param with \"plural\": true)", .{count_arg});
+        return;
+    };
+    if (param.data_type == .bool or param.data_type == .string) {
+        try ctx.err(diag, "the plural count is param {d}, which must be an int or a float, not a {s}", .{ count_arg, @tagName(param.data_type) });
+    }
+}
+
+/// Checks the forms of one plural key against what each language needs and returns the cells of every form row.
+/// A language reads the rows of its own categories: a `few` row is used by Russian and ignored by English.
+fn bakeForms(ctx: *Ctx, base: Diag, g: *PluralGroup, count_arg: u8, langs: Languages, names: rich.Names, missing: *std.ArrayList(MissingCell), other: []const Cell, source_ok: bool, width: usize) Allocator.Error!PluralRow {
+    const a = ctx.a;
+    var out: PluralRow = .{ .count_arg = count_arg };
+    const other_row = g.rows[@intFromEnum(loc.Category.other)].?;
+    const key = base.key;
+    const src_other: ?[]const u8 = if (source_ok and other[0].kind == .text) other[0].markup else null;
+    for (0..loc.plural.category_count - 1) |c| {
+        const bit = @as(u8, 1) << @intCast(c);
+        const name = @tagName(@as(loc.Category, @enumFromInt(c)));
+        const form_row = g.rows[c] orelse {
+            for (langs.locales) |l| {
+                const rules = l.rules orelse continue;
+                if (rules.mask() & bit == 0) continue;
+                var d = base;
+                d.line = other_row.line;
+                d.locale = "";
+                d.column = 0;
+                try ctx.err(d, "the plural key '{s}' needs a row '{s}#{s}': {s} has that form", .{ key, key, name, l.code });
+                break;
+            }
+            continue;
+        };
+        var d = base;
+        d.line = form_row.line;
+        d.key = form_row.cells[0];
+        if (form_row.cells.len != width) {
+            try ctx.err(d, "the row has {d} cells, the header has {d}", .{ form_row.cells.len, width });
+            continue;
+        }
+        const cells = try parseCells(a, form_row.cells[1..]);
+        out.forms[c] = cells;
+        for (langs.locales, cells, 0..) |l, cell, li| {
+            if ((l.rules orelse continue).mask() & bit == 0) continue;
+            d.locale = l.code;
+            d.column = @intCast(li + 2);
+            switch (cell.kind) {
+                .missing => if (li == 0) {
+                    try ctx.err(d, "the source-language cell is empty (write \\e for an intentionally empty string)", .{});
+                } else try missing.append(a, .{ .table = base.table, .key = try std.fmt.allocPrint(a, "{s}#{s}", .{ key, name }), .locale = @intCast(li) }),
+                .empty => if (li != 0 and src_other != null) {
+                    try ctx.err(d, "the translation is \\e (an intentionally empty string) but the source is not; leave the cell empty to mark it missing", .{});
+                },
+                .text => _ = try checkCell(ctx, d, cell.markup, src_other, names, count_arg),
+            }
+        }
+    }
+    return out;
+}
+
 fn joinCodes(a: Allocator, langs: Languages) Allocator.Error![]u8 {
     var w: std.Io.Writer.Allocating = .init(a);
     for (langs.locales, 0..) |l, i| w.writer.print("{s}{s}", .{ if (i == 0) "" else ", ", l.code }) catch return error.OutOfMemory;
@@ -825,7 +1078,8 @@ fn joinCodes(a: Allocator, langs: Languages) Allocator.Error![]u8 {
     return w.toOwnedSlice();
 }
 
-fn checkDynamic(ctx: *Ctx, d: Diag, entry: *DynEntry, source_cell: Cell, source_locale: []const u8) Allocator.Error!void {
+/// `source_markups` is the source text, and for a plural key every source form: the params are the union of their arguments.
+fn checkDynamic(ctx: *Ctx, d: Diag, entry: *DynEntry, source_markups: []const []const u8, source_locale: []const u8) Allocator.Error!void {
     var diag = d;
     diag.file = "dynamic.json";
     diag.line = 0;
@@ -833,9 +1087,11 @@ fn checkDynamic(ctx: *Ctx, d: Diag, entry: *DynEntry, source_cell: Cell, source_
     diag.column = 2;
     var expect: u16 = 0;
     for (entry.params) |p| expect |= @as(u16, 1) << @intCast(p.index);
-    const markup = if (source_cell.kind == .text) source_cell.markup else "";
-    try checkSpecifiers(ctx, diag, entry, markup);
-    const have = loc.markup.argMask(markup);
+    var have: u16 = 0;
+    for (source_markups) |markup| {
+        try checkSpecifiers(ctx, diag, entry, markup);
+        have |= loc.markup.argMask(markup);
+    }
     if (have == expect) return;
     const missing_bits = expect & ~have;
     const extra_bits = have & ~expect;
@@ -907,7 +1163,8 @@ fn reasonText(reason: rich.Reason) []const u8 {
 }
 
 /// Validate a cell. Without `source` it is the source-language cell itself. Returns false when it has errors.
-fn checkCell(ctx: *Ctx, d: Diag, markup: []const u8, source: ?[]const u8, names: rich.Names) Allocator.Error!bool {
+/// `exempt_arg` is a plural form's count argument, which a form may leave out or add: "One apple" has no `{0}`.
+fn checkCell(ctx: *Ctx, d: Diag, markup: []const u8, source: ?[]const u8, names: rich.Names, exempt_arg: ?u8) Allocator.Error!bool {
     var scratch = std.heap.ArenaAllocator.init(ctx.a);
     defer scratch.deinit();
     const arena = scratch.allocator();
@@ -950,10 +1207,12 @@ fn checkCell(ctx: *Ctx, d: Diag, markup: []const u8, source: ?[]const u8, names:
                 ok = false;
             },
             .missing_token => |token| {
+                if (isCountArg(token, exempt_arg)) continue;
                 try ctx.err(d, "the translation is missing {s} '{s}' that the source has", .{ tokenKind(token.kind), try tokenName(arena, token) });
                 ok = false;
             },
             .extra_token => |token| {
+                if (isCountArg(token, exempt_arg)) continue;
                 try ctx.err(d, "the translation has {s} '{s}' at byte {d} that the source does not have", .{ tokenKind(token.kind), try tokenName(arena, token), offset });
                 ok = false;
             },
@@ -961,6 +1220,10 @@ fn checkCell(ctx: *Ctx, d: Diag, markup: []const u8, source: ?[]const u8, names:
         }
     }
     return ok;
+}
+
+fn isCountArg(token: rich.Token, exempt_arg: ?u8) bool {
+    return exempt_arg != null and token.kind == .argument and token.name[0] == '0' + exempt_arg.?;
 }
 
 fn reportInternal(ctx: *Ctx, d: Diag, e: anyerror) Allocator.Error!bool {

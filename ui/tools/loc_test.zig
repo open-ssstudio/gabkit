@@ -403,4 +403,88 @@ test "Screen.useFontSet refreshes its text, also for a set already in effect, an
     var other = try shaped.Engine.init(a, std.testing.io, .{});
     defer other.deinit();
     try std.testing.expectError(error.FontLoad, screen.useFontSet(&other, null));
+
+test "a plural key shows the form its count selects, through setTextArgsForm" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    var screen = try env.screen();
+    defer screen.deinit();
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const apples = screen.runtime.find("Apples").?;
+
+    // One key in two languages, built here: English has one and other, Russian also few and many.
+    const en_rules: loc.plural.Rules = .{ .one = "i = 1 and v = 0" };
+    const ru_rules: loc.plural.Rules = .{
+        .one = "v = 0 and i % 10 = 1 and i % 100 != 11",
+        .few = "v = 0 and i % 10 = 2..4 and i % 100 != 12..14",
+        .many = "v = 0 and i % 10 = 0 or v = 0 and i % 10 = 5..9 or v = 0 and i % 100 = 11..14",
+    };
+    const en_blob_p = try loc.Builder.build(scratch.allocator(), .{ .locale = "en", .source_locale = "en", .plural_rules = en_rules, .tables = &.{.{ .name = "Shop", .entries = &.{
+        .{ .key = "apples", .markup = "{0} apples", .plural = .{ .forms = &.{
+            .{ .category = .one, .markup = "One <b>apple</b>" },
+            .{ .category = .other, .markup = "{0} apples" },
+        } } },
+    } }} });
+    const ru_blob_p = try loc.Builder.build(scratch.allocator(), .{ .locale = "ru", .source_locale = "en", .plural_rules = ru_rules, .tables = &.{.{ .name = "Shop", .entries = &.{
+        .{ .key = "apples", .markup = "{0} яблока*", .plural = .{ .forms = &.{
+            .{ .category = .one, .markup = "{0} яблоко" },
+            .{ .category = .few, .markup = "{0} яблока" },
+            .{ .category = .many, .markup = "{0} яблок" },
+            .{ .category = .other, .markup = "{0} яблока*" },
+        } } },
+    } }} });
+    var en = try loc.Catalog.load(en_blob_p);
+    var ru = try loc.Catalog.load(ru_blob_p);
+    var bridge = try Bridge.init(a, &en, "en", false, names);
+    defer bridge.deinit();
+    try std.testing.expectEqual(@as(u32, 0), bridge.rejected());
+    try bridge.attach(&screen);
+
+    var out: loc.TextArgs = undefined;
+    var buf: [64]u8 = undefined;
+    const cases = [_]struct { catalog: *loc.Catalog, tag: []const u8, count: i64, text: []const u8 }{
+        .{ .catalog = &en, .tag = "en", .count = 1, .text = "One apple" },
+        .{ .catalog = &en, .tag = "en", .count = 5, .text = "5 apples" },
+        .{ .catalog = &ru, .tag = "ru", .count = 21, .text = "21 яблоко" },
+        .{ .catalog = &ru, .tag = "ru", .count = 3, .text = "3 яблока" },
+        .{ .catalog = &ru, .tag = "ru", .count = 11, .text = "11 яблок" },
+    };
+    for (cases) |c| {
+        try bridge.switchTo(c.catalog, c.tag, false);
+        const id = c.catalog.find("Shop.apples").?;
+        try c.catalog.textArgs(id, &.{.{ .int = c.count }}, &out, &buf);
+        try screen.runtime.setTextArgsForm(apples, &out, @intFromEnum(c.catalog.category(id, .{ .int = c.count })));
+        _ = try screen.frame();
+        try std.testing.expectEqualStrings(c.text, try shown(scratch.allocator(), &screen, "Apples"));
+    }
+    // With no form the text shows `other`, and a form the language does not have does too.
+    try bridge.switchTo(&en, "en", false);
+    try screen.runtime.setTextArgs(apples, &out);
+    _ = try screen.frame();
+    try std.testing.expectEqualStrings("11 apples", try shown(scratch.allocator(), &screen, "Apples"));
+    try screen.runtime.setTextArgsForm(apples, &out, @intFromEnum(loc.Category.few));
+    _ = try screen.frame();
+    try std.testing.expectEqualStrings("11 apples", try shown(scratch.allocator(), &screen, "Apples"));
+    try std.testing.expectError(error.InvalidValue, screen.runtime.setTextArgsForm(apples, &out, 6));
+}
+
+test "a reused list item does not keep the plural form of its last use" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    var screen = try env.screen();
+    defer screen.deinit();
+    const parent: ui.tree.Id = 0; // the screen root
+    var out: loc.TextArgs = @splat(null);
+    out[0] = "3";
+    const first = try screen.addItem(parent, "Item");
+    try screen.runtime.setTextArgsForm(first, &out, @intFromEnum(loc.Category.few));
+    try std.testing.expectEqual(@as(u8, 3), screen.runtime.readNode(first).?.text_args.?.form);
+    try screen.removeItem(first);
+    // One item in the pool, so the next one takes the same nodes.
+    const second = try screen.addItem(parent, "Item");
+    try std.testing.expectEqual(ui.tree.default_text_form, screen.runtime.readNode(second).?.text_args.?.form);
+    try std.testing.expect(screen.runtime.readNode(second).?.text_args.?.table[0] == null);
 }

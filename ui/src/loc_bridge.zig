@@ -1,7 +1,9 @@
 //! Connects a GabKit `loc` catalog to the UI's `Localize` hook without either package importing the other.
 //!
 //! `Catalog` is duck-typed: any type with `find(name) ?u32`, `entryCount()`, `name(id)`, `markupOf(id)`, `noteUse(id)` and
-//! `textByName(name)` (GabKit's `loc.Catalog` is one). The bridge parses each entry's GKRT markup once per language
+//! `textByName(name)` (GabKit's `loc.Catalog` is one). A catalog that also has `isPlural(id)`, `pluralRules()` (with `mask()`) and
+//! `pluralMarkup(id, category)` has plural keys: the bridge keeps one wire per form, and `Localize.lookupRichForm`
+//! hands out the one a text asked for with `setTextArgsForm`. The bridge parses each entry's GKRT markup once per language
 //! switch, with the game's own `rich.Names`, and retains the encoded wire. `lookupRich` then hands the tree a retained
 //! slice, so a frame never parses or allocates. An entry whose markup the names reject has no wire and the tree uses
 //! the source baked into the screen.
@@ -41,13 +43,19 @@ pub fn LocBridge(comptime Catalog: type) type {
             rtl: bool,
             /// One slot per entry id; null where the markup does not parse against `names`.
             wires: []const ?[]const u8,
+            /// Per entry id: 0, or one more than the index of its forms in `form_wires`. Empty without plural keys.
+            plural_slot: []const u32,
+            /// One row per plural entry: the wire of each category the language has, indexed by CLDR category (zero to
+            /// many). `other` is in `wires`; null where the language lacks the category or its markup was rejected.
+            form_wires: []const [5]?[]const u8,
+            plural_mask: u8,
             rejected: u32,
             /// The last 16 `rich_key` names that are not in the catalog, so each is logged once (dev builds).
             unknown: [16]u64 = @splat(0),
             unknown_next: u8 = 0,
 
             fn localize(s: *State) tree.Localize {
-                return .{ .ptr = s, .lookup = lookup, .lookupRich = lookupRich };
+                return .{ .ptr = s, .lookup = lookup, .lookupRich = lookupRich, .lookupRichForm = lookupRichForm };
             }
 
             fn lookup(ptr: *anyopaque, key: []const u8) []const u8 {
@@ -63,6 +71,16 @@ pub fn LocBridge(comptime Catalog: type) type {
                 };
                 s.catalog.noteUse(id);
                 return s.wires[id];
+            }
+
+            fn lookupRichForm(ptr: *anyopaque, key: []const u8, form: u8) ?[]const u8 {
+                const s: *State = @ptrCast(@alignCast(ptr));
+                const id = s.catalog.find(key) orelse return lookupRich(ptr, key);
+                // `other`, a form the language lacks and an entry that is not plural all use the entry's own wire.
+                if (form >= 5 or s.plural_mask & (@as(u8, 1) << @intCast(form)) == 0 or s.plural_slot.len == 0 or s.plural_slot[id] == 0)
+                    return lookupRich(ptr, key);
+                s.catalog.noteUse(id);
+                return s.form_wires[s.plural_slot[id] - 1][form];
             }
 
             fn noteUnknown(s: *State, key: []const u8) void {
@@ -174,6 +192,14 @@ pub fn LocBridge(comptime Catalog: type) type {
             const count = catalog.entryCount();
             const wires = try a.alloc(?[]const u8, count);
             var rejected_count: u32 = 0;
+            const has_plurals = comptime @hasDecl(Catalog, "isPlural");
+            const plural_mask: u8 = if (has_plurals) catalog.pluralRules().mask() else 0;
+            var plural_slot: []u32 = &.{};
+            var form_wires: std.ArrayList([5]?[]const u8) = .empty;
+            if (has_plurals) {
+                plural_slot = try a.alloc(u32, count);
+                @memset(plural_slot, 0);
+            }
             var scratch = std.heap.ArenaAllocator.init(gpa);
             defer scratch.deinit();
             for (wires, 0..) |*slot, i| {
@@ -189,6 +215,24 @@ pub fn LocBridge(comptime Catalog: type) type {
                         });
                     },
                 }
+                if (has_plurals and catalog.isPlural(id)) {
+                    var forms: [5]?[]const u8 = @splat(null);
+                    for (&forms, 0..) |*form, c| {
+                        if (plural_mask & (@as(u8, 1) << @intCast(c)) == 0) continue;
+                        _ = scratch.reset(.retain_capacity);
+                        switch (try encode(scratch.allocator(), catalog.pluralMarkup(id, @enumFromInt(c)), names)) {
+                            .wire => |wire| form.* = try a.dupe(u8, wire),
+                            .rejected => |why| {
+                                rejected_count += 1;
+                                if (dev) log.warn("form {d} of entry '{s}' is rejected by the rich-text names ({s} at byte {d}); its screens use the baked source", .{
+                                    c, catalog.name(id), why.reason, why.offset,
+                                });
+                            },
+                        }
+                    }
+                    try form_wires.append(a, forms);
+                    plural_slot[i] = @intCast(form_wires.items.len);
+                }
             }
             state.* = .{
                 .arena = undefined,
@@ -197,6 +241,9 @@ pub fn LocBridge(comptime Catalog: type) type {
                 .language = try a.dupe(u8, tag),
                 .rtl = rtl,
                 .wires = wires,
+                .plural_slot = plural_slot,
+                .form_wires = form_wires.items,
+                .plural_mask = plural_mask,
                 .rejected = rejected_count,
             };
             state.arena = arena;

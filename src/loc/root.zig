@@ -11,6 +11,10 @@ const hash = @import("gk_hash");
 pub const layout = @import("layout.zig");
 pub const markup = @import("markup.zig");
 pub const builder = @import("builder.zig");
+/// CLDR plural categories and rules (`Category`, `Rules`, `Operands`).
+pub const plural = @import("plural.zig");
+/// The plural form a number selects.
+pub const Category = plural.Category;
 pub const Builder = builder;
 /// Number formatting (`{n:SPEC}`), re-exported so a game needs no second import.
 pub const numfmt = @import("gk_numfmt");
@@ -45,6 +49,10 @@ pub const Catalog = struct {
     links_len: u32,
     pool_off: u32,
     flags: u16,
+    /// Version 2: where the plural records start, how many keys are plural, and the locale's rules (empty when none).
+    variants_off: u32 = 0,
+    variants_count: u32 = 0,
+    plural_rules: plural.Rules = .{},
     /// The locale's number symbols for `{n:SPEC}`; borrows the blob.
     numbers: numfmt.Symbols = .{},
     log_state: LogState = .{},
@@ -107,10 +115,14 @@ pub const Catalog = struct {
         const f = layout;
         if (blob.len < f.header_size) return error.CorruptData;
         if (!std.mem.eql(u8, blob[0..4], &f.magic)) return error.CorruptData;
-        if (f.rd16(blob, f.h.version) != f.version) return error.VersionMismatch;
+        const version = f.rd16(blob, f.h.version);
+        if (version != f.version and version != f.version_plurals) return error.VersionMismatch;
         const flags = f.rd16(blob, f.h.flags);
         if (flags & ~f.HeaderFlags.known != 0) return error.CorruptData;
-        if (f.rd32(blob, f.h.variants_count) != 0 or f.rd32(blob, f.h.variants_off) != 0) return error.UnsupportedVariants;
+        const variants_off = f.rd32(blob, f.h.variants_off);
+        const variants_count = f.rd32(blob, f.h.variants_count);
+        if (version == f.version and (variants_count != 0 or variants_off != 0)) return error.UnsupportedVariants;
+        if ((variants_count == 0) != (variants_off == 0)) return error.CorruptData;
 
         const entry_count = f.rd32(blob, f.h.entry_count);
         const table_count = f.rd32(blob, f.h.table_count);
@@ -131,6 +143,8 @@ pub const Catalog = struct {
             .links_len = links_len,
             .pool_off = pool_off,
             .flags = flags,
+            .variants_off = variants_off,
+            .variants_count = variants_count,
         };
         if (pool_off + @as(u64, pool_len) != blob.len) return error.CorruptData;
         if (!inBounds(blob, c.tables_off, @as(u64, table_count) * f.table_size) or
@@ -146,6 +160,8 @@ pub const Catalog = struct {
         if (numbers_len == 0 and numbers_off != 0) return error.CorruptData;
         const number_bytes = c.pool(numbers_off, numbers_len) orelse return error.CorruptData;
         c.numbers = numfmt.Symbols.decode(number_bytes) orelse return error.CorruptData;
+
+        const record_size = try c.checkVariants();
 
         var covered: u32 = 0;
         for (0..table_count) |t| {
@@ -163,11 +179,48 @@ pub const Catalog = struct {
                 c.pool(f.rd32(row, f.e.markup_off), f.rd32(row, f.e.markup_len)) == null or
                 c.pool(f.rd32(row, f.e.plain_off), f.rd32(row, f.e.plain_len)) == null) return error.CorruptData;
             if (f.rd16(row, f.e.flags) & ~f.EntryFlags.known != 0 or f.rd16(row, f.e.arg_mask) >= 1 << 10 or
-                f.rd32(row, f.e.variants) != 0) return error.CorruptData;
+                !c.validRecord(f.rd32(row, f.e.variants), record_size)) return error.CorruptData;
         }
         for (0..slots) |i| if (f.rd32(blob, c.index_off + i * 4) > entry_count) return error.CorruptData;
         try c.checkLinks();
         return c;
+    }
+
+    /// Checks the plural rules, the section bounds and every form of a version 2 blob; returns the size of one record
+    /// (0 when there are none).
+    fn checkVariants(c: *Catalog) LoadError!u32 {
+        const f = layout;
+        if (c.variants_count == 0) return 0;
+        if (!inBounds(c.blob, c.variants_off, f.variants_prefix_size)) return error.CorruptData;
+        const prefix = c.blob[c.variants_off..];
+        inline for (.{ "zero", "one", "two", "few", "many" }, 0..) |rule_name, i| {
+            @field(c.plural_rules, rule_name) = c.pool(f.rd32(prefix, i * 8), f.rd32(prefix, i * 8 + 4)) orelse return error.CorruptData;
+        }
+        if (!c.plural_rules.valid()) return error.CorruptData;
+        const forms: u32 = @popCount(c.plural_rules.mask());
+        const record_size = f.variant_header_size + forms * f.form_size;
+        const total = f.variants_prefix_size + @as(u64, c.variants_count) * record_size;
+        if (c.variants_off + total > c.pool_off) return error.CorruptData;
+        for (0..c.variants_count) |r| {
+            const record = c.blob[c.variants_off + f.variants_prefix_size + r * record_size ..];
+            if (record[0] > 9 or record[1] != 0 or record[2] != 0 or record[3] != 0) return error.CorruptData;
+            for (0..forms) |i| {
+                const slot = record[f.variant_header_size + i * f.form_size ..];
+                if (c.pool(f.rd32(slot, f.form.markup_off), f.rd32(slot, f.form.markup_len)) == null or
+                    c.pool(f.rd32(slot, f.form.plain_off), f.rd32(slot, f.form.plain_len)) == null or
+                    f.rd16(slot, f.form.flags) & ~f.EntryFlags.known != 0 or
+                    f.rd16(slot, f.form.arg_mask) >= 1 << 10) return error.CorruptData;
+            }
+        }
+        return record_size;
+    }
+
+    /// An entry's `variants` field: 0, or the offset of one of the section's records.
+    fn validRecord(c: *const Catalog, offset: u32, record_size: u32) bool {
+        if (offset == 0) return true;
+        if (c.variants_count == 0 or offset < layout.variants_prefix_size) return false;
+        const rel = offset - layout.variants_prefix_size;
+        return rel % record_size == 0 and rel / record_size < c.variants_count;
     }
 
     fn inBounds(blob: []const u8, off: u64, len: u64) bool {
@@ -295,6 +348,77 @@ pub const Catalog = struct {
         return layout.rd16(c.rec(id), layout.e.arg_mask);
     }
 
+    /// Whether the entry has plural forms (its key had `#one`, `#other` and the like rows in the source sheet).
+    pub fn isPlural(c: *const Catalog, id: Id) bool {
+        return layout.rd32(c.rec(id), layout.e.variants) != 0;
+    }
+
+    /// The argument `{n}` whose number picks the entry's form, or null when the entry is not plural.
+    pub fn countArg(c: *const Catalog, id: Id) ?u8 {
+        const offset = layout.rd32(c.rec(id), layout.e.variants);
+        return if (offset == 0) null else c.blob[c.variants_off + offset];
+    }
+
+    /// The locale's plural rules; the categories it has are `pluralRules().mask()`. A catalog with no plural entry
+    /// reports only `other`.
+    pub fn pluralRules(c: *const Catalog) plural.Rules {
+        return c.plural_rules;
+    }
+
+    const Form = struct { markup: []const u8, plain: []const u8 };
+
+    /// The form of a plural entry for `category`; a category the locale does not have shows `other`. Null for an entry
+    /// that is not plural.
+    fn formOf(c: *const Catalog, id: Id, category_: Category) ?Form {
+        const offset = layout.rd32(c.rec(id), layout.e.variants);
+        if (offset == 0) return null;
+        const mask = c.plural_rules.mask();
+        const wanted = @as(u8, 1) << @intFromEnum(category_);
+        const bit = if (mask & wanted != 0) wanted else @as(u8, 1) << @intFromEnum(Category.other);
+        const index: usize = @popCount(mask & (bit - 1));
+        const slot = c.blob[c.variants_off + offset + layout.variant_header_size + index * layout.form_size ..];
+        return .{
+            .markup = c.pool(layout.rd32(slot, layout.form.markup_off), layout.rd32(slot, layout.form.markup_len)).?,
+            .plain = c.pool(layout.rd32(slot, layout.form.plain_off), layout.rd32(slot, layout.form.plain_len)).?,
+        };
+    }
+
+    /// The markup of the entry's form for `category` (`markupOf` for an entry that is not plural).
+    pub fn pluralMarkup(c: *const Catalog, id: Id, category_: Category) []const u8 {
+        return if (c.formOf(id, category_)) |f| f.markup else c.markupOf(id);
+    }
+
+    /// The plain text of the entry's form for `category` (`plain` for an entry that is not plural).
+    pub fn pluralPlain(c: *const Catalog, id: Id, category_: Category) []const u8 {
+        return if (c.formOf(id, category_)) |f| f.plain else c.plain(id);
+    }
+
+    fn categoryOf(c: *const Catalog, id: Id, count: numfmt.Value) Category {
+        const arg = c.countArg(id) orelse return .other;
+        // The `other` form decides how the number is shown, so it decides the visible fraction digits.
+        const spec = markup.specOf(c.markupOf(id), arg) orelse "";
+        return c.plural_rules.select(plural.Operands.of(count, spec));
+    }
+
+    /// The category `count` selects for the entry in this locale; `other` when the entry is not plural. A count shown
+    /// with a specifier (`{0:F1}`) is judged as shown: 1 with `F1` reads "1.0", which English counts as `other`.
+    pub fn category(c: *const Catalog, key: anytype, count: numfmt.Value) Category {
+        return c.categoryOf(c.idOf(key), count);
+    }
+
+    /// The markup `format` uses: the form the count argument selects, or the only markup when the entry is not plural.
+    /// A count that is missing or is not a number selects `other`.
+    fn markupFor(c: *const Catalog, id: Id, args: []const Arg) []const u8 {
+        const index = c.countArg(id) orelse return c.markupOf(id);
+        if (index >= args.len) return c.markupOf(id);
+        const value: numfmt.Value = switch (args[index]) {
+            .int => |v| .{ .int = v },
+            .float => |v| .{ .float = v },
+            .bool, .string => return c.markupOf(id),
+        };
+        return c.pluralMarkup(id, c.categoryOf(id, value));
+    }
+
     /// The dense id of an entry named `Table.key`, or null. No allocation.
     pub fn find(c: *const Catalog, entry_name: []const u8) ?Id {
         const mask = c.index_slots - 1;
@@ -356,6 +480,14 @@ pub const Catalog = struct {
         return c.plain(id);
     }
 
+    /// The plain text of the form `count` selects, with `{n}` left as written (like `text`). Never allocates.
+    /// An entry that is not plural gives its one text.
+    pub fn pluralText(c: *Catalog, key: anytype, count: numfmt.Value) []const u8 {
+        const id = c.idOf(key);
+        c.noteUse(id);
+        return c.pluralPlain(id, c.categoryOf(id, count));
+    }
+
     /// Like `text` for a runtime name. A name that is not in the catalog comes back unchanged and is logged once.
     pub fn textByName(c: *Catalog, entry_name: []const u8) []const u8 {
         const id = c.find(entry_name) orelse {
@@ -367,13 +499,14 @@ pub const Catalog = struct {
         return c.plain(id);
     }
 
-    /// Substitute `{n}` and `{n:SPEC}` arguments into the entry's plain text. Numbers follow the specifier and this
+    /// Substitute `{n}` and `{n:SPEC}` arguments into the entry's text. A plural entry uses the form its count argument
+    /// selects (see `countArg`). Numbers follow the specifier and this
     /// catalog's number symbols; arguments are inserted literally, never parsed, and the template decides their order,
     /// so a translation may reorder them.
     pub fn format(c: *Catalog, key: anytype, args: []const Arg, buf: []u8) FormatError![]u8 {
         const id = c.idOf(key);
         c.noteUse(id);
-        return renderArgs(c.markupOf(id), args, c.numbers, buf);
+        return renderArgs(c.markupFor(id, args), args, c.numbers, buf);
     }
 
     /// The same arguments as finished strings for `NodeHandle.setTextArgs`: clears `out`, then writes argument `i`
@@ -383,7 +516,7 @@ pub const Catalog = struct {
         if (args.len > out.len) return error.MissingArgument; // arguments are indexed 0..9
         const id = c.idOf(key);
         c.noteUse(id);
-        const template = c.markupOf(id);
+        const template = c.markupFor(id, args);
         var w = ArgWriter.init(out, buf);
         w.symbols = c.numbers;
         for (args, 0..) |arg, i| try w.setFormatted(@intCast(i), arg, markup.specOf(template, @intCast(i)) orelse "");

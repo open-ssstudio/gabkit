@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "sourceLanguage": "English(en)",
+  "tables": [
+    {
+      "key": "shop",
+      "output": "gabkit/Shop.csv",
+      "entries": [
+        {
+          "key": "apples",
+          "value": "{0} apples",
+          "params": [{ "index": 0, "sourceToken": "3", "dataType": "int", "plural": true }]
+        },
+        {
+          "key": "left",
+          "value": "{1} {0} left",
+          "params": [
+            { "index": 0, "sourceToken": "sword", "dataType": "string" },
+            { "index": 1, "sourceToken": "2", "dataType": "float", "plural": true }
+          ]
+        }
+      ]
+    }
+  ]
+}

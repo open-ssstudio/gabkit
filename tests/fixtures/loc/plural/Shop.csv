@@ -1,0 +1,10 @@
+Key,en,ru,ja
+title,Shop,Магазин,ショップ
+apples#one,{0} apple,{0} яблоко,
+apples#few,,{0} яблока,
+apples#many,,{0} яблок,
+apples#other,{0} apples,{0} яблока,{0}個のりんご
+left#one,Last <b>{0}</b>,Остался один {0},
+left#few,,Осталось {1} {0},
+left#many,,,
+left#other,{1} {0} left,Осталось {1} {0},残り{1}個の{0}

@@ -235,7 +235,7 @@ test "load rejects damaged blobs without reading out of bounds" {
     bad[0] = 'X';
     try t.expectError(error.CorruptData, loc.Catalog.load(bad));
     const future = try a.dupe(u8, good);
-    loc.layout.wr16(future, loc.layout.h.version, 2);
+    loc.layout.wr16(future, loc.layout.h.version, 3);
     try t.expectError(error.VersionMismatch, loc.Catalog.load(future));
     const variants = try a.dupe(u8, good);
     loc.layout.wr32(variants, loc.layout.h.variants_count, 1);
@@ -398,4 +398,189 @@ test "textArgs refuses more than ten arguments" {
     var buf: [64]u8 = undefined;
     const many: [11]loc.Arg = @splat(.{ .int = 1 });
     try t.expectError(error.MissingArgument, c.textArgs(c.find("N.plain").?, &many, &out, &buf));
+}
+
+const Form = Builder.FormSpec;
+
+const english: loc.plural.Rules = .{ .one = "i = 1 and v = 0" };
+const russian: loc.plural.Rules = .{
+    .one = "v = 0 and i % 10 = 1 and i % 100 != 11",
+    .few = "v = 0 and i % 10 = 2..4 and i % 100 != 12..14",
+    .many = "v = 0 and i % 10 = 0 or v = 0 and i % 10 = 5..9 or v = 0 and i % 100 = 11..14",
+};
+
+fn pluralBlob(a: std.mem.Allocator, rules: loc.plural.Rules, forms: []const Form) ![]u8 {
+    return Builder.build(a, .{
+        .locale = "xx",
+        .source_locale = "en",
+        .plural_rules = rules,
+        .tables = &.{.{ .name = "P", .entries = &.{
+            .{ .key = "plain", .markup = "Hello" },
+            .{ .key = "apples", .markup = forms[forms.len - 1].markup, .plural = .{ .forms = forms } },
+        } }},
+    });
+}
+
+test "plural entries pick the form their count argument selects" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var en = try loc.Catalog.load(try pluralBlob(a, english, &.{
+        .{ .category = .one, .markup = "One <b>apple</b>" },
+        .{ .category = .other, .markup = "{0} apples" },
+    }));
+    try t.expectEqual(loc.layout.version_plurals, loc.layout.rd16(en.blob, loc.layout.h.version));
+    try t.expect(en.verify());
+    const apples = en.find("P.apples").?;
+    const plain = en.find("P.plain").?;
+    try t.expect(en.isPlural(apples) and !en.isPlural(plain));
+    try t.expectEqual(@as(?u8, 0), en.countArg(apples));
+    try t.expectEqual(@as(?u8, null), en.countArg(plain));
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("One apple", try en.format(apples, &.{.{ .int = 1 }}, &buf));
+    try t.expectEqualStrings("0 apples", try en.format(apples, &.{.{ .int = 0 }}, &buf));
+    try t.expectEqualStrings("5 apples", try en.format(apples, &.{.{ .int = 5 }}, &buf));
+    try t.expectEqualStrings("One apple", try en.format(apples, &.{.{ .float = 1 }}, &buf));
+    try t.expectEqualStrings("1.5 apples", try en.format(apples, &.{.{ .float = 1.5 }}, &buf));
+    // A count that is not a number selects `other`.
+    try t.expectEqualStrings("x apples", try en.format(apples, &.{.{ .string = "x" }}, &buf));
+    // `text` and `plain` show the `other` form; `pluralText` picks one, and an entry that is not plural has one text.
+    try t.expectEqualStrings("{0} apples", en.text(apples));
+    try t.expectEqualStrings("One apple", en.pluralText(apples, .{ .int = 1 }));
+    try t.expectEqualStrings("{0} apples", en.pluralText(apples, .{ .int = 2 }));
+    try t.expectEqualStrings("One <b>apple</b>", en.pluralMarkup(apples, .one));
+    try t.expectEqualStrings("{0} apples", en.pluralMarkup(apples, .few)); // a category English does not have
+    try t.expectEqualStrings("Hello", en.pluralText(plain, .{ .int = 1 }));
+    try t.expectEqual(loc.Category.other, en.category(plain, .{ .int = 1 }));
+    try t.expectEqual(loc.Category.one, en.category(apples, .{ .int = 1 }));
+    // The count is the entry's own argument, not always {0}, and a form may leave it out.
+    var left_cat = try loc.Catalog.load(try Builder.build(a, .{ .locale = "en", .source_locale = "en", .plural_rules = english, .tables = &.{.{ .name = "P", .entries = &.{
+        .{ .key = "left", .markup = "{1} left of {0}", .plural = .{ .count_arg = 1, .forms = &.{
+            .{ .category = .one, .markup = "Last of {0}" },
+            .{ .category = .other, .markup = "{1} left of {0}" },
+        } } },
+    } }} }));
+    const left = left_cat.find("P.left").?;
+    try t.expectEqualStrings("Last of x", try left_cat.format(left, &.{ .{ .string = "x" }, .{ .int = 1 } }, &buf));
+    try t.expectEqualStrings("3 left of x", try left_cat.format(left, &.{ .{ .string = "x" }, .{ .int = 3 } }, &buf));
+    // The entry's argument mask is the union of its forms.
+    try t.expectEqual(@as(u16, 0b11), left_cat.argMask(left));
+    // `textArgs` formats the arguments with the selected form's specifiers.
+    var args: loc.TextArgs = undefined;
+    try en.textArgs(apples, &.{.{ .int = 1 }}, &args, &buf);
+    try t.expectEqualStrings("1", args[0].?);
+}
+
+test "a count shown with a specifier is judged as shown" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var en = try loc.Catalog.load(try pluralBlob(arena.allocator(), english, &.{
+        .{ .category = .one, .markup = "{0:F1} apple" },
+        .{ .category = .other, .markup = "{0:F1} apples" },
+    }));
+    const apples = en.find("P.apples").?;
+    var buf: [64]u8 = undefined;
+    // `other`'s `F1` says the count is shown with one fraction digit, so 1 is "1.0" and English calls that `other`.
+    try t.expectEqualStrings("1.0 apples", try en.format(apples, &.{.{ .int = 1 }}, &buf));
+    try t.expectEqualStrings("1.0 apples", try en.format(apples, &.{.{ .float = 1 }}, &buf));
+}
+
+test "a language with more categories and one with only other" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ru = try loc.Catalog.load(try pluralBlob(a, russian, &.{
+        .{ .category = .one, .markup = "{0} jabloko" },
+        .{ .category = .few, .markup = "{0} jabloka" },
+        .{ .category = .many, .markup = "{0} jablok" },
+        .{ .category = .other, .markup = "{0} jabloka*" },
+    }));
+    const apples = ru.find("P.apples").?;
+    var buf: [64]u8 = undefined;
+    try t.expectEqualStrings("21 jabloko", try ru.format(apples, &.{.{ .int = 21 }}, &buf));
+    try t.expectEqualStrings("23 jabloka", try ru.format(apples, &.{.{ .int = 23 }}, &buf));
+    try t.expectEqualStrings("11 jablok", try ru.format(apples, &.{.{ .int = 11 }}, &buf));
+    try t.expectEqualStrings("1.5 jabloka*", try ru.format(apples, &.{.{ .float = 1.5 }}, &buf));
+    try t.expectEqual(@as(u8, 0b111010), ru.pluralRules().mask());
+    var ja = try loc.Catalog.load(try pluralBlob(a, .{}, &.{.{ .category = .other, .markup = "{0}個" }}));
+    try t.expectEqualStrings("1個", try ja.format(ja.find("P.apples").?, &.{.{ .int = 1 }}, &buf));
+    try t.expectEqual(loc.Category.other, ja.category(ja.find("P.apples").?, .{ .int = 1 }));
+}
+
+test "a missing form is flagged and shows its fallback" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var ru = try loc.Catalog.load(try Builder.build(arena.allocator(), .{
+        .locale = "ru",
+        .source_locale = "en",
+        .plural_rules = russian,
+        .tables = &.{.{ .name = "P", .entries = &.{.{ .key = "apples", .markup = "{0} jablok", .missing = true, .plural = .{ .forms = &.{
+            .{ .category = .one, .markup = "{0} jabloko" },
+            .{ .category = .few, .markup = "{0} jablok", .missing = true },
+            .{ .category = .many, .markup = "{0} jablok" },
+            .{ .category = .other, .markup = "{0} jablok" },
+        } } }} }},
+    }));
+    try t.expect(ru.isMissing(ru.find("P.apples").?));
+    try t.expectEqual(@as(u32, 1), ru.missingCount());
+}
+
+test "the baker's mistakes are refused by the builder" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const one_other = [_]Form{ .{ .category = .one, .markup = "a" }, .{ .category = .other, .markup = "b" } };
+    // Forms that are not the rules' categories, out of order, repeated, or with a rule that does not parse.
+    try t.expectError(error.BadPlural, pluralBlob(a, .{}, &one_other));
+    try t.expectError(error.BadPlural, pluralBlob(a, english, &.{ .{ .category = .other, .markup = "b" }, .{ .category = .one, .markup = "a" } }));
+    try t.expectError(error.BadPlural, pluralBlob(a, .{ .one = "i =" }, &one_other));
+}
+
+test "plural blobs load, and damaged ones never read out of bounds" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const good = try pluralBlob(a, russian, &.{
+        .{ .category = .one, .markup = "{0} jabloko" },
+        .{ .category = .few, .markup = "{0} jabloka" },
+        .{ .category = .many, .markup = "{0} jablok" },
+        .{ .category = .other, .markup = "{0} jabloka*" },
+    });
+    // Version 1 has no variants section: a v1 reader's gate holds for a blob that claims one.
+    const as_v1 = try a.dupe(u8, good);
+    loc.layout.wr16(as_v1, loc.layout.h.version, 1);
+    try t.expectError(error.UnsupportedVariants, loc.Catalog.load(as_v1));
+    // The record header's reserved bytes must be zero.
+    const reserved = try a.dupe(u8, good);
+    reserved[loc.layout.rd32(good, loc.layout.h.variants_off) + loc.layout.variants_prefix_size + 1] = 1;
+    try t.expectError(error.CorruptData, loc.Catalog.load(reserved));
+    // A record offset that points nowhere, or a rule that does not parse: flip every byte in turn.
+    const probe = try a.dupe(u8, good);
+    for (0..probe.len) |i| {
+        const old = probe[i];
+        probe[i] = old ^ 0xff;
+        if (loc.Catalog.load(probe)) |loaded| {
+            var cat = loaded;
+            var buf: [64]u8 = undefined;
+            var id: loc.Id = 0;
+            while (id < cat.entryCount()) : (id += 1) {
+                _ = cat.plain(id);
+                _ = cat.pluralMarkup(id, .few);
+                _ = cat.countArg(id);
+                _ = cat.format(id, &.{ .{ .int = 3 }, .{ .int = 4 } }, &buf) catch {};
+            }
+        } else |_| {}
+        probe[i] = old;
+    }
+}
+
+test "a catalog without plurals is still version 1 with no variants section" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const blob = try sample(arena.allocator(), "en", false);
+    try t.expectEqual(@as(u16, 1), loc.layout.rd16(blob, loc.layout.h.version));
+    try t.expectEqual(@as(u32, 0), loc.layout.rd32(blob, loc.layout.h.variants_off));
+    const c = try loc.Catalog.load(blob);
+    try t.expect(!c.isPlural(0));
+    try t.expectEqual(loc.Category.other, c.category(0, .{ .int = 1 }));
 }

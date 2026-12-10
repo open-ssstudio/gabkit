@@ -37,6 +37,15 @@
                 },
             },
             .{
+                .name = "Apples",
+                .size = .{ .w = 100, .h = 24 },
+                .offset = .{ 200, 96 },
+                .text = .{
+                    .str = .{ .rich_key = .{ .key = "Shop.apples", .source = "{0} apples" } },
+                    .style = "title",
+                },
+            },
+            .{
                 .name = "Bonus",
                 .size = .{ .w = 288, .h = 12 },
                 .offset = .{ 16, 148 },

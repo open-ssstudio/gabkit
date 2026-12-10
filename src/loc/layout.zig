@@ -6,7 +6,11 @@ const hash = @import("gk_hash");
 const markup = @import("markup.zig");
 
 pub const magic = "GKLC".*;
+/// A blob without plural forms. The baker writes the lowest version that can hold the catalog, so a catalog that uses
+/// no plurals is byte-identical to what version 1 always wrote.
 pub const version: u16 = 1;
+/// A blob with a variants section: the plural forms.
+pub const version_plurals: u16 = 2;
 
 pub const header_size = 96;
 pub const table_size = 16;
@@ -14,6 +18,11 @@ pub const entry_size = 32;
 pub const link_source_size = 28;
 pub const link_target_size = 16;
 pub const links_prefix_size = 8;
+/// The variants section starts with the locale's plural rules: five (pool offset, length) pairs, zero to many.
+pub const variants_prefix_size = 40;
+/// A plural record: the count argument (u8) and three zero bytes, then one form per category the locale has.
+pub const variant_header_size = 4;
+pub const form_size = 20;
 
 /// Header field offsets.
 pub const h = struct {
@@ -53,6 +62,8 @@ pub const e = struct {
     pub const plain_len = 20;
     pub const flags = 24;
     pub const arg_mask = 26;
+    /// Version 2: the byte offset of the entry's plural record from the start of the variants section, 0 for none.
+    /// Always 0 in version 1.
     pub const variants = 28;
 };
 
@@ -64,6 +75,16 @@ pub const HeaderFlags = struct {
     /// an `{n:SPEC}` slot. A reader without them rejects the unknown flag instead of showing a raw `{0:P}`.
     pub const numbers: u16 = 4;
     pub const known: u16 = 7;
+};
+
+/// Form field offsets (a form is the markup, plain text, flags and argument mask of one plural category).
+pub const form = struct {
+    pub const markup_off = 0;
+    pub const markup_len = 4;
+    pub const plain_off = 8;
+    pub const plain_len = 12;
+    pub const flags = 16;
+    pub const arg_mask = 18;
 };
 
 pub const EntryFlags = struct {
@@ -122,6 +143,8 @@ pub fn schemaHash(tables: anytype) u64 {
             hasher.bytesFramed(entry.key);
             // The accessors generated from dynamic.json depend on which `{n}` an entry takes.
             hasher.int(entry.source_arg_mask orelse markup.argMask(entry.markup));
+            // A plural key has another accessor (it also returns the category), so it is part of the schema.
+            if (entry.plural) |p| hasher.int(@as(u32, p.count_arg) + 1);
         }
     }
     return hasher.final();

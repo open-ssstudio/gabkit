@@ -14,14 +14,16 @@ Lokate's GabKit mode writes, in one directory:
 
 | File | Content |
 |---|---|
-| `languages.json` | `{ "version": 1, "source": "en", "tables": ["UI", ...], "locales": [{ "code", "name", "number"? }, ...] }`; `number` is `{ "decimal", "group", "percent" }`, each optional, defaulting to `.`, `,` and `{}%` (see Number formats); the first locale is the source. When `tables` is present, exactly those tables are baked and other CSVs are ignored; without it every `<Table>.csv` is baked |
+| `languages.json` | `{ "version": 1, "source": "en", "tables": ["UI", ...], "locales": [{ "code", "name", "number"?, "plural"? }, ...] }`; `number` is `{ "decimal", "group", "percent" }`, each optional, defaulting to `.`, `,` and `{}%` (see Number formats); `plural` is a CLDR locale code whose plural rules the language uses instead of its own code's (see Plurals); the first locale is the source. When `tables` is present, exactly those tables are baked and other CSVs are ignored; without it every `<Table>.csv` is baked |
 | `<Table>.csv` | Header `Key,<code>,...` in `languages.json` order; one row per key; cells are GabKit rich text |
-| `dynamic.json` | `schemaVersion` 1: tables with entries and typed params (`int`, `float`, `bool`, `string`); the language of the templates is `sourceCode` (`"en"`) or `sourceLanguage` (`"en"` or `"English(en)"`) and must equal the `languages.json` source |
+| `dynamic.json` | `schemaVersion` 1: tables with entries and typed params (`int`, `float`, `bool`, `string`; a plural key's count param also has `"plural": true`); the language of the templates is `sourceCode` (`"en"`) or `sourceLanguage` (`"en"` or `"English(en)"`) and must equal the `languages.json` source |
 | `<Table>.links.json` | Tooltip link targets, `{ "version": 1, "entries": [{ "source": {type, id}, "targets": [...] }] }` |
 | `styles.json` | `{ "version": 1, "styles": { "<name>": { "color": "#RRGGBB" or "#RRGGBBAA", "bold", "italic", "size": "N%" or "Nem" } } }` |
 
 Cells are GKRT ([rich text](formats/rich-text.md)): `<b> <i> <style=> <color=> <size=> <icon=/> <link=> <fx=> <nobr>`,
 `{0}` to `{9}` (each optionally `{n:SPEC}`, see Number formats), and `\<`, `\{`, `\\`. Game directives such as `[[prediction:slot]]` are plain text.
+
+A key whose row name ends in `#zero`, `#one`, `#two`, `#few`, `#many` or `#other` is a **plural key**: several rows, one entry (see Plurals).
 
 An **empty cell is a missing translation**. An intentionally empty string is `\e`; Lokate writes it only when the
 source cell itself is empty, so a translation that is empty next to a non-empty source is missing. `\e` is recognised
@@ -72,6 +74,8 @@ Every error names the file, table, key, locale and CSV column, and one run lists
   `fallback`, `source_locale`, `entry_count`, `loc`). The generated accessor parameters are `gk_catalog`, `gk_buf`,
   `gk_out`, `gk_w` and `gk_argN`, so any other key name is safe;
 - a link source (`type` and `id`) listed twice in one `<Table>.links.json`;
+- plural keys: every key has an `other` row, every language has a row for each category its rules need, and each form keeps
+  the source's arguments, icons and links, except that a form may leave out or add the count argument;
 - duplicate keys, a header that is not `Key` plus the `languages.json` codes in order, a row of the wrong width, an empty
   source cell;
 - `dynamic.json`: its params must be indices `0..n-1` and equal the `{n}` the source text uses; an entry without a row.
@@ -108,6 +112,8 @@ const line = try strings.fmt.Combat.damage(&catalog, &buf, 10.5, 3); // typed ar
 - A plain `{n}` prints a float as the shortest string that round-trips, with `.` as the decimal separator, in every locale.
   For locale-aware numbers write a specifier (`{0:F1}`, `{0:P}`, `{0:N1}`; see Number formats): `format` then uses the
   locale's decimal and group separators and percent pattern.
+- A plural key is one entry. `format` and `textArgs` pick the form their count argument selects (see Plurals);
+  `text`, `plain` and `markupOf` give its `other` form.
 - `linkTargets(table, type, id)` returns the tooltip link targets of a source row.
 - Switching language is loading another blob. The catalogs of one bake share ids and the schema hash, which also folds in
   each entry's source-language `{n}` set, so a template that gains an argument changes the generated accessors.
@@ -239,10 +245,72 @@ Both appear in the generated `loc.zig` with `.pseudo = true`, which marks a prev
 The UI editor bakes its project's catalog in process with both and offers them in View > Language
 ([host.md, UI editor](host.md#ui-editor)); `tools/loc-bake/source.zig` reads a source directory for the CLI and the editor.
 
-## Plurals and gender
+## Plurals
 
-Not supported yet. The blob reserves a variants section and a per-entry variants field ([format](formats/loc.md)), so
-adding them does not change how a game loads a catalog.
+A language says "1 apple" and "2 apples", Russian has a third form for 2 to 4 and a fourth for 5 to 20, Arabic has six, and
+Japanese has one. GabKit follows [CLDR's cardinal plural rules](https://cldr.unicode.org/index/cldr-spec/plural-rules): every
+language picks one of up to six **categories** (`zero`, `one`, `two`, `few`, `many`, `other`) from a number. `other` always
+exists. The baker writes each language's rules into its blob, so the runtime needs no language table.
+
+**In the sheet.** A plural key is one row per category, named `key#category`, in the same table:
+
+```
+Key,en,ru
+apples#one,{0} apple,{0} яблоко
+apples#few,,{0} яблока
+apples#many,,{0} яблок
+apples#other,{0} apples,{0} яблока
+```
+
+The sheet holds a row for every category that **any** language of `languages.json` needs, `other` always. A language reads
+only the rows of its own categories: English reads `one` and `other` and leaves the `few` and `many` cells empty, and the empty
+cells are not missing. The baker reports an error when a language needs a row the sheet does not have. A cell its language
+needs, left empty, is a missing translation like any other, listed in `missing.txt` by row (`UI<TAB>apples#few<TAB>ru`). The key
+is `apples`, takes the place of its `other` row, and has one entry and one generated enum member. A key that really ends in
+one of these six names cannot be plain.
+
+The **count** is the argument `{n}` whose number picks the form. In `dynamic.json` mark the param with `"plural": true`;
+with no mark it is `{0}`. It must be an `int` or `float`. A form may leave the count out ("One apple") or put it in; every
+other argument, icon and link of the source must stay in every form. An `{n:F1}` specifier on the count counts: a count shown
+as `1.0` is `other` in English, because CLDR judges the number as it is shown (its visible fraction digits).
+
+**Rules.** The baker finds a language's rules by its code: `vi-VN` tries `vi_VN`, then `vi`; `pt-PT` has its own. A code CLDR
+does not know needs `"plural": "<CLDR code>"` in its `languages.json` entry (the same field makes a variant use another
+language's rules), and the baker says so when a plural key meets such a language. `--pseudo` and `--length` show the
+source's forms. The rules are CLDR's own text (`v = 0 and i % 10 = 1 and i % 100 != 11`), kept in `tools/loc-bake/plural_data.zig`,
+generated from CLDR 48 by `tools/loc-bake/gen_plurals.py` (`python3 -I tools/loc-bake/gen_plurals.py plurals.xml tools/loc-bake 48`), and
+tested against CLDR's own sample numbers. Only cardinal rules are supported, not ordinals ("1st"), and the compact exponents
+`e` and `c` read as 0 (so "1 million" written with `c` is not told from 1000000).
+
+**At run time.** There is no new call to learn. `format` and `textArgs` look at the entry's count argument and use its form:
+
+```zig
+const line = try strings.fmt.UI.apples(&catalog, &buf, 3); // "3 apples", "3 яблока"
+catalog.text(strings.UI.apples); // the `other` form, `{0}` unsubstituted
+catalog.pluralText(strings.UI.apples, .{ .int = 1 }); // one form's plain text, no allocation
+catalog.category(strings.UI.apples, .{ .int = 22 }); // .few in Russian
+catalog.isPlural(id), catalog.countArg(id), catalog.pluralMarkup(id, .few), catalog.pluralRules();
+```
+
+A count that is missing or is not a number picks `other`, and so does a category the language does not have. A form with no
+translation shows the language's own `other` when that is translated, else the source language's form, else the `other` of the
+source (with `.fallback = .key`, `#Table.key#few`). `isMissing(id)` is true when any form is missing. The selection is exact
+integer and decimal arithmetic on the number as shown: deterministic, no allocation, no locale from the machine.
+
+The generated `fmt.<Table>.<key>` for a plural key is the same as for any key. Its `text_args.<Table>.<key>` also **returns the
+form** (a `gk_loc.Category`), so the rich text can show it:
+
+```zig
+var args: gk.loc.TextArgs = undefined;
+const form = try strings.text_args.UI.apples(&catalog, &args, &buf, count);
+try node.setTextArgsForm(&args, @intFromEnum(form)); // the bridge looks up that form's template
+```
+
+`setTextArgs` (no form) shows `other`. The bridge keeps one wire per form of each plural key, built when the language is
+set, so a frame still never parses or allocates. After `bridge.switchTo`, call both again, since the category came from the old
+language's rules.
+
+Gender and other selectors are not supported.
 
 ## Tests
 
