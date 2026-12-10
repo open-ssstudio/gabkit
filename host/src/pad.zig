@@ -355,13 +355,26 @@ pub const Navigator = struct {
     active: ?Nav = null,
     active_key: bool = false,
     wait: f32 = 0,
-    /// Seconds left in which a second back from the other source (the pad's cancel button, the system Back key) is the
-    /// same press, and which source it came from.
-    back_wait: f32 = 0,
+    /// When the last back came (`clock`, in nanoseconds) and from which source: a back from the other source within
+    /// `back_window_ns` is the same press. It depends on the clock only, not on `update` being called.
+    back_at: ?u64 = null,
     back_from_pad: bool = false,
+    /// Nanoseconds for the back window; SDL's tick clock, replaced in tests.
+    clock: *const fn () u64 = sdlNanos,
 
-    const back_window: f32 = 0.15;
-    const key_bit: u8 = 1 << max_pads;
+    const back_window_ns: u64 = 150_000_000;
+    // `activate_held` bits after the pads' own: Enter and Space are separate holders.
+    const enter_bit: u8 = 1 << max_pads;
+    const space_bit: u8 = 1 << (max_pads + 1);
+
+    fn sdlNanos() u64 {
+        return sdl.SDL_GetTicksNS();
+    }
+
+    fn recent(n: *const Navigator, from_pad: bool) bool {
+        const at = n.back_at orelse return false;
+        return n.back_from_pad == from_pad and n.clock() -% at < back_window_ns;
+    }
 
     pub fn init(cfg: NavConfig) Navigator {
         return .{ .cfg = cfg };
@@ -371,7 +384,7 @@ pub const Navigator = struct {
     /// held, which the game gives to the UI (`Step.apply`) so a hold button does not stay down.
     pub fn reset(n: *Navigator) ?Step {
         const held = n.activate_held != 0;
-        n.* = .{ .cfg = n.cfg };
+        n.* = .{ .cfg = n.cfg, .clock = n.clock };
         return if (held) .{ .nav = .activate, .down = false } else null;
     }
 
@@ -383,8 +396,8 @@ pub const Navigator = struct {
                 const cancel_button: Button = if (n.cfg.swap_confirm) .south else .east;
                 if (b.button == confirm_button) return n.confirm(@as(u8, 1) << @intCast(b.pad), b.down, false);
                 if (b.button == cancel_button) {
-                    if (!b.down or (n.back_wait > 0 and !n.back_from_pad)) return null;
-                    n.back_wait = back_window;
+                    if (!b.down or n.recent(false)) return null;
+                    n.back_at = n.clock();
                     n.back_from_pad = true;
                     return .{ .nav = .back };
                 }
@@ -449,8 +462,8 @@ pub const Navigator = struct {
             sdl.SDLK_DOWN => n.hold(&n.key_dirs, .down, down, true),
             sdl.SDLK_LEFT => n.hold(&n.key_dirs, .left, down, true),
             sdl.SDLK_RIGHT => n.hold(&n.key_dirs, .right, down, true),
-            sdl.SDLK_RETURN, sdl.SDLK_KP_ENTER => if (down and raw.key.mod & sdl.SDL_KMOD_ALT != 0) null else n.confirm(key_bit, down, true),
-            sdl.SDLK_SPACE => n.confirm(key_bit, down, true),
+            sdl.SDLK_RETURN, sdl.SDLK_KP_ENTER => if (down and raw.key.mod & sdl.SDL_KMOD_ALT != 0) null else n.confirm(enter_bit, down, true),
+            sdl.SDLK_SPACE => n.confirm(space_bit, down, true),
             sdl.SDLK_ESCAPE => if (down) .{ .nav = .back, .from_key = true } else null,
             else => null,
         };
@@ -459,17 +472,17 @@ pub const Navigator = struct {
     /// The game's `Event.back` (the Android Back key or gesture). Some pads send that key for their cancel button as well as
     /// the button event, so one press would go back twice. Call this for `Event.back` and go back only when it returns
     /// true: it is false when the pad's cancel (`pad`'s `.back` step) just did it. The other order is covered too: a pad
-    /// cancel that follows a system back within 0.15 s gives no step.
+    /// cancel that follows a system back within 0.15 s gives no step. The window is measured on the clock, so it works
+    /// whether or not the game calls `update`.
     pub fn systemBack(n: *Navigator) bool {
-        if (n.back_wait > 0 and n.back_from_pad) return false;
-        n.back_wait = back_window;
+        if (n.recent(true)) return false;
+        n.back_at = n.clock();
         n.back_from_pad = false;
         return true;
     }
 
     /// Call once per frame with the frame's seconds: returns a repeat of the held direction when one is due.
     pub fn update(n: *Navigator, dt: f32) ?Step {
-        n.back_wait = @max(0, n.back_wait - dt);
         const dir = n.active orelse return null;
         n.wait -= dt;
         if (n.wait > 0) return null;
@@ -719,19 +732,37 @@ test "navigator: a diagonal stick keeps its direction, and a new one needs the p
     try testing.expectEqual(Nav.up, n.pad(stick(0, -0.9)).?.nav);
 }
 
-test "navigator: a pad's cancel and the system Back key of the same press go back once, in either order" {
-    var n: Navigator = .{};
+var fake_ns: u64 = 0;
+
+fn fakeClock() u64 {
+    return fake_ns;
+}
+
+test "navigator: a pad's cancel and the system Back key of the same press go back once, in either order, without update" {
+    var n: Navigator = .{ .clock = fakeClock };
+    fake_ns = 1_000_000_000;
     const east: Event = .{ .button = .{ .pad = 0, .button = .east, .down = true } };
     try testing.expectEqual(Nav.back, n.pad(east).?.nav);
+    fake_ns += 20_000_000;
     try testing.expect(!n.systemBack());
-    _ = n.update(0.2);
+    // `update` is never called: the window still ends by the clock.
+    fake_ns += 200_000_000;
     try testing.expect(n.systemBack()); // a later, separate press
+    fake_ns += 20_000_000;
     try testing.expectEqual(@as(?Step, null), n.pad(east));
-    _ = n.update(0.2);
+    fake_ns += 200_000_000;
     try testing.expectEqual(Nav.back, n.pad(east).?.nav);
     // Two pad presses are two presses.
-    _ = n.update(0.01);
+    fake_ns += 10_000_000;
     try testing.expectEqual(Nav.back, n.pad(east).?.nav);
+}
+
+test "navigator: Enter and Space hold activate separately" {
+    var n: Navigator = .{};
+    try testing.expect(n.key(&keyEvent(sdl.SDLK_RETURN, true, false)).?.down);
+    try testing.expectEqual(@as(?Step, null), n.key(&keyEvent(sdl.SDLK_SPACE, true, false)));
+    try testing.expectEqual(@as(?Step, null), n.key(&keyEvent(sdl.SDLK_RETURN, false, false)));
+    try testing.expect(!n.key(&keyEvent(sdl.SDLK_SPACE, false, false)).?.down);
 }
 
 test "navigator: keys carry their origin, repeat keeps it, and Alt+Enter is not a confirm" {
