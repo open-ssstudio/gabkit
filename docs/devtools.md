@@ -96,8 +96,8 @@ fn drawDirector(game: *Game, rows: *gk.Rows) void {
 `name` keys the layout file (letters, digits and underscores, at most 32 bytes) and `title` is shown in the title bar and
 the View menu. Call `window` after `init` and before the shell first opens; it returns `error.TooLate` after that,
 `error.DuplicateWindow` for a name in use (the built-in `tunables`, `profiler`, `world` and `console` included),
-`error.InvalidWindowName` and `error.TooManyWindows`. A game has at most 8 windows; the shell and its four built-in ones
-make 12 of the 16 a layout holds.
+`error.InvalidWindowName` and `error.TooManyWindows`. A game has at most 8 windows; the shell's four built-in ones and the Bookmarks window
+make 13 of the 16 a layout holds.
 
 The window allocates its row buffer once when you call `window` (`options.rows` slots of at most 64) and nothing later.
 The callback runs only while the window is open and unfolded, at most ten times a second, and at once after input in the
@@ -237,7 +237,7 @@ runs without the watcher can still call `setBuildStatus` itself.
   the ticks completed before the interruption.
 - In the console, use `set fog.density 0.6`, `get fog.density`, `reset fog`, or `reset *`. Use `save` to write the
   override file. Compound values use JSON arrays, colours use channels in 0-1, and enum names can be bare or quoted.
-  Tab completes and a failed line suggests the nearest name ("Console completion"). `mark NOTE` saves a play-test mark.
+  Tab completes and a failed line suggests the nearest name ("Console completion"). `mark NOTE` saves a play-test mark; `bookmark save|jump|delete|list` works on named states ("Bookmarks").
 - Typed commands accept positional arguments, for example `give_xp 500`, or a JSON object. Zig reflects parameter
   types. Use `.args` for names in JSON and help. The default name for a single parameter is `n`, and multiple
   parameters use `arg1`, `arg2` and so on. The only pointer type accepted in an argument is `[]const u8`. Its bytes are valid only during the
@@ -347,14 +347,16 @@ Its name is the UTC time, then the words of the note (lowercase, at most 32 byte
 `-2`. `mark.json` is one JSON line:
 
 ```json
-{"note":"too fast on wave 3","time_utc":"2026-12-10T14:03:22Z","frame":5210,"tick":3410,"shot":"shot.png","state":"state.gkimg","tunables":"tunables.txt","tunables_changed":2}
+{"note":"too fast on wave 3","time_utc":"2026-12-10T14:03:22Z","frame":5210,"tick":3410,"offset":91234,"shot":"shot.png","state":"state.gkimg","tunables":"tunables.txt","tunables_changed":2}
 ```
 
 `state` is `null` and `state_error` says why when no state was saved: `NoHistory` for a game without the rewind history
 (history is on under `zig build dev` and `--gk-listen`; `--gk-history SECONDS` turns it on anywhere). A mark never fails
 for that reason. `tick` is the tick the game was at: the history's cursor, so a mark taken while paused in history records
-where you were, and the head when live. A repro file opens at its oldest image, so after `--gk-restore FILE` run
-`gk-ctl replay-to TICK` (console `replay TICK`) to reach the moment (docs/dev-loop.md "Rewind and replay").
+where you were, and the head when live. `offset` is where the cursor is in the history's log, which names the moment exactly (a
+tick is several records, the tick then its frame, events and edits); a bookmark jump uses it. A repro file opens at its oldest image,
+so after `--gk-restore FILE` run `gk-ctl replay-to TICK` (console `replay TICK`) to reach the moment (docs/dev-loop.md "Rewind
+and replay").
 
 `shot` names the PNG when the mark asked for one and is `null` when it did not: a shot already waiting for the frame (a
 script's, or `gk-ctl shot`) keeps its place. The host writes the PNG when it draws the next frame, in the engine's frame capture
@@ -370,6 +372,66 @@ itself, from a button, and gets the folder back. A game command named `mark`, re
 attach, takes the console name; the key and `gk-ctl mark` keep working. The mark command and key only record and save: they
 change no game state, so the history does not cut and `onTouch` does not run. `gk-ctl mark` calls the `playtest.mark`
 action, whose reply is `{"ok":true,"dir":"...","state":true}` (docs/formats/agent-control.md).
+
+## Bookmarks
+
+A bookmark is a named state you can jump back to: "the wave before the boss", "just before the desync". It is the rewind
+history written to a file (a repro file, docs/formats/history.md) and opened again in the running game. The **Bookmarks**
+button in the toolbar opens the window; the console and `gk-ctl` do the same:
+
+```
+bookmark save before-boss      save the run as world/before-boss.gkimg (no name: bm-DATE-TIME)
+bookmark jump before-boss      open it in place, at the moment it was saved
+bookmark delete before-boss
+bookmark list
+gk-ctl bookmark [list | save [NAME] | jump NAME | delete NAME]
+```
+
+The window lists what is on disk under the capture directory (`artifacts/` unless the game runs with `--gk-out DIR`):
+
+- **Bookmarks**: `world/NAME.gkimg`, the files `gk-ctl history save NAME` writes and the **Save bookmark** button makes. A
+  button save also writes `world/NAME.bookmark.json`, `{"tick":3410,"offset":91234}`: the tick the game was at and the cursor's
+  position in the history's log, so a bookmark comes back to that exact moment, saved live or in history. (The position matters:
+  a tick is several log records, and the head is after the last one.) A file from `history save` has no such file, and `history
+  save NAME` deletes an older one of the same name, so it opens at the head of its log.
+- **Play-test marks**: the `state.gkimg` of each mark folder (F8, "Play-test mark"), opened at the mark's `tick` and `offset`.
+
+Click a bookmark to jump to it. **Save as...** puts `bookmark save ` in the console prompt for a name; **Delete mode** (a
+button) makes the next clicks delete instead (a mark is never deleted from here: it is a record, so remove its folder by hand);
+**Refresh** scans the folders again, which the window also does after a save, a delete and a mark (a file another process
+writes needs the button: `gk-ctl history save`, or a game's own save). The list holds the 64 newest files, newest first.
+
+**A jump happens in place.** The World, the tick and the seed become the file's, and the history starts again from it, replayed
+to the saved moment. A state saved while paused in history comes back paused in history, with the file's recorded inputs after
+it: **Play** branches there, **Live** (or `gk-ctl replay-to head`) replays the recorded run to its end. A state saved live, or a
+file with no position, is at the head of its run, so the jump ends live and paused: there is no future to branch from, and the
+game's `restored` hook has run, as when any replay reaches the head. The history before the jump is gone, so save a bookmark first if you want to come back. State a game keeps outside
+the World, and the plugins' (audio voices are stopped), is not in the file, as with a rewind ("Rewind", docs/dev-loop.md).
+It needs the rewind history to be on, which it is under `zig build dev` and `--gk-listen` (`--gk-history SECONDS` turns it
+on anywhere).
+
+**A file from another build says so.** Before it offers a file the window reads its header and compares it with the running
+game, and each row says what it found:
+
+| The file | Row says | A jump |
+|---|---|---|
+| Same World layout, same game build | nothing | opens |
+| Same World layout, another game build number (a game that stamps one into its images; engine games leave it 0) | "another build number: it opens, the run may differ" | opens; replay then does not check the World against the saved one |
+| Another World layout (a field or table changed) | "from another build: its World differs, no load" | refused, nothing changes. `game --gk-restore FILE` at start migrates what it can |
+| Not a World image this build reads | "not a World image this build reads" | refused, nothing changes |
+| A layout signature longer than the part of the file the window reads (256 KiB) | "not checked: opening decides" | opens, or is refused at once with the layout sentence |
+| A history inside that is damaged, or longer than this run's log ring | nothing: the header is fine | refused with a sentence, nothing changes |
+
+The checks run before the World is touched, so a refused jump leaves the run exactly as it was. Once a file is accepted it is
+opened, and a replay that then stops early is not an error: after a code edit the game's tick hook may fail inside the recorded
+run. The window, the log and `gk-ctl` report a warning with the reason ("opened at tick N, but the replay to its saved moment
+stopped: ..."), and the game is at the file's World as far as the replay got, paused in history. The layout check is the
+type signature the image carries, not a build number, so a rebuild that did not touch the World's types still opens its
+old bookmarks.
+
+`Dev.bookmarkSave(name)`, `bookmarkJump(name)` and `bookmarkDelete(name)` are the same calls for a game's own button. The
+window is one of the nine game windows the dev tools make room for: a game keeps its 8 (`dev.window`). `gk-ctl bookmark`
+calls the `playtest.bookmark` action (`{"op":"list|save|jump|delete","name":"..."}`); a refusal is `{"ok":false,"error":"<sentence>"}`.
 
 ## Cheats for play-testing
 

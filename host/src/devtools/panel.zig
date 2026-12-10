@@ -111,7 +111,7 @@ fn check(cmd: Cmd, label: []const u8, shortcut: []const u8) kit.menus.Item {
 const MenuData = struct {
     file: [4]kit.menus.Item = undefined,
     /// The four built-in windows, one check per game window, then the layout items.
-    view: [9 + game_window.max_windows]kit.menus.Item = undefined,
+    view: [9 + game_window.window_slots]kit.menus.Item = undefined,
     view_len: usize = 0,
     /// Where "Fade idle windows" sits in `view`.
     fade_at: usize = 0,
@@ -185,6 +185,9 @@ const GameView = struct {
     shape: []u64,
     value: []u64,
     shown: usize = 0,
+    /// The name column's divider, drawn over every row: shown only while the window has a value row, or it cuts a button's label.
+    divider: ?Id = null,
+    divider_shown: bool = true,
 };
 
 const Ids = struct {
@@ -210,6 +213,7 @@ const Ids = struct {
     speed_label: Id,
     back: Id,
     live: Id,
+    bookmarks: Id,
     hist: Id,
     quality: Id,
     capture: Id,
@@ -298,7 +302,7 @@ pub const Panel = struct {
     set_items: [windows.max_windows]kit.window.Window = undefined,
     /// The game's windows (`Dev.game_windows`, which outlives the panel) and what their grids show.
     games: []game_window.Window,
-    game_views: [game_window.max_windows]GameView = undefined,
+    game_views: [game_window.window_slots]GameView = undefined,
     game_edit_id: Id,
     game_edit: kit.TextInput,
     /// The row being edited in a game window's grid, in the field that opens over it.
@@ -514,7 +518,7 @@ pub const Panel = struct {
         try p.controls.setProps(grid, props, p.drop);
         try p.controls.setProps(grid, props[0..0], p.drop);
         try p.controls.setNameWidth(grid, game_name_w);
-        return .{ .grid = grid, .props = props, .shape = shape, .value = value };
+        return .{ .grid = grid, .props = props, .shape = shape, .value = value, .divider = p.screen.runtime.findFrom(grid, "Divider") };
     }
 
     fn freeGameView(p: *Panel, view: GameView) void {
@@ -568,6 +572,7 @@ pub const Panel = struct {
             .speed_label = p.find("Toolbar/Speed/Label"),
             .back = p.find("Toolbar/Back"),
             .live = p.find("Toolbar/Live"),
+            .bookmarks = p.find("Toolbar/Bookmarks"),
             .hist = p.find("Status/Hist"),
             .quality = p.find("Toolbar/Quality"),
             .capture = p.find("Toolbar/Capture"),
@@ -664,6 +669,7 @@ pub const Panel = struct {
             .{ p.ids.speed, "Game speed" },
             .{ p.ids.back, "Rewind one tick (Shift: one image)" },
             .{ p.ids.live, "Replay to the head of the history, paused" },
+            .{ p.ids.bookmarks, "Bookmarks: save a named state and jump back to it" },
             .{ p.ids.capture, "Capture 120 frames to the profile folder" },
             .{ p.ids.save_all, "Save overrides (Ctrl+S)" },
             .{ p.ids.console_button, "Console window (`)" },
@@ -1132,6 +1138,10 @@ pub const Panel = struct {
         if (node == ids.speed) return p.command(dev, ctx, .speed);
         if (node == ids.back) return p.command(dev, ctx, if (sdl.SDL_GetModState() & sdl.SDL_KMOD_SHIFT != 0) .back_image else .back);
         if (node == ids.live) return p.command(dev, ctx, .live);
+        if (node == ids.bookmarks) {
+            for (p.games, 0..) |*g, k| if (std.mem.eql(u8, g.name(), "bookmarks")) p.toggleGame(k);
+            return;
+        }
         if (node == ids.capture) return p.command(dev, ctx, .capture);
         if (node == ids.save or node == ids.save_all) return p.command(dev, ctx, .save);
         if (node == ids.reset_all) return p.command(dev, ctx, .reset_all);
@@ -1779,6 +1789,13 @@ pub const Panel = struct {
         try p.syncTabs();
         try p.syncDropPreview();
         try p.placeStrips(shell);
+        // A window button asked for text in the prompt (Bookmarks: "Save as...").
+        if (dev.prompt_fill_len != 0) {
+            p.set.show(console_at);
+            p.prompt.setValue(dev.prompt_fill[0..dev.prompt_fill_len]);
+            p.focus_request = .prompt;
+            dev.prompt_fill_len = 0;
+        }
         switch (p.focus_request) {
             .none => {},
             .prompt => if (p.set.open(console_at)) {
@@ -1923,7 +1940,7 @@ pub const Panel = struct {
         for (p.games, 0..) |*g, k| {
             const i = windows.count + k;
             if (!(p.set.open(i) and p.set.bodyVisible(i))) continue;
-            const queued = g.rows.click != null;
+            const queued = g.rows.click != null and !g.passive;
             if (queued) dev.beforeCommand();
             if (!g.tick(dt)) continue;
             if (queued) dev.touch();
@@ -1975,12 +1992,18 @@ pub const Panel = struct {
         const rows = &p.games[k].rows;
         const view = &p.game_views[k];
         var reshape = rows.len != view.shown;
+        var any_value = false;
         for (rows.slots[0..rows.len], view.props[0..rows.len], view.shape[0..rows.len], 0..) |*slot, *prop, *shown_shape, i| {
             prop.* = propOf(slot);
+            any_value = any_value or slot.shape == .value;
             const shape = shapeOf(slot);
             if (i >= view.shown or shown_shape.* != shape) reshape = true;
             shown_shape.* = shape;
         }
+        if (view.divider) |divider| if (any_value != view.divider_shown) {
+            try p.screen.node(divider).set(.visible, any_value);
+            view.divider_shown = any_value;
+        };
         if (reshape) {
             try p.controls.setProps(view.grid, view.props[0..rows.len], p.drop);
             for (rows.slots[0..rows.len], view.value[0..rows.len]) |*slot, *value| value.* = valueBits(slot);

@@ -58,6 +58,9 @@ pub const Manifest = struct {
     /// The tick the game was at (the history's cursor, which is the head while live), when the state was saved. A repro file
     /// opens at its oldest image: `replay` to this tick reaches the moment.
     tick: ?u64 = null,
+    /// The history's log position of the cursor, which says which of the records that share the tick the moment is after
+    /// (a bookmark jump reopens exactly there).
+    offset: ?u64 = null,
     tunables_changed: usize,
 };
 
@@ -67,6 +70,7 @@ pub fn writeManifest(w: *std.Io.Writer, m: Manifest) std.Io.Writer.Error!void {
     try w.print(",\"time_utc\":\"{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z\",\"frame\":{d}", .{ @as(u32, @intCast(@max(m.time.year, 0))), m.time.month, m.time.day, m.time.hour, m.time.minute, m.time.second, m.frame });
     try w.writeAll(",\"tick\":");
     if (m.tick) |t| try w.print("{d}", .{t}) else try w.writeAll("null");
+    if (m.offset) |o| try w.print(",\"offset\":{d}", .{o});
     try w.print(",\"shot\":{s},\"state\":{s}", .{ if (m.shot) "\"" ++ shot_file ++ "\"" else "null", if (m.state) "\"" ++ state_file ++ "\"" else "null" });
     if (m.state_error) |reason| {
         try w.writeAll(",\"state_error\":");

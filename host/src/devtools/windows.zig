@@ -14,7 +14,7 @@ pub const Win = enum(u8) { tunables, profiler, world, console };
 /// The built-in windows. A game's windows follow them in the set, in the order the game registered them.
 pub const count = std.enums.values(Win).len;
 /// The most windows the shell can hold: the built-in ones and the game's.
-pub const max_windows = count + game_window.max_windows;
+pub const max_windows = count + game_window.window_slots;
 comptime {
     std.debug.assert(max_windows <= kit.window.max_windows);
 }

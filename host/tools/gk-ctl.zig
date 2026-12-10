@@ -38,6 +38,7 @@ const usage =
     \\  fresh               under `zig build dev`: the game starts again with a fresh World (live restart)
     \\  history [--hashes] | history verify [FROM TO] | history diff T | history save NAME    the rewind history (dev builds)
     \\  mark [NOTE...]     a play-test mark: note, screenshot, state and changed tunables in artifacts/playtest/<time>-<note>/ (dev builds)
+    \\  bookmark [list | save [NAME] | jump NAME | delete NAME]   named states: history saves and play-test marks; a jump is paused in history (dev builds)
     \\  rewind T            T is a tick or -N ticks back; paused in history (resume branches, dropping the future)
     \\  replay-to T|head [--check] [--stop-on-diverge]   runs the logged inputs forward, on new code after a restart
     \\  gallery list | scene NAME|next|prev | time T | step [N] | pause | resume | show NAME [T] | shot [PATH] | shots [DIR]   the effect gallery (engine.gallery, dev builds)
@@ -541,6 +542,22 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         try jsonString(&json.writer, try joinWords(arena, argv));
         try json.writer.writeByte('}');
         var args: [3][]const u8 = .{ "playtest.mark", "--json", json.written() };
+        return buildRequest(arena, io, "call", &args, w, save_to, wait);
+    }
+    if (std.mem.eql(u8, name, "bookmark")) {
+        const op: []const u8 = if (argv.len == 0) "list" else argv[0];
+        if (argv.len > 2 or !(std.mem.eql(u8, op, "list") or std.mem.eql(u8, op, "save") or std.mem.eql(u8, op, "jump") or std.mem.eql(u8, op, "delete"))) return error.Usage;
+        if ((std.mem.eql(u8, op, "jump") or std.mem.eql(u8, op, "delete")) and argv.len != 2) return error.Usage;
+        if (std.mem.eql(u8, op, "list") and argv.len > 1) return error.Usage;
+        var json: Io.Writer.Allocating = .init(arena);
+        try json.writer.writeAll("{\"op\":");
+        try jsonString(&json.writer, op);
+        if (argv.len == 2) {
+            try json.writer.writeAll(",\"name\":");
+            try jsonString(&json.writer, argv[1]);
+        }
+        try json.writer.writeByte('}');
+        var args: [3][]const u8 = .{ "playtest.bookmark", "--json", json.written() };
         return buildRequest(arena, io, "call", &args, w, save_to, wait);
     }
     if (try historyCall(arena, name, argv)) |call| {
@@ -1644,6 +1661,9 @@ test "history, rewind and replay-to are the engine's history actions" {
         .{ .name = "history", .argv = &.{ "diff", "120" }, .want = "{\"cmd\":\"call\",\"name\":\"engine.history.diff\",\"args\":\"{\\\"tick\\\":120}\"}" },
         .{ .name = "history", .argv = &.{ "save", "boss" }, .want = "{\"cmd\":\"call\",\"name\":\"engine.history.save\",\"args\":\"{\\\"name\\\":\\\"boss\\\"}\"}" },
         .{ .name = "mark", .argv = &.{ "too", "fast" }, .want = "{\"cmd\":\"call\",\"name\":\"playtest.mark\",\"args\":\"{\\\"note\\\":\\\"too fast\\\"}\"}" },
+        .{ .name = "bookmark", .argv = &.{}, .want = "{\"cmd\":\"call\",\"name\":\"playtest.bookmark\",\"args\":\"{\\\"op\\\":\\\"list\\\"}\"}" },
+        .{ .name = "bookmark", .argv = &.{ "jump", "before-boss" }, .want = "{\"cmd\":\"call\",\"name\":\"playtest.bookmark\",\"args\":\"{\\\"op\\\":\\\"jump\\\",\\\"name\\\":\\\"before-boss\\\"}\"}" },
+        .{ .name = "bookmark", .argv = &.{"save"}, .want = "{\"cmd\":\"call\",\"name\":\"playtest.bookmark\",\"args\":\"{\\\"op\\\":\\\"save\\\"}\"}" },
         .{ .name = "rewind", .argv = &.{"-60"}, .want = "{\"cmd\":\"call\",\"name\":\"engine.rewind\",\"args\":\"{\\\"tick\\\":-60}\"}" },
         .{ .name = "replay-to", .argv = &.{"head"}, .want = "{\"cmd\":\"call\",\"name\":\"engine.replay\",\"args\":\"{\\\"tick\\\":\\\"head\\\"}\"}" },
         .{ .name = "replay-to", .argv = &.{ "300", "--check", "--stop-on-diverge" }, .want = "{\"cmd\":\"call\",\"name\":\"engine.replay\",\"args\":\"{\\\"tick\\\":300,\\\"check\\\":true,\\\"stop_on_diverge\\\":true}\"}" },
@@ -1664,6 +1684,8 @@ test "history, rewind and replay-to are the engine's history actions" {
         .{ .name = "history", .argv = &.{"diff"} },
         .{ .name = "history", .argv = &.{ "verify", "1" } },
         .{ .name = "history", .argv = &.{"undo"} },
+        .{ .name = "bookmark", .argv = &.{"jump"} },
+        .{ .name = "bookmark", .argv = &.{"rename"} },
     };
     for (bad) |c| {
         var buffer: [512]u8 = undefined;
