@@ -236,3 +236,101 @@ test "row strides" {
     try testing.expectEqual(@as(usize, 4), scene.maxEncodedSize(scene.ObjectRef));
     try testing.expectEqual(@as(usize, 9 + 5 + 5 + 1 + 1), scene.maxEncodedSize(scene.Mesh));
 }
+
+const Spawned = struct {
+    props: [4]struct { at: scene.Placed, value: Prop } = undefined,
+    prop_count: usize = 0,
+    lights: usize = 0,
+    order: [8]u8 = undefined,
+    calls: usize = 0,
+    cap: usize = 4,
+
+    const Spawner = struct {
+        pub fn prop(w: *Spawned, at: scene.Placed, p: Prop) !void {
+            if (w.prop_count == w.cap) return error.NoRoom;
+            w.props[w.prop_count] = .{ .at = at, .value = p };
+            w.prop_count += 1;
+            w.order[w.calls] = 'p';
+            w.calls += 1;
+        }
+        pub fn light(w: *Spawned, at: scene.Placed, l: scene.Light) !void {
+            _ = at;
+            _ = l;
+            w.lights += 1;
+            w.order[w.calls] = 'l';
+            w.calls += 1;
+        }
+    };
+};
+
+test "instantiate spawns rows in pre-order with world transforms and origins, and stops at the first error" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const s = try scene.Scene.parse(try sample(arena.allocator()));
+    var w: Spawned = .{};
+    var transforms: [4]scene.Mat4 = undefined;
+    try scene.instantiate(s, game, Spawned.Spawner, &w, .{ .scene_id = 77, .root = .{ .translation = .{ .x = 100 } }, .transforms = &transforms });
+    try testing.expectEqual(@as(usize, 2), w.prop_count);
+    try testing.expectEqual(@as(usize, 1), w.lights);
+    // A (prop), A/B (light), C (prop).
+    try testing.expectEqualStrings("plp", w.order[0..w.calls]);
+    const c = w.props[1];
+    try testing.expectEqual(@as(u32, 3), c.at.index);
+    try testing.expectEqual(@as(?u32, 0), c.at.parent);
+    try testing.expectEqual(scene.Origin{ .scene = 77, .key = scene.keyOf("C") }, c.at.origin);
+    try testing.expectEqual(@as(f32, 113), c.at.world.m[12]);
+    try testing.expect(!c.at.active);
+    try testing.expectEqual(@as([2]u8, .{ 3, 1 }), c.value.block_half);
+
+    var full: Spawned = .{ .cap = 1 };
+    try testing.expectError(error.NoRoom, scene.instantiate(s, game, Spawned.Spawner, &full, .{ .scene_id = 77, .transforms = &transforms }));
+    try testing.expectEqual(@as(usize, 1), full.prop_count);
+    try testing.expectEqual(@as(usize, 1), full.lights);
+
+}
+
+/// `sample` with A moved, B's light changed, C switched on, and a new object D in place of nothing.
+fn edited(a: std.mem.Allocator) ![]u8 {
+    const objects = [_]format.ObjectRecord{
+        obj(format.no_parent, 5, "", 10, format.flag_active),
+        obj(0, 3, "A", 1.5, format.flag_active),
+        obj(1, 3, "A/B", 2, format.flag_active | format.flag_exported),
+        obj(0, 4, "C", 3, format.flag_active),
+        obj(0, 5, "D", 4, format.flag_active),
+    };
+    var prop_rows: std.ArrayList(u8) = .empty;
+    try prop_rows.appendSlice(a, try row(Prop, .{ .fire = true, .light = .{ .range = 8.5 } }, a));
+    try prop_rows.appendSlice(a, try row(Prop, .{ .block_half = .{ 3, 1 }, .kind = .keep }, a));
+    const tables = [_]format.TableInput{
+        .{ .name_id = scene.nameId("prop"), .schema_id = scene.schemaId(Prop), .stride = @intCast(scene.maxEncodedSize(Prop)), .owners = &.{ 1, 3 }, .rows = prop_rows.items },
+        .{ .name_id = scene.nameId("light"), .schema_id = scene.schemaId(scene.Light), .stride = @intCast(scene.maxEncodedSize(scene.Light)), .owners = &.{2}, .rows = try row(scene.Light, .{ .range = 7, .color = .{ 255, 90, 24 } }, a) },
+        .{ .name_id = scene.nameId("door"), .schema_id = scene.schemaId(Door), .stride = @intCast(scene.maxEncodedSize(Door)), .owners = &.{3}, .rows = try row(Door, .{ .target = .{ .index = 2 } }, a) },
+    };
+    return format.write(a, &objects, &.{0x1234}, &tables, 0xabcd);
+}
+
+test "diff lists added, removed, moved, changed and switched objects by key" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const old = try scene.Scene.parse(try sample(a));
+    const new = try scene.Scene.parse(try edited(a));
+    var buf: [9]scene.Change = undefined;
+    try testing.expectEqual(@as(usize, 0), (try scene.diff(old, old, &buf)).len);
+    const changes = try scene.diff(old, new, &buf);
+    try testing.expectEqual(@as(usize, 4), changes.len);
+    for (changes, 1..) |c, k| if (k < changes.len) try testing.expect(c.key < changes[k].key);
+    const find = struct {
+        fn f(list: []const scene.Change, path: []const u8) scene.Change {
+            for (list) |c| if (c.key == scene.keyOf(path)) return c;
+            unreachable;
+        }
+    }.f;
+    try testing.expectEqual(scene.Change{ .key = scene.keyOf("A"), .old = 1, .new = 1, .moved = true }, find(changes, "A"));
+    try testing.expectEqual(scene.Change{ .key = scene.keyOf("A/B"), .old = 2, .new = 2, .changed = true }, find(changes, "A/B"));
+    try testing.expectEqual(scene.Change{ .key = scene.keyOf("C"), .old = 3, .new = 3, .switched = true }, find(changes, "C"));
+    try testing.expectEqual(scene.Change{ .key = scene.keyOf("D"), .old = null, .new = 4 }, find(changes, "D"));
+    // The other way round, D is removed.
+    try testing.expectEqual(scene.Change{ .key = scene.keyOf("D"), .old = 4, .new = null }, find(try scene.diff(new, old, &buf), "D"));
+    try testing.expectError(error.NoSpaceLeft, scene.diff(old, new, buf[0..3]));
+}
