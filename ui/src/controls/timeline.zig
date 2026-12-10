@@ -187,7 +187,7 @@ pub const Colors = struct {
     }
 };
 
-fn rectOf(screen: *ui.Screen, id: Id) ui.tree.Error!Rect {
+fn rectOf(screen: *ui.Screen, id: Id) !Rect {
     return (try screen.read(id)).rect;
 }
 
@@ -198,7 +198,7 @@ const Text = struct {
     len: usize = 0,
     shown: bool = true,
 
-    fn put(t: *Text, screen: *ui.Screen, s: []const u8) ui.tree.Error!void {
+    fn put(t: *Text, screen: *ui.Screen, s: []const u8) !void {
         const cut = s[0..@min(s.len, t.buf.len)];
         if (!t.shown) {
             try screen.node(t.id).set(.visible, true);
@@ -210,13 +210,13 @@ const Text = struct {
         try screen.node(t.id).set(.text, .{ .literal = cut });
     }
 
-    fn hide(t: *Text, screen: *ui.Screen) ui.tree.Error!void {
+    fn hide(t: *Text, screen: *ui.Screen) !void {
         if (!t.shown) return;
         try screen.node(t.id).set(.visible, false);
         t.shown = false;
     }
 
-    fn place(t: *Text, screen: *ui.Screen, x: f32, y: f32) ui.tree.Error!void {
+    fn place(t: *Text, screen: *ui.Screen, x: f32, y: f32) !void {
         try screen.node(t.id).setPositionOffset(.{ x, y });
     }
 };
@@ -248,7 +248,7 @@ pub const TimeRuler = struct {
 
     /// `labels` and `flags` are text nodes inside `node` (placed with position offsets from its top-left); `head` is
     /// moved along it. Reserves text storage for every label.
-    pub fn init(screen: *ui.Screen, node: Id, labels: []const Id, flags: []const Id, head: ?Id) ui.tree.Error!TimeRuler {
+    pub fn init(screen: *ui.Screen, node: Id, labels: []const Id, flags: []const Id, head: ?Id) !TimeRuler {
         var r: TimeRuler = .{ .screen = screen, .node = node, .head = head };
         r.label_len = @min(labels.len, max_labels);
         for (labels[0..r.label_len], 0..) |id, i| {
@@ -270,7 +270,7 @@ pub const TimeRuler = struct {
     }
 
     /// Draws the ticks, labels and flags of a clip `length` seconds long. `hot` is the mark to highlight.
-    pub fn draw(r: *TimeRuler, length: f32, marks: []const Mark, hot: ?usize) ui.tree.Error!void {
+    pub fn draw(r: *TimeRuler, length: f32, marks: []const Mark, hot: ?usize) !void {
         const box = try rectOf(r.screen, r.node);
         r.len = 0;
         const end_x = r.ruler.x(length);
@@ -331,7 +331,7 @@ pub const TimeRuler = struct {
     }
 
     /// Moves the head node to time `t` (its own x is its left edge: it is centred on the time).
-    pub fn setPlayhead(r: *TimeRuler, t: f32) ui.tree.Error!void {
+    pub fn setPlayhead(r: *TimeRuler, t: f32) !void {
         const h = r.head orelse return;
         const w = (try rectOf(r.screen, h)).w;
         try r.screen.node(h).setPositionOffset(.{ r.ruler.x(t) - w / 2, 0 });
@@ -365,7 +365,7 @@ pub const TrackList = struct {
     rects: [max_rows]RectFill = undefined,
 
     /// `names` are text nodes inside `node`, placed with position offsets, one per row that fits.
-    pub fn init(screen: *ui.Screen, node: Id, names: []const Id, row_h: f32) ui.tree.Error!TrackList {
+    pub fn init(screen: *ui.Screen, node: Id, names: []const Id, row_h: f32) !TrackList {
         var l: TrackList = .{ .screen = screen, .node = node, .row_h = row_h };
         l.len = @min(names.len, max_rows);
         for (names[0..l.len], 0..) |id, i| {
@@ -376,7 +376,7 @@ pub const TrackList = struct {
     }
 
     /// Shows `labels[first..]` and lights the rows `selected` says.
-    pub fn draw(l: *TrackList, labels: []const []const u8, first: usize, selected: []const bool) ui.tree.Error!void {
+    pub fn draw(l: *TrackList, labels: []const []const u8, first: usize, selected: []const bool) !void {
         const box = try rectOf(l.screen, l.node);
         var n: usize = 0;
         var i: usize = 0;
@@ -448,7 +448,7 @@ pub const KeyRows = struct {
     };
 
     /// Draws the rows `rows[first..]` that fit.
-    pub fn draw(k: *KeyRows, rows: []const Row, extra: Extra) ui.tree.Error!void {
+    pub fn draw(k: *KeyRows, rows: []const Row, extra: Extra) !void {
         const box = try rectOf(k.screen, k.node);
         k.len = 0;
         k.cut = 0;
@@ -543,7 +543,7 @@ pub const KeyRows = struct {
     }
 
     /// Moves the playhead line node to time `t`, hidden when it is off the rows.
-    pub fn setPlayhead(k: *KeyRows, t: f32) ui.tree.Error!void {
+    pub fn setPlayhead(k: *KeyRows, t: f32) !void {
         const l = k.line orelse return;
         try k.screen.node(l).setPositionOffset(.{ k.ruler.x(t), 0 });
     }
