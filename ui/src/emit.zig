@@ -348,10 +348,12 @@ fn decorate(t: *const Tree, n: *const Node, command: draw.Command, filters: bool
                 q.repeat = true; // for 0.2.1 renderers that read the old name; goes in 0.3.0
                 // The window onto the texture is the node's size in texels, moved by the wrapped offset in repeats.
                 const texels = tile.scale * @as(f32, @floatCast(t.sprite_unit_scale));
+                // A flipped axis reads the window backwards, so its offset runs backwards too: the picture scrolls the
+                // same way on screen flipped or not, as a mirrored world sprite's pattern does (host/src/gpu/batch.zig).
                 const whole = mirrored(q.src, n.p);
                 q.src = mirrored(.{
-                    .x = whole.x + wrap(tile.offset[0]) * whole.w,
-                    .y = whole.y + wrap(tile.offset[1]) * whole.h,
+                    .x = whole.x + wrap(if (n.p.flip_x) -tile.offset[0] else tile.offset[0]) * whole.w,
+                    .y = whole.y + wrap(if (n.p.flip_y) -tile.offset[1] else tile.offset[1]) * whole.h,
                     .w = n.rect.w / texels,
                     .h = n.rect.h / texels,
                 }, n.p);
