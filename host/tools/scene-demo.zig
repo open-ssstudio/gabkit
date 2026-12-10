@@ -103,6 +103,10 @@ const Spawned = struct {
     }
 };
 
+fn rootOf(at: [3]f32) g3.Trs {
+    return .{ .translation = Vec3.init(at[0], at[1], at[2]) };
+}
+
 const Demo = struct {
     scenes: [placements.len]gk_scene.Scene,
     draws: [placements.len]host.scene.Draw,
@@ -131,7 +135,7 @@ const Demo = struct {
             d.spawned.transforms = transforms;
             try gk_scene.instantiate(scene.*, types.components, Spawned, &d.spawned, .{
                 .scene_id = id,
-                .root = .{ .translation = Vec3.init(p.at[0], p.at[1], p.at[2]) },
+                .root = rootOf(p.at),
                 .transforms = transforms,
             });
         }
@@ -146,7 +150,11 @@ const Demo = struct {
     fn frame(d: *Demo) !gpu.Scene3d {
         d.out.clear();
         d.out.instances.appendBounded(.{ .mesh = d.meshes.ground }) catch unreachable;
-        for (&d.draws, d.scenes, &d.transforms) |*draw, scene, *transforms| try draw.append(scene, transforms, &d.out);
+        for (&d.draws, d.scenes, &d.transforms, placements) |*draw, scene, *transforms, p| {
+            // The transforms must be the given scene's: after a hot reload `instantiate` (or this) runs again first.
+            scene.worldTransforms(rootOf(p.at), transforms);
+            try draw.append(scene, transforms, &d.out);
+        }
         for (d.spawned.markers.items) |m| try d.out.instances.appendBounded(.{ .mesh = d.meshes.marker, .world = m, .emissive = .{ 0.6, 0.02, 0.02 } });
         var cam = g3.Camera.perspective(std.math.degreesToRadians(40), @as(f32, width) / @as(f32, height), 0.5, 200, .metal);
         cam.lookAt(Vec3.init(0, 50, 66), Vec3.init(0, 0, 6), Vec3.unit_y);

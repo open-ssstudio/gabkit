@@ -2,7 +2,7 @@
 //! rows for the existing renderers. `init` resolves every asset id the scene names to a drawer handle once, through the
 //! game's `Resolver` (it loads nothing), and `append` writes `gpu.Instance3d`, `gpu.Light3d`, `gpu.Billboard3d` and
 //! emitter rows into caller lists each frame, from the world transforms of `Scene.worldTransforms`. It allocates only in
-//! `init` and when the scene it is given was hot reloaded. See docs/scene.md "Drawing on the host".
+//! `init` and when the scene it is given was hot reloaded. See docs/scene.md "Drawing a scene (`host.scene.Draw`)".
 //!
 //! ```zig
 //! var draw = try host.scene.Draw.init(gpa, scene, resolver, null);
@@ -79,9 +79,11 @@ pub const Draw = struct {
     resolver: Resolver,
     /// The content hash of the scene the rows were resolved from; `append` re-resolves when it changes.
     content_hash: u64,
-    /// The content hash of a reloaded scene that failed to resolve: not retried until the scene changes again.
+    /// The content hash of a reloaded scene that failed to resolve, and the error: `append` returns it again, without
+    /// retrying, until the scene changes. Out of memory is never kept: the next `append` tries again.
     failed_hash: ?u64 = null,
-    /// Set when re-resolving a reloaded scene failed with `MissingAsset`.
+    failed_error: Error = error.MissingAsset,
+    /// The id that made the last re-resolve fail with `MissingAsset`; null after any other failure.
     missing: ?Missing = null,
     /// Per object: switched off, or below a switched-off object. Hidden objects draw nothing.
     hidden: []bool,
@@ -191,21 +193,25 @@ pub const Draw = struct {
         d.* = undefined;
     }
 
-    /// Writes the rows of every visible object into `out`, placed by `transforms` (`scene.worldTransforms`, at least
-    /// `scene.len()` long). `scene` is the scene as it is now: after a hot reload (another content hash) the ids are
-    /// resolved again first, which allocates; on a failure it sets `missing` and returns `error.MissingAsset`, without
-    /// retrying, until the scene changes again. `error.NoSpaceLeft` when a list of `out` is full. Allocates nothing otherwise.
+    /// Writes the rows of every visible object into `out`, placed by `transforms` (`scene.worldTransforms` of this same
+    /// scene, at least `scene.len()` long: after a hot reload, run `worldTransforms` again first). `scene` is the scene as
+    /// it is now: after a hot reload (another content hash) the ids are resolved again first, which allocates. A failure
+    /// draws nothing and is returned again, without retrying, until the scene changes (see `failed_hash`).
+    /// `error.NoSpaceLeft` when a list of `out` is full. Allocates nothing otherwise.
     pub fn append(d: *Draw, scene: gk_scene.Scene, transforms: []const Mat4, out: *Out) (Error || error{NoSpaceLeft})!void {
         // The old rows name objects of the old scene, so they cannot be placed by the new one's transforms.
-        if (scene.contentHash() == d.failed_hash) return error.MissingAsset;
+        if (scene.contentHash() == d.failed_hash) return d.failed_error;
         if (scene.contentHash() != d.content_hash) {
             var missing: Missing = undefined;
             if (init(d.gpa, scene, d.resolver, &missing)) |fresh| {
                 d.deinit();
                 d.* = fresh;
             } else |err| {
-                d.failed_hash = scene.contentHash();
-                if (err == error.MissingAsset) d.missing = missing;
+                d.missing = if (err == error.MissingAsset) missing else null;
+                if (err != error.OutOfMemory) {
+                    d.failed_hash = scene.contentHash();
+                    d.failed_error = err;
+                }
                 return err;
             }
         }
@@ -254,8 +260,8 @@ pub const Draw = struct {
     }
 };
 
-/// A scene light at its object's world position, shining along the object's forward axis (-Z). Colours are 0 to 255 in
-/// the source, angles are half angles in degrees.
+/// A scene light at its object's world position, shining along the object's forward axis (-Z). The colour is sRGB bytes
+/// in the source and linear here; the angles are half angles in degrees.
 fn light(l: gk_scene.Light, world: Mat4) gpu.Light3d {
     const p = world.transformPoint(.zero);
     const dir = world.transformDir(.{ .x = 0, .y = 0, .z = -1 }).normalize(.{ .x = 0, .y = 0, .z = -1 });
@@ -268,12 +274,18 @@ fn light(l: gk_scene.Light, world: Mat4) gpu.Light3d {
         .position = .{ p.x, p.y, p.z },
         .direction = .{ dir.x, dir.y, dir.z },
         .range = l.range,
-        .color = .{ @as(f32, @floatFromInt(l.color[0])) / 255, @as(f32, @floatFromInt(l.color[1])) / 255, @as(f32, @floatFromInt(l.color[2])) / 255 },
+        .color = .{ srgbToLinear(l.color[0]), srgbToLinear(l.color[1]), srgbToLinear(l.color[2]) },
         .intensity = l.intensity,
         .inner_angle = l.inner_angle * deg,
         .outer_angle = l.outer_angle * deg,
         .shadow = l.shadow,
     };
+}
+
+/// One sRGB byte as a linear value, 0 to 1.
+fn srgbToLinear(v: u8) f32 {
+    const c = @as(f32, @floatFromInt(v)) / 255;
+    return if (c <= 0.04045) c / 12.92 else std.math.pow(f32, (c + 0.055) / 1.055, 2.4);
 }
 
 /// The length of the world matrix's axis `c` (0 is X): the object's world scale along it.
@@ -375,7 +387,10 @@ test "Draw resolves once and writes rows for visible objects, allocating nothing
     try testing.expectEqual(.spot, l.kind);
     try testing.expectEqual([3]f32{ 0, 3, 0 }, l.position);
     try testing.expectEqual([3]f32{ 0, 0, -1 }, l.direction);
-    try testing.expectEqual([3]f32{ 1, 0, 0.2 }, l.color);
+    // sRGB 255, 0, 51 is linear 1, 0, 0.0331.
+    try testing.expectEqual(@as(f32, 1), l.color[0]);
+    try testing.expectEqual(@as(f32, 0), l.color[1]);
+    try testing.expectApproxEqAbs(@as(f32, 0.0331), l.color[2], 1e-4);
     try testing.expectApproxEqAbs(@as(f32, std.math.pi / 6.0), l.inner_angle, 1e-6);
 
     const b = out.billboards.items[0];
@@ -400,7 +415,7 @@ test "Draw names the id it cannot resolve" {
     try testing.expectEqual(Missing{ .id = 9, .component = "particles" }, missing);
 }
 
-test "a hot reloaded scene: the blob slot follows the new pack, diff lists the change and Draw re-resolves by itself" {
+test "a hot reloaded scene: the game diffs in on_reload, reruns worldTransforms, and Draw re-resolves by itself" {
     const asset_reload = @import("asset_reload.zig");
     if (!asset_reload.enabled) return error.SkipZigTest;
     const gk_assets = @import("gk_assets");
@@ -408,36 +423,67 @@ test "a hot reloaded scene: the blob slot follows the new pack, diff lists the c
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const id = gk_assets.idOfPath("levels/room.scene.zon");
+
+    // The game's side: the scene it spawned from, and what the last reload changed in it.
+    const Game = struct {
+        slot: *gk_scene.Scene = undefined,
+        spawned: gk_scene.Scene = undefined,
+        buf: [12]gk_scene.Change = undefined,
+        changes: []const gk_scene.Change = &.{},
+
+        // The old view stays readable until the next reload, so the diff happens here, when the id is listed.
+        fn onReload(userdata: ?*anyopaque, report: *const asset_reload.Report) void {
+            const g: *@This() = @ptrCast(@alignCast(userdata.?));
+            for (report.changes) |c| if (c.id == gk_assets.idOfPath("levels/room.scene.zon")) {
+                g.changes = gk_scene.diff(g.spawned, g.slot.*, .{}, &g.buf) catch unreachable;
+                g.spawned = g.slot.*;
+            };
+        }
+    };
+    var game: Game = .{};
     var e0 = [_]gk_assets.NewEntry{.{ .id = id, .kind = .scene, .payload = try sampleScene(arena.allocator(), 6) }};
     const p0 = try gk_assets.build(a, &e0);
     defer a.free(p0);
-    var r = try asset_reload.Reload.init(a, .{ .io = testing.io, .initial = p0 });
+    var r = try asset_reload.Reload.init(a, .{ .io = testing.io, .initial = p0, .on_reload = Game.onReload, .userdata = &game });
     defer r.deinit();
-    const slot = try r.watchBlob(gk_scene.Scene, id, .scene);
-    var d = try Draw.init(a, slot.*, Fake.resolver, null);
+    game.slot = try r.watchBlob(gk_scene.Scene, id, .scene);
+    game.spawned = game.slot.*;
+    var d = try Draw.init(a, game.slot.*, Fake.resolver, null);
     defer d.deinit();
 
-    // The game keeps the scene it spawned from, to diff against after the reload.
-    const before = slot.*;
     var e1 = [_]gk_assets.NewEntry{.{ .id = id, .kind = .scene, .payload = try sampleScene(arena.allocator(), 9) }};
     const p1 = try gk_assets.build(a, &e1);
     defer a.free(p1);
     try testing.expect(r.reloadPack(p1));
     try testing.expect(r.tick(0).reloaded);
-
-    var changes: [12]gk_scene.Change = undefined;
-    const listed = try gk_scene.diff(before, slot.*, &changes);
-    try testing.expectEqual(@as(usize, 1), listed.len);
-    try testing.expectEqual(gk_scene.Change{ .key = gk_scene.keyOf("Lamp"), .old = 1, .new = 1, .changed = true }, listed[0]);
+    try testing.expectEqual(@as(usize, 1), game.changes.len);
+    try testing.expectEqual(gk_scene.Change{ .key = gk_scene.keyOf("Lamp"), .old = 1, .new = 1, .changed = true }, game.changes[0]);
 
     var transforms: [6]Mat4 = undefined;
-    slot.worldTransforms(.{}, &transforms);
+    game.slot.worldTransforms(.{}, &transforms);
     var ib: [4]gpu.Instance3d = undefined;
     var lb: [4]gpu.Light3d = undefined;
     var bb: [4]gpu.Billboard3d = undefined;
     var eb: [4]Emitter = undefined;
     var out: Draw.Out = .{ .instances = .initBuffer(&ib), .lights = .initBuffer(&lb), .billboards = .initBuffer(&bb), .emitters = .initBuffer(&eb) };
-    try d.append(slot.*, &transforms, &out);
+    try d.append(game.slot.*, &transforms, &out);
     try testing.expectEqual(@as(f32, 9), out.lights.items[0].range);
-    try testing.expectEqual(slot.contentHash(), d.content_hash);
+    try testing.expectEqual(game.slot.contentHash(), d.content_hash);
+}
+
+test "a reloaded scene that fails to resolve returns its error until it changes, and names the id" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const good = try gk_scene.Scene.parse(try sampleScene(arena.allocator(), 6));
+    const other = try gk_scene.Scene.parse(try sampleScene(arena.allocator(), 7));
+    var d = try Draw.init(testing.allocator, good, Fake.resolver, null);
+    defer d.deinit();
+    d.resolver.effect = null;
+    var transforms: [6]Mat4 = undefined;
+    other.worldTransforms(.{}, &transforms);
+    var out: Draw.Out = .{};
+    try testing.expectError(error.MissingAsset, d.append(other, &transforms, &out));
+    try testing.expectEqual(Missing{ .id = 9, .component = "particles" }, d.missing.?);
+    try testing.expectError(error.MissingAsset, d.append(other, &transforms, &out));
+    try testing.expectEqual(other.contentHash(), d.failed_hash.?);
 }
