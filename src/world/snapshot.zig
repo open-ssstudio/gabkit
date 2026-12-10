@@ -52,6 +52,8 @@ pub const default_max_type_bytes: usize = 1 << 20;
 pub const Info = struct {
     gabkit_build: u64,
     game_build: u64,
+    /// The layout signature text. It equals `registry.signature(World)` when the image was written by the same World type.
+    type_text: []const u8,
     /// The image's plugin-state section; read entries with `state`.
     states: []const u8,
 
@@ -159,8 +161,9 @@ fn parseSections(image: []const u8) RestoreError!Sections {
     const version = try hr.r32();
     if (version == 1) return error.BadImage; // the v1 signature cannot mark non-exhaustive enums
     if (version != format_version) return error.UnsupportedVersion;
-    var info: Info = .{ .gabkit_build = try hr.int(u64), .game_build = try hr.int(u64), .states = &.{} };
+    var info: Info = .{ .gabkit_build = try hr.int(u64), .game_build = try hr.int(u64), .type_text = &.{}, .states = &.{} };
     const type_text = try section(&r);
+    info.type_text = type_text;
     const world_bytes = try section(&r);
     info.states = try section(&r);
     if (r.remaining() != 0) return error.BadImage;

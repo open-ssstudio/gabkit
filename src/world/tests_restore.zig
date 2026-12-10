@@ -2014,6 +2014,7 @@ test "peek reads the builds and the layout signature from the start of an image,
     try testing.expectEqual(@as(u64, 3), p.gabkit_build);
     try testing.expectEqual(@as(u64, 7), p.game_build);
     try testing.expectEqualStrings(registry.signature(W), p.type_text);
+    try testing.expectEqualStrings(p.type_text, (try snapshot.inspect(img)).type_text);
     // The prefix that ends the signature is enough.
     _ = try snapshot.peek(img[0 .. 4 + 4 + 20 + 4 + p.type_text.len]);
     for ([_]usize{ 0, 3, 7, 20, 31, 4 + 4 + 20 + 4 + p.type_text.len - 1 }) |n| try testing.expectError(error.Truncated, snapshot.peek(img[0..n]));
