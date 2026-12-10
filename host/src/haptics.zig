@@ -16,6 +16,7 @@ const sdl = host.sdl;
 const android = @import("haptics_android.zig");
 const ios = @import("haptics_ios.zig");
 const hostlog = @import("log.zig");
+const gamepad = @import("pad.zig");
 
 /// The ids `play` knows without `define`: the platform's predefined effects (`VibrationEffect.EFFECT_*`).
 pub const Effect = enum(u8) {
@@ -162,8 +163,9 @@ pub const Router = struct {
     /// pad, a touch, key or mouse button the phone, and a pad that is unplugged hands the plays back to the phone.
     pub fn noteInput(r: *Router, e: *const sdl.SDL_Event) void {
         const now: u32 = switch (e.type) {
-            sdl.SDL_EVENT_GAMEPAD_BUTTON_DOWN => e.gbutton.which,
-            sdl.SDL_EVENT_GAMEPAD_AXIS_MOTION => if (@abs(@as(i32, e.gaxis.value)) > pad_axis_threshold) e.gaxis.which else return,
+            // The agent's pad is not a device: a script must not send rumble to an id nothing can open.
+            sdl.SDL_EVENT_GAMEPAD_BUTTON_DOWN => if (e.gbutton.which == gamepad.agent_id) return else e.gbutton.which,
+            sdl.SDL_EVENT_GAMEPAD_AXIS_MOTION => if (e.gaxis.which != gamepad.agent_id and @abs(@as(i32, e.gaxis.value)) > pad_axis_threshold) e.gaxis.which else return,
             // The system Back key is what some pads send for their B button, and Android's own keys have no keyboard (`which` 0): neither
             // is the phone being used.
             sdl.SDL_EVENT_KEY_DOWN => if (e.key.which == 0 or e.key.key == sdl.SDLK_AC_BACK) return else 0,
@@ -935,6 +937,13 @@ test "haptics plays follow the device the player used last" {
     _ = backend.perform(backend.context, .cancel);
     try std.testing.expectEqual(Rumble{ .strength = 0, .ms = 0 }, FakePad.calls[FakePad.n - 1].rumble);
     try std.testing.expectEqual(@as(u32, 9), FakePad.calls[FakePad.n - 1].id);
+
+    // The agent's pad is not a device.
+    e = .{ .gbutton = .{ .type = sdl.SDL_EVENT_GAMEPAD_BUTTON_DOWN, .which = gamepad.agent_id } };
+    r.noteInput(&e);
+    e = .{ .gaxis = .{ .type = sdl.SDL_EVENT_GAMEPAD_AXIS_MOTION, .which = gamepad.agent_id, .value = 30000 } };
+    r.noteInput(&e);
+    try std.testing.expectEqual(@as(u32, 9), r.last_pad.load(.monotonic));
 
     // The Back key a pad's B button sends, and a key with no keyboard, are not the phone.
     e = .{ .key = .{ .type = sdl.SDL_EVENT_KEY_DOWN, .which = 1, .key = sdl.SDLK_AC_BACK } };

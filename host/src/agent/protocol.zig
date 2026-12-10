@@ -83,6 +83,8 @@ pub const Request = struct {
     mod: u16 = 0,
     /// `pad_button`, and `pad_axis` with its `amount` (-1 to 1; a trigger 0 to 1): the agent's pad.
     button: ?pad.Button = null,
+    /// `pad_button`: true holds the button down, false lets it go; absent presses it (down, up on the next frame).
+    down: ?bool = null,
     axis: ?pad.Axis = null,
     amount: ?f32 = null,
     text: ?[]const u8 = null,
@@ -166,7 +168,10 @@ pub fn toStep(cmd: Cmd, r: *const Request) Mapped {
         .key_raw => .{ .key_raw = .{ .code = r.code orelse return bad("key_raw needs a code"), .mod = r.mod } },
         .pad_connect => .{ .pad = .connect },
         .pad_disconnect => .{ .pad = .disconnect },
-        .pad_button => .{ .pad = .{ .button = r.button orelse return bad("pad_button needs a button") } },
+        .pad_button => blk: {
+            const button = r.button orelse return bad("pad_button needs a button");
+            break :blk .{ .pad = if (r.down) |down| (if (down) .{ .button_down = button } else .{ .button_up = button }) else .{ .button = button } };
+        },
         .pad_axis => .{ .pad = .{ .axis = .{ .axis = r.axis orelse return bad("pad_axis needs an axis"), .value = r.amount orelse return bad("pad_axis needs an amount") } } },
         .text => .{ .text = r.text orelse return bad("text needs text") },
         .wait_frames => .{ .wait_frames = r.frames orelse return bad("wait_frames needs frames") },
@@ -337,6 +342,7 @@ test "every scripted command maps onto its step and is validated" {
         .{ "{\"cmd\":\"key_raw\",\"code\":97}", .key_raw },
         .{ "{\"cmd\":\"pad_connect\"}", .pad },
         .{ "{\"cmd\":\"pad_button\",\"button\":\"south\"}", .pad },
+        .{ "{\"cmd\":\"pad_button\",\"button\":\"south\",\"down\":true}", .pad },
         .{ "{\"cmd\":\"pad_axis\",\"axis\":\"left_x\",\"amount\":0.5}", .pad },
         .{ "{\"cmd\":\"text\",\"text\":\"hi\\n\"}", .text },
         .{ "{\"cmd\":\"wait_frames\",\"frames\":3}", .wait_frames },

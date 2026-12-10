@@ -46,6 +46,9 @@ pub const PadStep = union(enum) {
     disconnect,
     /// A press: down now, up on the next frame.
     button: pad.Button,
+    /// The button goes down and stays down (a hold, and the repeat of a held direction), or comes up.
+    button_down: pad.Button,
+    button_up: pad.Button,
     /// An axis moves to `value` and stays: -1 to 1 for a stick axis (y grows downward), 0 to 1 for a trigger.
     axis: struct { axis: pad.Axis, value: f32 },
 };
@@ -220,6 +223,7 @@ pub const RecordedStep = union(enum) {
     key: KeyPress,
     key_raw: RawKey,
     text: []const u8,
+    pad: PadStep,
 };
 
 /// A recording as a script file.
@@ -589,9 +593,12 @@ test "pad steps parse and validate" {
         \\    .{ .pad = .{ .button = .dpad_down } },
         \\    .{ .pad = .{ .axis = .{ .axis = .left_x, .value = -0.5 } } },
         \\    .{ .pad = .disconnect },
+        \\    .{ .pad = .{ .button_down = .south } },
+        \\    .{ .pad = .{ .button_up = .south } },
         \\} }
     , &diagnostics, arena.allocator());
     try std.testing.expectEqual(pad.Button.dpad_down, script.steps[1].pad.button);
+    try std.testing.expectEqual(pad.Button.south, script.steps[4].pad.button_down);
     try std.testing.expectEqual(@as(f32, -0.5), script.steps[2].pad.axis.value);
     try std.testing.expectEqual(@as(?Problem, null), validate(script));
     const loud = [_]Step{.{ .pad = .{ .axis = .{ .axis = .left_x, .value = 2 } } }};

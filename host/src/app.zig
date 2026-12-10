@@ -1628,6 +1628,7 @@ pub fn Callbacks(comptime Game: type) type {
         fn dispatch(state: *State, e: *const sdl.SDL_Event) !void {
             const ctx = &state.ctx;
             host.haptics.noteInput(e);
+            ctx.agent.recordPad(e);
             switch (e.type) {
                 sdl.SDL_EVENT_WINDOW_RESIZED, sdl.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED, sdl.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED, sdl.SDL_EVENT_WINDOW_SAFE_AREA_CHANGED => {
                     ctx.metrics = try Metrics.fetchWith(ctx.window, ctx.safe_override);

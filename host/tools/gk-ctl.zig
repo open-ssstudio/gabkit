@@ -17,7 +17,7 @@ const usage =
     \\  tap PATH|X Y        long-press PATH|X Y [--frames N]       drag FROM TO [--frames N]   (a point is X,Y)
     \\  finger down N PATH|X Y | finger move N PATH|X Y [--frames F] | finger up N | finger cancel N   a held finger, N 0 to 9 (the game must set Config.fingers)
     \\  pinch CENTER FROM TO [--frames F]    fingers 0 and 1 FROM px apart to TO px apart, centred on CENTER (a node path or X,Y)
-    \\  pad connect | pad disconnect | pad button NAME | pad axis NAME VALUE   the agent's gamepad (NAME: south east west north back guide start left_stick right_stick left_shoulder right_shoulder dpad_up dpad_down dpad_left dpad_right; axis left_x left_y right_x right_y left_trigger right_trigger, VALUE -1 to 1)
+    \\  pad connect | pad disconnect | pad button NAME [--down|--up] | pad axis NAME VALUE   the agent's gamepad (NAME: south east west north back guide start left_stick right_stick left_shoulder right_shoulder dpad_up dpad_down dpad_left dpad_right; axis left_x left_y right_x right_y left_trigger right_trigger, VALUE -1 to 1)
     \\  hover PATH|X Y      wheel PATH|X,Y DX DY   (DX DY are Event.wheel's values; the game must set hover_and_wheel)
     \\  key NAME [--shift] [--ctrl] [--alt]    key-raw CODE [--mod M]    text WORDS...
     \\       NAME: left right home end backspace delete enter escape (editing keys), or up down pageup pagedown insert tab space f1..f24 (raw keys)
@@ -660,10 +660,14 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
     } else if (eql(u8, name, "pad-connect") or eql(u8, name, "pad-disconnect")) {
         if (a.rest().len != 0) return error.Usage;
     } else if (eql(u8, name, "pad-button")) {
+        const hold = a.flag("--down");
+        const release = a.flag("--up");
         const r = a.rest();
-        if (r.len != 1) return error.Usage;
+        if (r.len != 1 or (hold and release)) return error.Usage;
         try w.writeAll(",\"button\":");
         try jsonString(w, r[0]);
+        if (hold) try w.writeAll(",\"down\":true");
+        if (release) try w.writeAll(",\"down\":false");
     } else if (eql(u8, name, "pad-axis")) {
         const r = a.rest();
         if (r.len != 2) return error.Usage;
@@ -1633,6 +1637,8 @@ test "pad becomes the live pad commands" {
     const cases = [_]struct { []const []const u8, []const u8 }{
         .{ &.{ "pad", "connect" }, "{\"cmd\":\"pad_connect\"}" },
         .{ &.{ "pad", "button", "dpad_left" }, "{\"cmd\":\"pad_button\",\"button\":\"dpad_left\"}" },
+        .{ &.{ "pad", "button", "south", "--down" }, "{\"cmd\":\"pad_button\",\"button\":\"south\",\"down\":true}" },
+        .{ &.{ "pad", "button", "south", "--up" }, "{\"cmd\":\"pad_button\",\"button\":\"south\",\"down\":false}" },
         .{ &.{ "pad", "axis", "left_x", "0.8" }, "{\"cmd\":\"pad_axis\",\"axis\":\"left_x\",\"amount\":0.8}" },
     };
     for (cases) |case| {

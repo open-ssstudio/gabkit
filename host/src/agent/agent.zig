@@ -901,6 +901,14 @@ pub const Agent = struct {
                     a.emit(.{ .pad = .{ .button = .{ .button = b, .down = true } } });
                     a.pad_release = b;
                 },
+                .button_down => |b| {
+                    a.plugPad();
+                    a.emit(.{ .pad = .{ .button = .{ .button = b, .down = true } } });
+                },
+                .button_up => |b| {
+                    a.plugPad();
+                    a.emit(.{ .pad = .{ .button = .{ .button = b, .down = false } } });
+                },
                 .axis => |m| {
                     a.plugPad();
                     a.emit(.{ .pad = .{ .axis = .{ .axis = m.axis, .value = m.value } } });
@@ -1445,6 +1453,28 @@ pub const Agent = struct {
             else => {},
         }
         r.key(a.frame, code, mod) catch recordFailed();
+    }
+
+    /// A real pad's event, as the step that replays it on the agent's pad. Events of the agent's own pad are not recorded.
+    pub fn recordPad(a: *Agent, e: *const sdl.SDL_Event) void {
+        if (comptime !capture_on) return;
+        const r = &(a.recorder orelse return);
+        const step: format.PadStep = switch (e.type) {
+            sdl.SDL_EVENT_GAMEPAD_ADDED => if (e.gdevice.which == host.pad.agent_id) return else .connect,
+            sdl.SDL_EVENT_GAMEPAD_REMOVED => if (e.gdevice.which == host.pad.agent_id) return else .disconnect,
+            sdl.SDL_EVENT_GAMEPAD_BUTTON_DOWN, sdl.SDL_EVENT_GAMEPAD_BUTTON_UP => blk: {
+                if (e.gbutton.which == host.pad.agent_id) return;
+                const button = std.enums.fromInt(host.pad.Button, e.gbutton.button) orelse return;
+                break :blk if (e.gbutton.down) .{ .button_down = button } else .{ .button_up = button };
+            },
+            sdl.SDL_EVENT_GAMEPAD_AXIS_MOTION => blk: {
+                if (e.gaxis.which == host.pad.agent_id) return;
+                const axis = std.enums.fromInt(host.pad.Axis, e.gaxis.axis) orelse return;
+                break :blk .{ .axis = .{ .axis = axis, .value = std.math.clamp(@as(f32, @floatFromInt(e.gaxis.value)) / 32767, -1, 1) } };
+            },
+            else => return,
+        };
+        r.pad(a.frame, step) catch recordFailed();
     }
 
     pub fn recordText(a: *Agent, bytes: []const u8) void {
@@ -2386,6 +2416,55 @@ test "a recorded event stream replays as the same input at the same frames" {
             else => try std.testing.expectEqualDeep(w[1], got[1]),
         }
     }
+}
+
+test "a real pad's input records and replays on the agent's pad; the agent's own pad is not recorded" {
+    if (comptime !capture_on) return error.SkipZigTest;
+    var ts: TestUi = undefined;
+    try ts.init(.{ 200, 400 });
+    defer ts.deinit();
+    var rec: Agent = .{ .recorder = record.Recorder.init(std.heap.c_allocator) };
+    defer rec.deinit();
+    try rec.addScreen(null, &ts.screen);
+    var added: sdl.SDL_Event = .{ .gdevice = .{ .type = sdl.SDL_EVENT_GAMEPAD_ADDED, .which = 5 } };
+    var down: sdl.SDL_Event = .{ .gbutton = .{ .type = sdl.SDL_EVENT_GAMEPAD_BUTTON_DOWN, .which = 5, .button = sdl.SDL_GAMEPAD_BUTTON_SOUTH, .down = true } };
+    var up: sdl.SDL_Event = .{ .gbutton = .{ .type = sdl.SDL_EVENT_GAMEPAD_BUTTON_UP, .which = 5, .button = sdl.SDL_GAMEPAD_BUTTON_SOUTH, .down = false } };
+    var axis: sdl.SDL_Event = .{ .gaxis = .{ .type = sdl.SDL_EVENT_GAMEPAD_AXIS_MOTION, .which = 5, .axis = sdl.SDL_GAMEPAD_AXIS_LEFTX, .value = 32767 } };
+    var own: sdl.SDL_Event = .{ .gbutton = .{ .type = sdl.SDL_EVENT_GAMEPAD_BUTTON_DOWN, .which = host.pad.agent_id, .button = sdl.SDL_GAMEPAD_BUTTON_EAST, .down = true } };
+    rec.frame = 2;
+    rec.recordPad(&added);
+    rec.frame = 3;
+    rec.recordPad(&down);
+    rec.recordPad(&own);
+    rec.frame = 6;
+    rec.recordPad(&up);
+    rec.frame = 7;
+    rec.recordPad(&axis);
+    try std.testing.expectEqual(@as(usize, 6), rec.recorder.?.steps.items.len); // with the waits
+
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try rec.recorder.?.write(&out.writer, null);
+    var play = try testAgent(&ts, out.written());
+    defer play.deinit();
+    var seen: std.ArrayList(Seen) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    try drive(&play, 20, &seen);
+    try std.testing.expectEqual(Agent.Status.passed, play.status);
+    var held: bool = false;
+    var released: bool = false;
+    var moved: bool = false;
+    for (seen.items) |item| switch (item[1]) {
+        .pad => |q| switch (q) {
+            .button => |b| {
+                if (b.down) held = true else released = true;
+            },
+            .axis => moved = true,
+            else => {},
+        },
+        else => {},
+    };
+    try std.testing.expect(held and released and moved);
 }
 
 test "a press records as the tracker classified it, whatever its length" {
