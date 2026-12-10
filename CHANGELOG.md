@@ -27,6 +27,7 @@
 
 ### Fixed
 
+- `engine.ui` paints its screens after the game's `draw`, and only on a frame that presents. A frame whose `draw` called `Frame.skipPresent` now does no layout and no paint for the attached screens (before, it did all of it and threw it away). A screen the game's `draw` changes shows in the same frame, and a screen the game pushes into `f.screens` still lands over the ui plugin's. A game's `draw` no longer sees the painted layers in `f.screens` ([migrations/0.3.0.md](docs/migrations/0.3.0.md)).
 - iOS: an app links without referencing `host.notifications`. The bridge no longer holds a weak reference to `gk_ios_notifications_enabled`, which Zig's Mach-O linker reports as undefined. It now reads a weak default of 0 (`host/src/ios_optin.c`) that a game's `host.notifications` replaces with 1, so a game no longer needs `_ = host.notifications` in a `comptime` block. New step `zig build test-ios-optin` links both cases on Linux. The iOS fix is unverified on a Mac (GKIT-D226).
 
 - `host.locale`: `preferred()` reads the device's languages (SDL's `SDL_GetPreferredLocales`, on Android and iOS too) and `Preferred.pick(codes)` maps them to a game's language codes, so the first launch can pick the player's language. `gk-ctl get locale` prints the list. `docs/loc.md` "Choosing the first language" shows the mapping to a `Catalog`'s locales. Tested on the desktop only.
