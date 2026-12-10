@@ -43,7 +43,7 @@ slower per call (roughly 5 ns against 2.6 ns on the development machine).
 
 **Cost of `step`.** `zig build motion-bench` (Linux only, not part of `test`, ReleaseFast; time it under `~/ws/bin/gk-bench-lock`) steps banks of 1,000, 10,000 and 64,000 motions and prints the time and user instructions per slot, with and without reading every value.
 
-A plain tween (started from code, no curve, a duration above zero, a `restart`, `yoyo` or `incremental` loop, no delay on every loop, f32 lanes) is the cheapest kind: `step` advances plain tweens several at a time, wherever their slots are, with the same results as one at a time. Sequences, their items, punches, rings, shakes, curve tweens, zero-length tweens, `flip` loops, a delay on every loop, the `f64` and `i64` kinds, and a plain tween once it is paused or given a speed take the general path, one slot at a time. Free slots cost almost nothing.
+A plain tween (started from code, no curve, a duration above zero, a `restart`, `yoyo` or `incremental` loop, no delay on every loop, no callbacks, f32 lanes) is the cheapest kind: `step` advances plain tweens several at a time, wherever their slots are, with the same results as one at a time. Sequences, their items, punches, rings, shakes, curve tweens, zero-length tweens, `flip` loops, a delay on every loop, the `f64` and `i64` kinds, motions with callbacks, and a plain tween once it is paused or given a speed take the general path, one slot at a time. Free slots cost almost nothing.
 
 On the development machine (i5-13600KF), with 64,000 motions:
 
@@ -52,12 +52,25 @@ On the development machine (i5-13600KF), with 64,000 motions:
 | Linear f32 tween | 1.0 ns | 1.9 ns |
 | f32 tween with `out_quad` | 1.3 ns | 2.2 ns |
 | vec2 or colour tween | 1.2 ns | 2.3 ns (vec2), 3.8 ns (colour) |
-| Sequence, punch, shake or curve tween | 12.2 ns | 13.0 ns |
+| Sequence, punch, shake or curve tween | 14.0 ns | 15.4 ns |
+
+User instructions per motion and `step` (ReleaseFast, 64,000 motions; with a read of every value in brackets). The
+0.3.0 playback, loop and callback features left the plain path as it was and cost the general path about 26 instructions
+a step (the pause, speed and every-loop checks and the wider evaluation):
+
+| Kind | 0.2.2 | 0.3.0 |
+|---|---|---|
+| Linear f32 tween | 20.5 (46.5) | 20.5 (46.5) |
+| f32 tween with `out_quad` | 26.0 (54.0) | 26.0 (54.0) |
+| vec2 tween | 23.6 (54.6) | 23.6 (54.6) |
+| colour tween | 23.6 (81.6) | 23.6 (77.6) |
+| Sequence, punch, shake or curve tween | 212.6 (244.8) | 238.1 (273.2) |
+| Half plain, half general | 142.2 (177.1) | 157.3 (191.0) |
 
 A plain tween takes about 180 bytes, all allocated in `init` (175 bytes of columns, 4 for the free list and half a byte for
-the bit sets). A general slot takes 103 bytes more, which is why only a quarter of the slots have one by default. A bank of
-64,000 slots with the default pool holds about 205 bytes per slot, and about 180 with `general_capacity = 0`. Give a bank that runs
-many sequences, punches or shakes a bigger `general_capacity`; a bank with `general_capacity = capacity` holds about 283 bytes per slot.
+the bit sets). A general slot takes 104 bytes more, which is why only a quarter of the slots have one by default. A bank of
+64,000 slots with the default pool holds about 206 bytes per slot, and about 180 with `general_capacity = 0`. Give a bank that runs
+many sequences, punches or shakes a bigger `general_capacity`; a bank with `general_capacity = capacity` holds about 284 bytes per slot.
 The callback table (`callback_capacity`, 16 by default) adds about 3 KB per bank.
 
 ### Values
@@ -96,7 +109,8 @@ rounded to f32 and the other lanes read 0. `Spec.from64` and `to64` hold the ful
 - **ring:** `origin + strength * sin(2 pi f t) * e^(-t / decay)` with `t` in seconds, `frequency` in Hz and `decay` in
   seconds: the [UI motion standard](ui-motion-standard.md)'s ring, bit for bit the same as `gk_motion.wobble` and the
   `RewardFlight` ring. It does not fade to zero by itself: it stops at `duration` and lands on `origin`, so give it about
-  five decays (at five, what is cut is under 1 percent of the strength). A punch with the same numbers settles sooner,
+  five decays (at five, what is cut is under 1 percent of the strength). A ring ends at rest: whatever its frequency, a
+  finished pass shows `origin`, not the swing at `duration` (the rule for any timeline that replays a ring). A punch with the same numbers settles sooner,
   because its linear fade multiplies the decay. `ease` and `curve` are ignored.
 - **shake:** random offsets in `[-strength, strength]` per lane, redrawn `frequency` times a second, fading to nothing.
   The noise is a pure function of the seed and the sample index from GabKit `Rng`, so it does not depend on the step
@@ -164,14 +178,18 @@ Events of one step are in slot order, not in the order the motions finished.
 **Callbacks.** `Options.on_complete`, `on_loop` and `on_cancel` take a `Callback{ function, context }`, called as
 `function(context, event)`. They run at the end of `step`, after every motion has advanced, in the order of their
 events, never in the middle of a step, so a replay that steps the same way calls them the same way. Events from calls
-between steps (`cancel`, `complete`, a `seek` to the end) run theirs at the end of the next `step`. A callback may start,
-cancel and complete motions; the callbacks those queue run in the same pass. Polled events are unchanged and do not
+between steps (`cancel`, `complete`, a `seek` to the end) run theirs at the start of the next `step`, before anything
+advances, so `on_complete` still reads the motion's end value through `event.handle`. A callback may start, cancel,
+complete, seek and read motions; the callbacks those queue run in the same pass. It must not call `step` or `deinit` of
+the bank (a debug assert checks). A finished motion whose callback has not run yet keeps its slot, so a start from a
+callback never frees it first. Polled events are unchanged and do not
 depend on callbacks (the ring can drop an event whose callback still runs). Each motion or sequence with callbacks takes
-an entry of `Config.callback_capacity` (16 by default) until its last event has been handled; a start with none free is
-`error.CapacityExceeded`. Items of a sequence take none: give the callbacks to the sequence. The C ABI keeps polling.
+an entry of `Config.callback_capacity` (16 by default, at most 255) until its last event has been handled, and a general
+slot, which holds the entry's index, so an event finds its callbacks in one look-up and plain tweens pay nothing; a start
+with no entry free is `error.CapacityExceeded`. Items of a sequence take none: give the callbacks to the sequence. The C ABI keeps polling.
 To wait for a motion in game code, poll `isActive(h)` or a `Group`'s `isActive`, or use `on_complete`.
 
-## Playback control
+### Playback control
 
 On a root motion or sequence (a plain motion is its own root). An item of a sequence is `error.InvalidHandle`: control
 its sequence. LitMotion has the same set on `MotionHandle` (`Time`, `PlaybackSpeed`, `Duration`, `TotalDuration`,
@@ -205,9 +223,9 @@ _ = try bank.insert(seq, 2.0, Spec.tween(f32, 0, 1, .{ .duration = 0.2 }));     
 one waits it out, and the next `join` starts with the gap, as in LitMotion. `addSequence(seq, at, child)` nests a built,
 unstarted sequence with finite loops. An item may loop endlessly (a pulse that runs while the rest plays): the sequence
 then never ends, `complete` refuses it, `cancel` ends it, and nothing can be appended after the endless item (`join` and
-`insert` still can). `Options` on `sequence` (`delay`,
-`loops`, `loop_type`, `clock`, `user`, `loop_events`) apply to the whole timeline; one handle controls it and it emits
-one `completed` event. The items' own handles are for reading values (and for binding them to UI properties). A
+`insert` still can). `Options` on `sequence` (`delay`, `delay_every_loop`, `loops`, `loop_type` (`restart` or `yoyo`),
+`clock`, `user`, `loop_events` and the callbacks) apply to the whole timeline; one handle controls it and it emits one
+`completed` event. The items' own handles are for reading values (and for binding them to UI properties). A
 sequence takes items only before its first `step` (`error.SequenceStarted`). Items share the bank's capacity, and the sequence and each item take a slot of the general pool.
 
 An item's `phase` follows the timeline, not the step sizes: `pending` until the timeline first reaches it (a later loop of
@@ -430,11 +448,13 @@ usual; the feel's completed events can be skipped by `user`.
 
 ## Limits
 
-- Sequences, their items, punches, shakes, curve tweens and zero-length tweens share the general pool (`Config.general_capacity`, a quarter of `capacity` by default). A full pool refuses them with `error.CapacityExceeded` while plain tweens still start.
+- Sequences, their items and every motion that is not a plain tween (punches, rings, shakes, curve and zero-length tweens, flip loops, a delay on every loop, `f64` and `i64`, callbacks, a paused or retimed tween) share the general pool (`Config.general_capacity`, a quarter of `capacity` by default). A full pool refuses them with `error.CapacityExceeded` while plain tweens still start.
+- At most `Config.callback_capacity` motions with callbacks at once, and never more than 255.
 - Sequences are fixed once started: no insertion later. They can be paused, sought, sped up and played backwards.
 - Items inside a sequence are controlled only through the sequence, and take clock, user and loop events from it.
 - Events of one step come out in slot order, not finish order.
-- Punch, ring and shake ignore `ease` and `curve`; incremental and flip loops are for tweens, and a rotation only tweens.
+- Punch, ring and shake ignore `ease` and `curve`; incremental and flip loops are for tweens (not sequences), and a rotation only tweens.
+- Played backwards, a motion reports no `loop` events.
 - At most one `loop` event per motion per step; a large dt that crosses several loops reports one.
 - The event ring drops new events when full (counted, never a crash).
 - A motion borrows its custom curve's keys.
