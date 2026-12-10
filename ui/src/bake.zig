@@ -76,9 +76,19 @@ pub fn buildWithReads(gpa: Allocator, diag: *zon.Diagnostics, io: Io, project: I
     return buildWithMaterials(gpa, diag, io, project, inputs, palette, names, reads, &.{});
 }
 
-/// Like `buildWithReads`, with the layouts of the game's material shaders (`material_layout.parse` of each layout file), so
-/// a document's `.materials` may name them. The built-in materials need none.
+/// Like `buildWithReads`, with the layouts of the game's material shaders (`material_layout.readAll` of the layout files), so
+/// a document's `.materials` may name them. The built-in materials need none. A layout that `Layout.problem` refuses, or one
+/// that takes a built-in's name or another layout's, fails the bake with a diagnostic.
 pub fn buildWithMaterials(gpa: Allocator, diag: *zon.Diagnostics, io: Io, project: Io.Dir, inputs: []const Input, palette: Palette, names: RichNames, reads: ?*Reads, material_layouts: []const material_layout.Layout) !uib.Model {
+    for (material_layouts, 0..) |l, i| {
+        var why = l.problem();
+        if (material_layout.builtin(l.name) != null) why = "the name of a built-in material";
+        for (material_layouts[0..i]) |other| {
+            if (std.mem.eql(u8, other.name, l.name)) why = "a second layout for the same shader";
+        }
+        if (why) |message| try diag.add("material layout '{s}': {s}", .{ l.name, message });
+    }
+    if (diag.messages.items.len != 0) return error.BakeFailed;
     var b: Baker = .{
         .reads = reads,
         .a = diag.arena,

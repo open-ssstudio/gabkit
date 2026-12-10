@@ -1104,8 +1104,9 @@ fn validateMaterials(model: Model) ReadError!void {
     for (model.materials) |m| {
         if (m.name.len == 0 or m.shader.len == 0 or m.size > 64 or m.size % 4 != 0 or m.pad > 16) return error.BadUiBinary;
         if (m.texture != no_index and m.texture >= model.textures.len) return error.BadUiBinary;
-        if (m.node_size != no_index and (m.node_size % 4 != 0 or m.node_size + 8 > m.size)) return error.BadUiBinary;
-        if (m.time != no_index and (m.time % 4 != 0 or m.time + 4 > m.size)) return error.BadUiBinary;
+        // u64 sums: a forged offset near the top of u32 must not wrap past the size check.
+        if (m.node_size != no_index and (m.node_size % 4 != 0 or @as(u64, m.node_size) + 8 > m.size)) return error.BadUiBinary;
+        if (m.time != no_index and (m.time % 4 != 0 or @as(u64, m.time) + 4 > m.size)) return error.BadUiBinary;
     }
     for (model.nodes) |n| {
         if (n.material == no_index) {
@@ -1113,6 +1114,8 @@ fn validateMaterials(model: Model) ReadError!void {
             continue;
         }
         if (n.material >= model.materials.len) return error.BadUiBinary;
+        // The bake puts a material on a plain sprite only.
+        if (n.local.sprite == null or n.local.fill != null or n.local.tile != null) return error.BadUiBinary;
         if (n.material_block != no_index and n.material_block >= model.material_blocks.len) return error.BadUiBinary;
     }
 }

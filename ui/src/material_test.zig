@@ -35,6 +35,11 @@ const Baked = struct {
 };
 
 fn bakeSource(source: [:0]const u8) !Baked {
+    return bakeSources(&.{source});
+}
+
+/// Bakes `sources` as `Hud.ui.zon`, `Doc1.ui.zon` and so on.
+fn bakeSources(sources: []const [:0]const u8) !Baked {
     const gpa = testing.allocator;
     const io = testing.io;
     var out: Baked = .{ .arena = .init(gpa), .diag = undefined, .model = null };
@@ -45,11 +50,14 @@ fn bakeSource(source: [:0]const u8) !Baked {
     try tmp.dir.writeFile(io, .{ .sub_path = "sheet.png", .data = png });
     try tmp.dir.writeFile(io, .{ .sub_path = "noise.png", .data = png });
     const palette = try bake.readPalette(&out.diag, "palette.json", "{\"gold\":\"ffcc00\"}");
-    const inputs = try out.arena.allocator().alloc(bake.Input, 1);
-    inputs[0] = .{ .path = "Hud.ui.zon", .document = zon.parse(gpa, "Hud.ui.zon", source, &out.diag) catch |err| switch (err) {
-        error.ParseZon => return out,
-        else => return err,
-    } };
+    const inputs = try out.arena.allocator().alloc(bake.Input, sources.len);
+    for (inputs, sources, 0..) |*input, source, i| {
+        const path = if (i == 0) "Hud.ui.zon" else try std.fmt.allocPrint(out.arena.allocator(), "Doc{d}.ui.zon", .{i});
+        input.* = .{ .path = path, .document = zon.parse(gpa, path, source, &out.diag) catch |err| switch (err) {
+            error.ParseZon => return out,
+            else => return err,
+        } };
+    }
     out.model = bake.buildWithMaterials(gpa, &out.diag, io, tmp.dir, inputs, palette, .{}, null, &.{sheen}) catch |err| switch (err) {
         error.BakeFailed => null,
         else => return err,
@@ -229,6 +237,12 @@ test "each node draws its own copy: a write changes one node's entry, and node_s
     try t.setMaterialParam(a_id, @offsetOf(material_layout.Params(sheen), "width"), @as(f32, 0.5));
     try testing.expectError(error.InvalidValue, t.setMaterialParam(a_id, 44, [2]f32{ 1, 2 }));
     try testing.expectError(error.InvalidProperty, t.setMaterialParam(t.find("D").?, 0, @as(f32, 1)));
+    // A 3-lane vector writes its 12 bytes, not the 16 it takes in memory.
+    const a_index = t.slot(a_id).?;
+    const old = node_material.readTrack(&t, a_index, uib.materialParam(16, 4));
+    try t.setMaterialParam(a_id, 16, @Vector(3, f32){ 7, 8, 9 });
+    try testing.expectEqual([4]f32{ 7, 8, 9, old[3] }, node_material.readTrack(&t, a_index, uib.materialParam(16, 4)));
+    comptime std.debug.assert(node_material.kindOf([2]u32) == .uvec2 and node_material.kindOf(i32) == .int and node_material.kindOf(@Vector(4, f32)) == .vec4);
     _ = try layout.ensure(&t, view);
     const after = try cache.getPaint(&t, false);
     try testing.expect(after.patched != null);
@@ -245,6 +259,39 @@ test "each node draws its own copy: a write changes one node's entry, and node_s
     try testing.expectEqual(@as(f32, 0.4), @as(f32, @bitCast(tinted.material_table[1].block[7])));
     // The model's blocks are untouched: another screen from the same project starts from the baked values.
     try testing.expectEqual(@as(f32, 0.9), @as(f32, @bitCast(b.model.?.materials[0].block[0])));
+}
+
+test "pooled items keep their own material blocks: a recycled item starts from the preset again" {
+    var b = try bakeSources(&.{
+        \\.{ .name = "Hud", .kind = .screen, .canvas = .{ 100, 100 }, .root = .{ .name = "Root" } }
+    ,
+        \\.{ .name = "Chip", .kind = .component, .root = .{ .name = "Chip", .children = .{
+        \\    .{ .name = "Gem", .size = .{ .w = 10, .h = 10 }, .sprite = .{ .tex = "sheet.png" }, .material = "shine" },
+        \\    .{ .name = "Label", .size = .{ .w = 10, .h = 10 } },
+        \\  } },
+        \\  .materials = .{ .shine = .{ .shader = "sheen", .params = .{ .width = 0.9 } } } }
+    });
+    defer b.deinit();
+    for (b.diag.messages.items) |m| std.debug.print("{s}\n", .{m});
+    var t = try tree.Tree.init(testing.allocator, b.model.?, "Hud", null);
+    defer t.deinit();
+    try testing.expectEqual(@as(usize, 0), t.material_blocks.items.len);
+    const width = @offsetOf(material_layout.Params(sheen), "width");
+    const one = try t.addItem(0, "Chip");
+    const two = try t.addItem(0, "Chip");
+    const gem_one = t.slot(t.findFrom(one, "Gem").?).?;
+    const gem_two = t.slot(t.findFrom(two, "Gem").?).?;
+    try t.setMaterialParam(t.findFrom(one, "Gem").?, width, @as(f32, 0.5));
+    try testing.expectEqual([4]f32{ 0.5, 0, 0, 0 }, node_material.readTrack(&t, gem_one, uib.materialParam(width, 1)));
+    try testing.expectEqual([4]f32{ 0.9, 0, 0, 0 }, node_material.readTrack(&t, gem_two, uib.materialParam(width, 1)));
+    // A node without a material holds no block.
+    try testing.expectEqual(node_material.no_slot, t.nodes[t.slot(t.findFrom(one, "Label").?).?].material_slot);
+    // Removed and added again, the item reuses its nodes and slots, from the preset's values.
+    try t.removeItem(one);
+    const three = try t.addItem(0, "Chip");
+    const gem_three = t.slot(t.findFrom(three, "Gem").?).?;
+    try testing.expectEqual([4]f32{ 0.9, 0, 0, 0 }, node_material.readTrack(&t, gem_three, uib.materialParam(width, 1)));
+    try testing.expectEqual(@as(usize, 2), t.material_blocks.items.len);
 }
 
 fn expectRejected(m: uib.Model) !void {
@@ -274,6 +321,23 @@ test "the reader rejects forged material records" {
         const materials = try a.dupe(uib.Material, model.materials);
         materials[0].time = 46;
         forged.materials = materials;
+        try expectRejected(forged);
+    }
+    // Offsets near the top of u32 must not wrap past the size check.
+    for ([_]bool{ false, true }) |time| {
+        var forged = model;
+        const materials = try a.dupe(uib.Material, model.materials);
+        if (time) materials[0].time = 0xFFFF_FFFC else materials[0].node_size = 0xFFFF_FFFC;
+        forged.materials = materials;
+        try expectRejected(forged);
+    }
+    {
+        // A material on a tiled sprite, which the bake refuses.
+        var forged = model;
+        const nodes = try a.dupe(uib.Node, model.nodes);
+        nodes[4].material = 0;
+        nodes[4].local.tile = .{};
+        forged.nodes = nodes;
         try expectRejected(forged);
     }
     {

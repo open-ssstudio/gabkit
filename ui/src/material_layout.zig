@@ -102,8 +102,12 @@ pub const Layout = struct {
         if (l.version != version) return "unsupported layout version";
         if (l.name.len == 0) return "the layout has no shader name";
         if (l.size > max_size) return "the parameter block is larger than 64 bytes";
+        if (l.size % 4 != 0) return "the block size is not a multiple of 4";
         for (l.members, 0..) |m, i| {
             if (m.name.len == 0) return "a member has no name";
+            if (m.name[0] == '_' and m.name.len > 1 and for (m.name[1..]) |c| {
+                if (!std.ascii.isDigit(c)) break false;
+            } else true) return "a member name like _0 is reserved for the padding Params generates";
             if (m.offset % 4 != 0) return "a member is not on a 4-byte boundary";
             if (m.byteSize() == 0 or @as(u32, m.offset) + m.byteSize() > l.size) return "a member lies outside the block";
             for (l.members[0..i]) |other| {
@@ -132,9 +136,52 @@ pub fn hash(l: Layout) u64 {
     return h.final();
 }
 
-/// Reads a layout file. Strings are allocated in `arena`.
-pub fn parse(gpa: std.mem.Allocator, arena: std.mem.Allocator, source: [:0]const u8, diagnostics: *std.zon.parse.Diagnostics) !Layout {
-    return std.zon.parse.fromSlice(Layout, .{ .gpa = gpa, .arena = arena, .source = source, .diagnostics = diagnostics });
+pub const ReadError = error{InvalidLayout} || std.mem.Allocator.Error || std.Io.Writer.Error;
+
+/// Parses and checks one layout file: valid ZON of this format, `Layout.problem`, not a built-in's name, and not the name of
+/// one of `others` (the layouts read before it). Strings go to `arena`. A problem is written to `msg` as `path: ...` lines
+/// and fails with `error.InvalidLayout`.
+pub fn read(gpa: std.mem.Allocator, arena: std.mem.Allocator, path: []const u8, source: [:0]const u8, others: []const Layout, msg: *std.Io.Writer) ReadError!Layout {
+    var diagnostics: std.zon.parse.Diagnostics = undefined;
+    const l = std.zon.parse.fromSlice(Layout, .{ .gpa = gpa, .arena = arena, .source = source, .diagnostics = &diagnostics }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try msg.print("{f}", .{diagnostics.fmt(path)});
+        return error.InvalidLayout;
+    };
+    var why = l.problem();
+    if (builtin(l.name) != null) why = "the name of a built-in material";
+    for (others) |other| {
+        if (std.mem.eql(u8, other.name, l.name)) why = "a second layout for the same shader";
+    }
+    if (why) |message| {
+        try msg.print("{s}: material layout '{s}': {s}\n", .{ path, l.name, message });
+        return error.InvalidLayout;
+    }
+    return l;
+}
+
+/// Reads the layout files at `paths` (relative to `dir`) with `read`, reporting every bad one before failing.
+pub fn readAll(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, paths: []const []const u8, msg: *std.Io.Writer) ReadError![]Layout {
+    const out = try arena.alloc(Layout, paths.len);
+    var bad = false;
+    for (paths, out, 0..) |path, *layout, i| {
+        layout.* = .{ .name = "", .size = 0 };
+        const source = dir.readFileAllocOptions(io, path, arena, .limited(1 << 20), .of(u8), 0) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            try msg.print("{s}: cannot read the material layout: {s}\n", .{ path, @errorName(err) });
+            bad = true;
+            continue;
+        };
+        layout.* = read(gpa, arena, path, source, out[0..i], msg) catch |err| switch (err) {
+            error.InvalidLayout => {
+                bad = true;
+                continue;
+            },
+            else => |e| return e,
+        };
+    }
+    if (bad) return error.InvalidLayout;
+    return out;
 }
 
 /// The extern struct of a layout, with zeroed defaults: each member under its own name at its own offset, and padding
@@ -231,6 +278,12 @@ pub fn builtin(name: []const u8) ?*const Builtin {
     return null;
 }
 
+/// `Params` of the built-in material `name` (`"glow"`, `"outline"` and so on), for `Tree.setMaterialParam` offsets:
+/// `@offsetOf(material_layout.BuiltinParams("glow"), "amount")`.
+pub fn BuiltinParams(comptime name: []const u8) type {
+    return Params((builtin(name) orelse @compileError("no built-in material '" ++ name ++ "'")).layout);
+}
+
 test "built-in layouts are valid and keep clear of the id word" {
     for (builtins) |b| {
         try std.testing.expectEqual(@as(?[]const u8, null), b.layout.problem());
@@ -253,6 +306,8 @@ test "Params follows the std140 offsets of a mixed block" {
     try std.testing.expectEqual(32, @offsetOf(P, "tint"));
     const p: P = .{ .tint = .{ 1, 2, 3, 4 } };
     try std.testing.expectEqual(@as(f32, 0), p.phase);
+    try std.testing.expectEqual(16, @offsetOf(BuiltinParams("glow"), "color"));
+    try std.testing.expectEqual(32, @offsetOf(BuiltinParams("cracks"), "edge"));
 }
 
 test "a layout file parses and hashes by content" {
@@ -262,8 +317,8 @@ test "a layout file parses and hashes by content" {
     const text =
         \\.{ .version = 1, .name = "stripes", .size = 16, .members = .{ .{ .name = "tint", .kind = .vec4, .offset = 0 } } }
     ;
-    var diagnostics: std.zon.parse.Diagnostics = undefined;
-    const l = try parse(gpa, arena.allocator(), text, &diagnostics);
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    const l = try read(gpa, arena.allocator(), "test.layout.zon", text, &.{}, &sink.writer);
     try std.testing.expectEqualStrings("stripes", l.name);
     try std.testing.expectEqual(Kind.vec4, l.member("tint").?.kind);
     const same: Layout = .{ .name = "other name", .size = 16, .members = &.{mem("tint", .vec4, 0)} };

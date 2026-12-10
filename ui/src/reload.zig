@@ -31,7 +31,7 @@ pub const Options = struct {
     font_map: ?[]const u8 = null,
     rich_names: bake.RichNames = .{},
     /// The layout files of the game's material shaders that the screens name (`UiBakeOptions.material_layouts`), read at
-    /// each bake. Borrowed: the slice must outlive the reload.
+    /// each bake and watched. Borrowed: the slice must outlive the reload.
     material_layouts: []const []const u8 = &.{},
     /// Set it when the game uses typed bindings; see `Report.bindings_stale`.
     bindings: ?Bindings = null,
@@ -88,7 +88,7 @@ pub const Outcome = enum {
 };
 
 const Stamp = struct { mtime: i96, size: u64 };
-const Kind = enum { source, dir, texture, palette, font_map };
+const Kind = enum { source, dir, texture, palette, font_map, material_layout };
 const Watched = struct { path: []u8, kind: Kind, stamp: ?Stamp = null };
 
 const Generation = struct {
@@ -393,20 +393,10 @@ pub const HotReload = struct {
             try msg.print("{s}: {s}\n", .{ h.dir, @errorName(err) });
             return error.Failed;
         };
-        const layouts = try arena.allocator().alloc(material_layout.Layout, h.material_layouts.len);
-        for (h.material_layouts, layouts) |path, *layout| {
-            const source = cwd.readFileAllocOptions(h.io, path, arena.allocator(), .limited(1 << 20), .of(u8), 0) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                try msg.print("{s}: {s}\n", .{ path, @errorName(err) });
-                return error.Failed;
-            };
-            var parsed: std.zon.parse.Diagnostics = undefined;
-            layout.* = material_layout.parse(gpa, arena.allocator(), source, &parsed) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                try msg.print("{f}", .{parsed.fmt(path)});
-                return error.Failed;
-            };
-        }
+        const layouts = material_layout.readAll(gpa, arena.allocator(), h.io, cwd, h.material_layouts, msg) catch |err| switch (err) {
+            error.InvalidLayout => return error.Failed,
+            else => |e| return e,
+        };
         const model = bake.buildWithMaterials(gpa, &diag, h.io, dir, inputs, palette, h.rich_names, null, layouts) catch |err| {
             if (err == error.OutOfMemory) return err;
             for (diag.messages.items) |m| try msg.print("{s}\n", .{m});
@@ -445,6 +435,7 @@ pub const HotReload = struct {
         for (model.textures) |t| try appendWatch(gpa, &list, try std.fs.path.join(gpa, &.{ h.dir, t.path }), .texture);
         if (h.palette) |p| try appendWatch(gpa, &list, try gpa.dupe(u8, p), .palette);
         if (h.font_map) |p| try appendWatch(gpa, &list, try gpa.dupe(u8, p), .font_map);
+        for (h.material_layouts) |p| try appendWatch(gpa, &list, try gpa.dupe(u8, p), .material_layout);
         return list.toOwnedSlice(gpa);
     }
 
@@ -826,6 +817,32 @@ test "a bake error keeps the old project, is reported once, and the next good ed
     try testing.expectEqual(Outcome.reloaded, h.check());
     try testing.expect(h.diagnostic() == null);
     try testing.expectEqualStrings("Fixed", titleText(&screen));
+}
+
+test "a material layout file is watched: a changed block rebakes, a bad one is a diagnostic and keeps the old project" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.write("pic.png", "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x20\x00\x00\x00\x18");
+    try f.write("sheen.layout.zon", ".{ .version = 1, .name = \"sheen\", .size = 16, .members = .{.{ .name = \"tint\", .kind = .vec4, .offset = 0 }} }");
+    // `main` closes the document after the transitions: the materials go there.
+    f.transitions = ".materials = .{ .shine = .{ .shader = \"sheen\" } },";
+    try f.main("Hello", 100, ".{ .name = \"Shine\", .size = .{ .w = 10, .h = 10 }, .sprite = .{ .tex = \"pic.png\" }, .material = .{ \"shine\", .{ .tint = \"#ff0000\" } } },");
+    const layout_path = try std.fs.path.join(testing.allocator, &.{ f.path, "sheen.layout.zon" });
+    defer testing.allocator.free(layout_path);
+    var h = try f.open(testing.allocator, .{ .dir = "", .material_layouts = &.{layout_path} });
+    defer h.deinit();
+    const first = h.project().model.materials[0].layout_hash;
+
+    // The shader's block grew a member: the screens bake again against it.
+    try f.write("sheen.layout.zon", ".{ .version = 1, .name = \"sheen\", .size = 32, .members = .{ .{ .name = \"tint\", .kind = .vec4, .offset = 0 }, .{ .name = \"glow\", .kind = .float, .offset = 16 } } }");
+    try testing.expectEqual(Outcome.reloaded, h.check());
+    try testing.expect(h.project().model.materials[0].layout_hash != first);
+
+    // A block past 64 bytes is reported, never a panic, and the running project stays.
+    try f.write("sheen.layout.zon", ".{ .version = 1, .name = \"sheen\", .size = 66, .members = .{} }");
+    try testing.expectEqual(Outcome.failed, h.check());
+    try testing.expect(std.mem.indexOf(u8, h.diagnostic().?, "larger than 64 bytes") != null);
+    try testing.expectEqual(@as(usize, 1), h.project().model.materials.len);
 }
 
 test "selected states, runtime text and scroll offsets survive when the path still exists" {

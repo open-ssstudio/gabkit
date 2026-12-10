@@ -446,10 +446,16 @@ fn maskChain(t: *const Tree, n: *const Node) draw.MaskRefs {
     return refs;
 }
 
+/// Whether the node's sprite draws with its material: it has one and a texture, and no fill or tile set at run time (those
+/// draw plain, as the bake refuses them).
+fn drawsMaterial(n: *const Node) bool {
+    return n.material != 0 and n.texture != null and n.p.fill == null and n.p.tile == null;
+}
+
 /// A sprite's material entry: the node's own block with `node_size` set to the node's size in device pixels.
 fn materialEntry(t: *const Tree, n: *const Node, map: Paint) draw.MaterialEntry {
     const material = t.model.materials[n.material - 1];
-    var entry: draw.MaterialEntry = .{ .material = n.material - 1, .block = n.material_block };
+    var entry: draw.MaterialEntry = .{ .material = n.material - 1, .block = t.material_blocks.items[n.material_slot] };
     if (material.node_size != @import("uib.zig").no_index) {
         const dst = map.destination(t, n.rect);
         const size: [2]f32 = .{ @abs(dst.w), @abs(dst.h) };
@@ -705,7 +711,7 @@ pub const Cache = struct {
                 n.mask_entry = @intCast(c.masks.items.len);
             }
         }
-        if (n.material != 0 and n.texture != null and c.materials.items.len < std.math.maxInt(u16)) {
+        if (drawsMaterial(n) and c.materials.items.len < std.math.maxInt(u16)) {
             try c.materials.append(c.a, materialEntry(t, n, painted.map));
             n.material_entry = @intCast(c.materials.items.len);
         }
@@ -869,7 +875,7 @@ pub const Cache = struct {
         if (n.mask_entry != 0) c.masks.items[n.mask_entry - 1] = maskEntry(t, n, p.map, slot);
         if (n.material_entry != 0) {
             c.materials.items[n.material_entry - 1] = materialEntry(t, n, p.map);
-        } else if (n.material != 0 and n.texture != null) return false; // a sprite that gained a texture needs an entry: rebuild
+        } else if (drawsMaterial(n)) return false; // a sprite that gained a texture needs an entry: rebuild
         const stats = t.fx_stats;
         try own(t, n, p.map, slot, masks, c.filter_active, c.a, &c.scratch);
         const count = n.cmd_self_end - n.cmd_begin;

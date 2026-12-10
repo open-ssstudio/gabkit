@@ -92,25 +92,10 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
         };
     } else ui.bake.RichNames{};
     // The game shaders' layouts (docs/formats/material-layout.md): a document's `.materials` may name them.
-    const layouts = try a.alloc(ui.material_layout.Layout, layout_paths.items.len);
-    for (layout_paths.items, layouts, 0..) |path, *layout, li| {
-        const source = try cwd.readFileAllocOptions(init.io, path, a, .limited(1 << 20), .of(u8), 0);
-        var diagnostics: std.zon.parse.Diagnostics = undefined;
-        layout.* = ui.material_layout.parse(init.gpa, a, source, &diagnostics) catch |e| {
-            if (e == error.OutOfMemory) return e;
-            try err.print("{f}", .{diagnostics.fmt(path)});
-            return 1;
-        };
-        var problem: ?[]const u8 = layout.problem();
-        if (ui.material_layout.builtin(layout.name) != null) problem = "the name of a built-in material";
-        for (layouts[0..li]) |other| {
-            if (std.mem.eql(u8, other.name, layout.name)) problem = "a second layout for the same shader";
-        }
-        if (problem) |message| {
-            try err.print("{s}: material layout '{s}': {s}\n", .{ path, layout.name, message });
-            return 1;
-        }
-    }
+    const layouts = ui.material_layout.readAll(init.gpa, a, init.io, cwd, layout_paths.items, err) catch |e| switch (e) {
+        error.InvalidLayout => return 1,
+        else => |x| return x,
+    };
     var reads: ui.bake.Reads = .empty;
     const model = ui.bake.buildWithMaterials(init.gpa, &diag, init.io, dir, inputs, palette, rich_names, &reads, layouts) catch |e| {
         for (diag.messages.items) |msg| try err.print("{s}\n", .{msg});
