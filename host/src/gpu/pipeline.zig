@@ -79,6 +79,9 @@ pub const Set = struct {
     masked: [7]?*sdl.SDL_GPUGraphicsPipeline = @splat(null),
     /// The masked variants of the materials exist (`initMaskedMaterials`): `addMaterial` builds them for a material registered later.
     masked_materials: bool = false,
+    /// The UI text pipelines of the materials exist (`initMaterialGlyphs`): `addMaterial` builds them for a material
+    /// registered or reloaded later, so a shader that gains its glyph variants in a live reload gets them too.
+    material_glyphs: bool = false,
     /// Post-processing (`initPost`); all null for a game that never enables it.
     post: PostPipes = .{},
     /// Lighting (`initLight`, RGBA8 set only); null for a game that never enables it.
@@ -178,12 +181,7 @@ pub const Set = struct {
                 break;
             }
         }
-        for (old.materials) |pipes| {
-            if (pipes.glyph[0] != null) {
-                try set.initMaterialGlyphs(device, format, registry);
-                break;
-            }
-        }
+        if (old.material_glyphs) try set.initMaterialGlyphs(device, format, registry);
         return set;
     }
 
@@ -353,13 +351,14 @@ pub const Set = struct {
             }
         };
         if (set.masked_materials) try set.addMaterialMasked(device, format, slot, desc);
+        if (set.material_glyphs) try set.addMaterialGlyph(device, format, slot, desc);
     }
 
     /// Builds the pipelines a UI text draws material shader `slot` with (`MaterialPipes.glyph`): the glyph variant, and its
     /// masked one once the set has masked materials. Separate from `addMaterial`, like the particle pipelines: a game that
     /// never puts a material on a text never pays for them. The drawer builds them at the first frame boundary with such a
-    /// text (or `Drawer.prepareTextMaterials`) and, once built, for every later material and format. Needs the slot's
-    /// `addMaterial` first. A shader without the glyph variants gets none. Once per slot; atomic.
+    /// text (or `Drawer.prepareTextMaterials`) and, once built (`material_glyphs`), `addMaterial` builds them for every later
+    /// material, and `rebuildLike` for every later format. Needs the slot's `addMaterial` first. A shader without the glyph variants gets none. Once per slot; atomic.
     pub fn addMaterialGlyph(set: *Set, device: device_api.Device, format: sdl.SDL_GPUTextureFormat, slot: usize, desc: materials.Desc) !void {
         device_api.Guard.pipelineCreation();
         std.debug.assert(set.materials[slot].world[0][0] != null);
@@ -392,6 +391,7 @@ pub const Set = struct {
         for (registry.custom, 1..) |desc, slot| {
             if (desc) |d| try set.addMaterialGlyph(device, format, slot, d);
         }
+        set.material_glyphs = true;
     }
 
     pub fn removeMaterialGlyph(set: *Set, device: device_api.Device, slot: usize) void {
@@ -403,6 +403,7 @@ pub const Set = struct {
 
     pub fn releaseMaterialGlyphs(set: *Set, device: device_api.Device) void {
         for (0..materials.shader_slots) |slot| set.removeMaterialGlyph(device, slot);
+        set.material_glyphs = false;
     }
 
     /// Builds the particle-layer pipelines of material shader `slot` (`MaterialPipes.particles`): the array fragment shaders of
@@ -474,11 +475,6 @@ pub const Set = struct {
             return err;
         };
         if (old.particles[0] != null) set.addMaterialParticles(device, format, slot, desc) catch |err| {
-            set.removeMaterial(device, slot);
-            set.materials[slot] = old;
-            return err;
-        };
-        if (old.glyph[0] != null) set.addMaterialGlyph(device, format, slot, desc) catch |err| {
             set.removeMaterial(device, slot);
             set.materials[slot] = old;
             return err;
@@ -600,7 +596,7 @@ pub const Set = struct {
 
     /// The pipeline of a UI node's material run under a soft mask (`Run.mask`); the run is a straight-alpha quad run.
     pub fn maskedMaterialFor(set: Set, run: batch.Run, id: materials.MaterialId) *sdl.SDL_GPUGraphicsPipeline {
-        if (run.sample == .glyph_linear or run.sample == .glyph_point) return set.materials[materials.shaderSlot(id).?].glyph[1].?;
+        if (run.sample == .glyph_linear or run.sample == .glyph_point) return set.materials[materials.shaderSlot(id).?].glyph[1].?; // checked by `Drawer.uiMaterialGlyph`
         std.debug.assert(run.straight_only and !run.instanced and !run.particles);
         return set.materials[materials.shaderSlot(id).?].masked[@intFromBool(run.array)].?;
     }

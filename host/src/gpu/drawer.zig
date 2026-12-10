@@ -4205,7 +4205,12 @@ pub const Drawer = struct {
             geometry.material = 0;
             geometry.region = null;
         }
-        if (!drawer.materials.supportsGlyph(display.materials[g.material - 1].id, geometry.mask[0] != 0)) {
+        const id = display.materials[g.material - 1].id;
+        const masked = geometry.mask[0] != 0;
+        // The registry says what the shader has; the pipeline must exist too (a headless drawer has none and draws nothing).
+        if (!drawer.materials.supportsGlyph(id, masked) or
+            (!drawer.headless and drawer.pipelines.materials[materials.shaderSlot(id).?].glyph[@intFromBool(masked)] == null))
+        {
             if (!drawer.logged_glyph_material) {
                 drawer.logged_glyph_material = true;
                 hostlog.line(.warn, "GabKit UI: a text's material shader has no glyph variant (compile it again with shaders.sh --material); the text draws plain", .{});
@@ -5590,25 +5595,18 @@ pub const Drawer = struct {
         defer boundary.leave();
         const desc = custom orelse pipeline.builtinMaterial();
         const particles = drawer.material_particles_ready;
-        const glyphs = drawer.material_glyphs_ready;
         try drawer.pipelines.addMaterial(drawer.device, dev.rgba, slot, desc);
         errdefer drawer.pipelines.removeMaterial(drawer.device, slot);
         if (particles) try drawer.pipelines.addMaterialParticles(drawer.device, dev.rgba, slot, desc);
-        if (glyphs) try drawer.pipelines.addMaterialGlyph(drawer.device, dev.rgba, slot, desc);
         if (drawer.hdr_ready) try drawer.hdr_pipelines.addMaterial(drawer.device, postfx.hdr_format, slot, desc);
         errdefer if (drawer.hdr_ready) drawer.hdr_pipelines.removeMaterial(drawer.device, slot);
         if (drawer.hdr_ready and particles) try drawer.hdr_pipelines.addMaterialParticles(drawer.device, postfx.hdr_format, slot, desc);
-        if (drawer.hdr_ready and glyphs) try drawer.hdr_pipelines.addMaterialGlyph(drawer.device, postfx.hdr_format, slot, desc);
         if (drawer.swapchain_format != sdl.SDL_GPU_TEXTUREFORMAT_INVALID) {
             drawer.swapchain_pipelines.addMaterial(drawer.device, drawer.swapchain_format, slot, desc) catch |err| {
                 drawer.swapchain_pipelines.removeMaterial(drawer.device, slot);
                 return err;
             };
             if (particles) drawer.swapchain_pipelines.addMaterialParticles(drawer.device, drawer.swapchain_format, slot, desc) catch |err| {
-                drawer.swapchain_pipelines.removeMaterial(drawer.device, slot);
-                return err;
-            };
-            if (glyphs) drawer.swapchain_pipelines.addMaterialGlyph(drawer.device, drawer.swapchain_format, slot, desc) catch |err| {
                 drawer.swapchain_pipelines.removeMaterial(drawer.device, slot);
                 return err;
             };

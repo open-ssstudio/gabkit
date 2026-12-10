@@ -5392,6 +5392,64 @@ test "a text's material draws every glyph with the text node as its region, and 
     try std.testing.expectEqual(@as(u8, 110), got[(52 * mask_size + 40) * 4]);
 }
 
+test "a text material shader that gains its glyph variants in a live reload draws text with them, masked or not" {
+    if (comptime !host.shader_reload.enabled) return error.SkipZigTest;
+    var rig: MaskRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var drawer = try gpu.Drawer.init(std.testing.allocator, rig.device, .{ .linear = true, .bitmap = .{ .width = 8, .height = 8, .layers = 1 } });
+    defer drawer.deinit();
+    try drawer.enableMaterials();
+    const full: gpu.MaterialDesc = .{
+        .name = "sheen",
+        .fragment = host.shaders.sheen,
+        .fragment_array = host.shaders.sheen_array,
+        .fragment_straight = host.shaders.sheen_straight,
+        .fragment_straight_array = host.shaders.sheen_straight_array,
+        .fragment_masked_straight = host.shaders.sheen_masked_straight,
+        .fragment_masked_straight_array = host.shaders.sheen_masked_straight_array,
+        .fragment_glyph = host.shaders.sheen_glyph,
+        .fragment_glyph_masked = host.shaders.sheen_glyph_masked,
+        .abi = gpu.material_abi,
+        .samplers = 1,
+    };
+    var old = full;
+    old.fragment_glyph = null;
+    old.fragment_glyph_masked = null;
+    const sheen = try drawer.registerMaterial(old);
+    const materials = [_]gpu.Material{gpu.Material.custom(sheen, SheenParams{}, 0, null)};
+    var font: Font = .{};
+    const coverage: [64]u8 = @splat(255);
+    const uploads = [_]api.Upload{.{ .atlas = Font.atlas_id, .x = 0, .y = 0, .w = 8, .h = 8, .pixels = &coverage }};
+    const textures = [_]?gpu.Texture{rig.solid};
+    const everything = [_]ui.draw.MaskEntry{rectMask(0, 0, mask_size, mask_size)};
+    const Draw = struct {
+        fn frame(d: *gpu.Drawer, r: *MaskRig, f: *Font, up: []const api.Upload, commands: []const ui.draw.Command, masks: []const ui.draw.MaskEntry, table: []const gpu.Material, tex: []const ?gpu.Texture, out: *[mask_size * mask_size * 4]u8) !void {
+            _ = try d.render(r.target, .{ .clear = mask_black, .text = .{ .engine = f.engine(), .uploads = up }, .layers = &.{.{ .ui = .{ .commands = commands, .mask_table = masks, .materials = table, .textures = tex } }} });
+            try r.target.readRgba(out);
+        }
+    };
+    var plain: [mask_size * mask_size * 4]u8 = undefined;
+    var got: [mask_size * mask_size * 4]u8 = undefined;
+    try Draw.frame(&drawer, &rig, &font, &uploads, &.{.{ .quad = .{ .texture = 0, .src = .{ .x = 0, .y = 0, .w = 1, .h = 1 }, .dst = sheen_node, .tint = sheen_gray, .material = 1 } }}, &.{}, &materials, &textures, &plain);
+    const glyph: ui.draw.Command = .{ .glyph = .{ .atlas = Font.atlas_id, .mode = .bitmap, .src = Font.glyph_size, .dst = sheen_node, .tint = sheen_gray, .material = 1, .node = sheen_node } };
+    var masked = glyph;
+    masked.glyph.mask = .{ 1, 0 };
+    // Before the reload the text pipelines exist but the shader has none: the text draws plain, masked or not.
+    try Draw.frame(&drawer, &rig, &font, &uploads, &.{glyph}, &.{}, &materials, &textures, &got);
+    try std.testing.expect(drawer.material_glyphs_ready);
+    try std.testing.expectEqual(@as(u8, 110), got[(52 * mask_size + 64) * 4]);
+    try Draw.frame(&drawer, &rig, &font, &.{}, &.{masked}, &everything, &materials, &textures, &got);
+    try std.testing.expectEqual(@as(u8, 110), got[(52 * mask_size + 64) * 4]);
+    // The reload brings the variants, and the reloaded slot gets its text pipelines: the sheen shows on the text.
+    try drawer.reloadMaterial(sheen, full);
+    try std.testing.expect(drawer.pipelines.materials[1].glyph[0] != null and drawer.pipelines.materials[1].glyph[1] != null);
+    try Draw.frame(&drawer, &rig, &font, &.{}, &.{glyph}, &.{}, &materials, &textures, &got);
+    try std.testing.expect(maxDifference(&plain, &got) <= 2);
+    try Draw.frame(&drawer, &rig, &font, &.{}, &.{masked}, &everything, &materials, &textures, &got);
+    try std.testing.expect(maxDifference(&plain, &got) <= 2);
+}
+
 test "a glowing glyph reads only its own atlas cell: a neighbour in the atlas gives no stray halo" {
     var rig: MaskRig = undefined;
     try rig.init();
