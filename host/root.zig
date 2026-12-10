@@ -252,6 +252,9 @@ pub const shaders = struct {
     /// The same under a soft mask, for a UI node's material: straight-alpha, 2D and atlas array.
     pub const sprite_material_masked_straight = .{ @embedFile("shaders/sprite-material-masked-straight.frag.spv"), @embedFile("shaders/sprite-material-masked-straight.frag.msl") };
     pub const sprite_material_masked_straight_array = .{ @embedFile("shaders/sprite-material-masked-straight-array.frag.spv"), @embedFile("shaders/sprite-material-masked-straight-array.frag.msl") };
+    /// The glyphs of a UI text with a material (`-DMATERIAL_GLYPH`): straight-alpha on the atlas array, plain and under a soft mask.
+    pub const sprite_material_glyph = .{ @embedFile("shaders/sprite-material-glyph-straight-array.frag.spv"), @embedFile("shaders/sprite-material-glyph-straight-array.frag.msl") };
+    pub const sprite_material_glyph_masked = .{ @embedFile("shaders/sprite-material-glyph-masked-straight-array.frag.spv"), @embedFile("shaders/sprite-material-glyph-masked-straight-array.frag.msl") };
     /// `shaders/custom/checker.frag`, compiled through `scripts/shaders.sh` as a game's material shader would be: the
     /// worked example of docs/host.md "Sprite materials" and the custom-material test's shader.
     pub const checker = .{ @embedFile("shaders/custom/checker.frag.spv"), @embedFile("shaders/custom/checker.frag.msl") };
@@ -260,6 +263,18 @@ pub const shaders = struct {
     pub const checker_straight_array = .{ @embedFile("shaders/custom/checker-straight-array.frag.spv"), @embedFile("shaders/custom/checker-straight-array.frag.msl") };
     pub const checker_masked_straight = .{ @embedFile("shaders/custom/checker-masked-straight.frag.spv"), @embedFile("shaders/custom/checker-masked-straight.frag.msl") };
     pub const checker_masked_straight_array = .{ @embedFile("shaders/custom/checker-masked-straight-array.frag.spv"), @embedFile("shaders/custom/checker-masked-straight-array.frag.msl") };
+    pub const checker_glyph = .{ @embedFile("shaders/custom/checker-glyph-straight-array.frag.spv"), @embedFile("shaders/custom/checker-glyph-straight-array.frag.msl") };
+    pub const checker_glyph_masked = .{ @embedFile("shaders/custom/checker-glyph-masked-straight-array.frag.spv"), @embedFile("shaders/custom/checker-glyph-masked-straight-array.frag.msl") };
+    /// `shaders/custom/sheen.frag`: a band of light that sweeps across a whole UI node as `phase` runs 0 to 1, on a sprite,
+    /// a nine-slice, a tile, a fill or a text alike (docs/host.md "Materials on UI nodes"; `mask-demo --material-kinds`).
+    pub const sheen = .{ @embedFile("shaders/custom/sheen.frag.spv"), @embedFile("shaders/custom/sheen.frag.msl") };
+    pub const sheen_array = .{ @embedFile("shaders/custom/sheen-array.frag.spv"), @embedFile("shaders/custom/sheen-array.frag.msl") };
+    pub const sheen_straight = .{ @embedFile("shaders/custom/sheen-straight.frag.spv"), @embedFile("shaders/custom/sheen-straight.frag.msl") };
+    pub const sheen_straight_array = .{ @embedFile("shaders/custom/sheen-straight-array.frag.spv"), @embedFile("shaders/custom/sheen-straight-array.frag.msl") };
+    pub const sheen_masked_straight = .{ @embedFile("shaders/custom/sheen-masked-straight.frag.spv"), @embedFile("shaders/custom/sheen-masked-straight.frag.msl") };
+    pub const sheen_masked_straight_array = .{ @embedFile("shaders/custom/sheen-masked-straight-array.frag.spv"), @embedFile("shaders/custom/sheen-masked-straight-array.frag.msl") };
+    pub const sheen_glyph = .{ @embedFile("shaders/custom/sheen-glyph-straight-array.frag.spv"), @embedFile("shaders/custom/sheen-glyph-straight-array.frag.msl") };
+    pub const sheen_glyph_masked = .{ @embedFile("shaders/custom/sheen-glyph-masked-straight-array.frag.spv"), @embedFile("shaders/custom/sheen-glyph-masked-straight-array.frag.msl") };
     /// `shaders/custom/lit-normal.frag`: the normal-mapped sprite material (register it with `Drawer.registerMaterial`, two samplers; `gpu.normalMaterial` builds the sprite's material).
     pub const lit_normal = .{ @embedFile("shaders/custom/lit-normal.frag.spv"), @embedFile("shaders/custom/lit-normal.frag.msl") };
     pub const lit_normal_array = .{ @embedFile("shaders/custom/lit-normal-array.frag.spv"), @embedFile("shaders/custom/lit-normal-array.frag.msl") };

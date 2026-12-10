@@ -1118,8 +1118,8 @@ fn validateMaterials(model: Model) ReadError!void {
             continue;
         }
         if (n.material >= model.materials.len) return error.BadUiBinary;
-        // The bake puts a material on a plain sprite only.
-        if (n.local.sprite == null or n.local.fill != null or n.local.tile != null) return error.BadUiBinary;
+        // The bake puts a material only on a node with a sprite, a nine-slice or text to draw it on.
+        if (n.local.sprite == null and n.local.nine == null and n.local.text == null) return error.BadUiBinary;
         if (n.material_block != no_index and n.material_block >= model.material_blocks.len) return error.BadUiBinary;
     }
 }

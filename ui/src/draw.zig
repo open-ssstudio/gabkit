@@ -81,7 +81,8 @@ pub const Quad = struct {
     tiled: bool = false,
     fill: ?Fill = null,
     /// One-based index into `CommandList.material_table` (the host turns each entry into a `UiLayer.materials` entry); zero
-    /// is the plain sprite shader. Only sprites carry one: a nine-slice, a solid, a glyph and a mask's shape never do.
+    /// is the plain sprite shader. A sprite, nine-slice or glyph carries the material of its node (docs/ui-stack.md,
+    /// "Materials"); a solid, a rich text icon and a mask's shape never do.
     material: u16 = 0,
 
     /// True if the quad samples with the repeating sampler (`tiled`).
@@ -106,6 +107,8 @@ pub const NineSlice = struct {
     filter: ?Filter = null,
     /// Draws only part of the nine-slice (a progress bar, for example).
     fill: ?Fill = null,
+    /// One-based index into `CommandList.material_table`, as for `Quad.material`; every cell draws with it.
+    material: u16 = 0,
 
     /// The texel edges of the three columns (x) and three rows (y), in drawing order. On a mirrored axis they run
     /// backwards, so each cell's source extent is negative there.
@@ -167,6 +170,12 @@ pub const Glyph = struct {
     shear: [2]f32 = .{ 0, 0 },
     sdf_texels_per_canvas: f32 = 1,
     sdf_texels_per_device_pixel: f32 = 1,
+    /// One-based index into `CommandList.material_table`, as for `Quad.material`: every glyph of a text node with a
+    /// material (and no sprite) carries it. The host draws a glyph with a material without its `shadow`.
+    material: u16 = 0,
+    /// With a `material`: the text node's rectangle in the space of `dst`, so the material sees one surface across the
+    /// whole text (docs/host.md, "Materials on UI nodes").
+    node: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
 
     paint_slot: u16 = 0,
     mask: MaskRefs = no_masks,
@@ -273,7 +282,7 @@ pub const MaskEntry = struct {
     slot: u16 = 0,
 };
 
-/// The material a sprite command draws with (docs/ui-stack.md, "Materials"): the node's preset and its own parameter block,
+/// The material a node's commands draw with (docs/ui-stack.md, "Materials"): the node's preset and its own parameter block,
 /// with the block's `node_size` member already filled. The host fills `time` and turns the entry into its own material.
 pub const MaterialEntry = struct {
     /// Index in `Model.materials`.
@@ -286,7 +295,7 @@ pub const CommandList = struct {
     paint_table: []const PaintEntry = &.{},
     /// Indexed by `mask - 1` of a command's `MaskRefs`.
     mask_table: []const MaskEntry = &.{},
-    /// Indexed by `material - 1` of a quad: one entry per sprite that draws with a material, in walk order.
+    /// Indexed by `material - 1` of a quad, nine-slice or glyph: one entry per node that draws with a material, in walk order.
     material_table: []const MaterialEntry = &.{},
     /// Baked assets. The host adds runtime registrations to its own table at their returned IDs.
     textures: []const @import("uib.zig").Texture,

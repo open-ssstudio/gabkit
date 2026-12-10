@@ -1086,7 +1086,7 @@ sequence and `-- --check` asserts pixels (also part of `zig build test`).
 
 ### Materials
 
-A sprite node can draw with a material: a built-in (`flash`, `tint`, `outline`, `dissolve`, `palette`, `grayscale`,
+A sprite, nine-slice or text node can draw with a material: a built-in (`flash`, `tint`, `outline`, `dissolve`, `palette`, `grayscale`,
 `glow`, `cracks`) or a game's own shader (`host.addMaterialShader`). The screen file names it, and the bake checks every
 value against the shader's parameter layout:
 
@@ -1095,7 +1095,7 @@ value against the shader's parameter layout:
     .shine = .{ .shader = "sheen", .params = .{ .width = 0.9, .tint = "gold" }, .pad = 2, .texture = "noise.png" },
     .rim = .{ .shader = "outline", .params = .{ .width = 2, .color = "#ff000080" } },
 },
-// on a sprite node: the preset, or the preset with values of its own
+// on a sprite, nine-slice or text node: the preset, or the preset with values of its own
 .material = "shine",
 .material = .{ "shine", .{ .width = 0.25 } },
 // in a clip: any float or vector parameter
@@ -1125,15 +1125,29 @@ value against the shader's parameter layout:
 - **From code.** `Tree.setMaterialParam(node, offset, value)` writes a value at a byte offset of the node's block
   (`@offsetOf(sheen.Params, "width")`, or `material_layout.BuiltinParams("glow")` for a built-in); only that node paints
   again. `value` is an `f32`, `i32` or `u32`, or an array or `@Vector` of 2 to 4 of one, checked at compile time.
-  `bindMotion` has no material target yet (deferred to M6): bind a motion to a value and write it with `setMaterialParam`. `node_material.writeTrack(tree, index, param, value)`
-  is what a clip player calls for a `.material` track (`Track.param` packs the offset and lane count).
-- **Rules the bake checks.** The node needs a plain `.sprite` (no fill or tile); a component instance takes its material on
+  `node_material.writeTrack(tree, index, param, value)` is what a clip player calls for a `.material` track (`Track.param`
+  packs the offset and lane count).
+- **Bound motions.** `bindMotion(node, .{ .material_param = .{ .offset = @offsetOf(sheen.Params, "phase"), .lanes = 1 } },
+  motion)` drives one parameter (1 to 4 float lanes, the member's kind) from a `gk_motion` motion. Ownership is per
+  parameter, and the writer started last wins: the bind takes those bytes from a clip, a clip track or `setMaterialParam`
+  on overlapping bytes cancels the bind, a second bind on overlapping bytes replaces the first (a `vec4` and one of its
+  lanes too), and binds on other parameters (or the node's tint) keep running. A bind adopted over a hot reload keeps
+  its parameter from the clips the reload carries. It fails with `error.InvalidProperty` on a node without a material and
+  `error.InvalidValue` for a parameter outside the block or the wrong lane count.
+- **Which nodes.** A `.sprite` (plain, tiled or filled), a `.nine` (filled or not) or a `.text`. The shader sees the whole node
+  as one surface: `region` is the node's rectangle in the texture's texels for every piece (a nine-slice's nine cells, a
+  tile window, the pieces of a fill, each glyph), so `(materialTexel() - region.xy) / (region.zw - region.xy)` runs 0 to 1
+  across the node and a sheen sweeps the button once, not once per cell. `node_size` is the node's size on every kind. A
+  nine-slice grows by the material's padding on its outer edges; tiles, fills and glyphs take no padding. On text,
+  `materialSource()` is the drawn glyph (its fill over its outline, no shadow), and rich-text icons and underlines draw
+  plain.
+- **Rules the bake checks.** The node needs a `.sprite`, `.nine` or `.text`; a component instance takes its material on
   the component's root; a preset must exist in the same document; every value must fit its member. A layout file must
   pass the same checks everywhere it is read (`material_layout.read`: the bake tool, hot reload, which also watches the
   files, and the editor's inspector): a block of at most 64 bytes and a multiple of 4, members inside it that do not
   overlap, no duplicate names, no built-in's name.
-- **At run time.** A fill or tile set from code on a material node draws the plain sprite (the material shaders take one
-  whole quad); the reader refuses a `.uib` that bakes one.
+- **At run time.** A fill or tile set from code draws with the material, as a baked one does. The reader refuses a `.uib`
+  whose material node has no sprite, nine-slice or text.
 
 The baked `.uib` stores the presets (`Model.materials`, each with its shader's layout hash), the blocks of nodes with
 values of their own and each node's preset ([formats/ui-bin.md](formats/ui-bin.md)). The emitted sprite command carries
@@ -1147,6 +1161,16 @@ carried over a hot reload.
 breaks SRP batching on renderers. Godot 4 has `instance uniform` on canvas items (up to 16 per shader), set per node
 without a new material. GabKit takes Godot's model: the preset is the shared material, a node's own value is a
 per-instance copy of a 64-byte block, and batching depends only on the bytes, not on whether a value was overridden.
+
+**Prior art for the node kinds.** Unity UI's Sliced and Tiled `Image` hand the shader each slice's own texture UV, so an
+effect in UV space repeats per cell and per tile, and Filled keeps the sprite's UV; TextMeshPro maps a face texture per
+character, per line or per paragraph. Godot's `NinePatchRect` and `Label` take one `CanvasItem` material for all their
+draws, the shader reading `UV` per patch or per glyph and `COLOR` already decoded. Rive has no custom shaders; a sheen
+there is a gradient shape in the artboard's space. GabKit keeps Godot's one material per node, with the shader seeing the
+decoded pixel (a glyph's coverage, outline and colour are already applied in `materialSource()`), and changes the
+mapping: `region` gives every piece the node's rectangle, like TextMeshPro's paragraph mapping or Rive's shape space, so
+the material ABI (`GABKIT_MATERIAL_ABI` 1) stays as it was. A shader that wants per-texel work still has `materialTexel()`
+and the texture's own texels.
 
 ### UI particles
 

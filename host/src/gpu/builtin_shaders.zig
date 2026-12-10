@@ -229,7 +229,7 @@ test "every host.shaders declaration is a row, a material, or a compute shader" 
         const known = comptime for (rows) |row| {
             if (std.mem.eql(u8, row.name, name)) break true;
         } else false;
-        const other = comptime for (.{ "sprite_material", "checker", "lit_normal", "fog_" }) |prefix| {
+        const other = comptime for (.{ "sprite_material", "checker", "lit_normal", "sheen", "fog_" }) |prefix| {
             if (std.mem.startsWith(u8, name, prefix)) break true;
         } else false;
         if (!known and !other) @compileError("host.shaders." ++ name ++ " is not in builtin_shaders.rows");

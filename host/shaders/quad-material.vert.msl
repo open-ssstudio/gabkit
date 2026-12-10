@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 119b1691ab8f8d0eb51493cc1435ac643d984a888619d539df8ed6faf784474f
+// GabKit source SHA-256: 821e8162d6ccd73cb4a2a8a2651c7e4310041b0ffb9a12bb27891bb0ac315910
 #include <metal_stdlib>
 #include <simd/simd.h>
 
@@ -36,6 +36,8 @@ struct main0_out
     float4 outlineColor [[user(locn3)]];
     float4 shadowColor [[user(locn4)]];
     float3 offsetAndBold [[user(locn5)]];
+    float4 materialGlyphOutline [[user(locn6)]];
+    float4 materialGlyphCell [[user(locn7)]];
     float4 gl_Position [[position]];
 };
 
@@ -51,7 +53,7 @@ struct main0_in
     uint layerAndSlot [[attribute(7)]];
 };
 
-vertex main0_out main0(main0_in in [[stage_in]], const device PaintTable& _68 [[buffer(1)]], constant View& _191 [[buffer(0)]])
+vertex main0_out main0(main0_in in [[stage_in]], const device PaintTable& _111 [[buffer(1)]], constant View& _230 [[buffer(0)]])
 {
     main0_out out = {};
     float2 pixel = in.position;
@@ -61,34 +63,39 @@ vertex main0_out main0(main0_in in [[stage_in]], const device PaintTable& _68 [[
     out.outlineColor = in.glyphOutline;
     out.shadowColor = in.glyphShadow;
     out.offsetAndBold = in.glyphOffsetAndBold;
+    uint rgb = uint(in.glyphOffsetAndBold.x);
+    uint alphaWidth = uint(in.glyphOffsetAndBold.y);
+    out.materialGlyphOutline = float4(float((rgb >> uint(16)) & 255u), float((rgb >> uint(8)) & 255u), float(rgb & 255u), float(alphaWidth >> uint(16))) / float4(255.0);
+    out.offsetAndBold = float3(float(alphaWidth & 65535u) / 256.0, 0.0, in.glyphOffsetAndBold.z);
+    out.materialGlyphCell = in.glyphOutline;
     uint slot = in.layerAndSlot >> uint(16);
     if (slot != 0u)
     {
         PaintEntry paint;
-        paint.x = _68.entries[slot].x;
-        paint.y = _68.entries[slot].y;
-        paint.tint = _68.entries[slot].tint;
+        paint.x = _111.entries[slot].x;
+        paint.y = _111.entries[slot].y;
+        paint.tint = _111.entries[slot].tint;
         pixel = float2(dot(paint.x.xyz, float3(in.position, 1.0)), dot(paint.y.xyz, float3(in.position, 1.0)));
         out.color = floor(((out.color * paint.tint) * 255.0) + float4(0.5)) / float4(255.0);
         out.outlineColor.w = floor(((out.outlineColor.w * paint.tint.w) * 255.0) + 0.5) / 255.0;
         if (out.mode.y > 0.0)
         {
-            out.shadowColor.w = floor(((out.shadowColor.w * paint.tint.w) * 255.0) + 0.5) / 255.0;
+            out.materialGlyphOutline.w = floor(((out.materialGlyphOutline.w * paint.tint.w) * 255.0) + 0.5) / 255.0;
             float lo = fast::min(0.00999999977648258209228515625, out.mode.y * 0.5);
-            float _154;
+            float _193;
             if (out.mode.z < 0.0)
             {
-                _154 = -out.mode.z;
+                _193 = -out.mode.z;
             }
             else
             {
-                _154 = out.mode.z / paint.x.w;
+                _193 = out.mode.z / paint.x.w;
             }
-            float softness = _154;
+            float softness = _193;
             out.mode.z = fast::clamp(softness, lo, out.mode.y - lo);
-            out.mode.w = fast::min(out.mode.w, out.mode.y - out.mode.z);
+            out.offsetAndBold.x = fast::min(out.offsetAndBold.x, out.mode.y - out.mode.z);
         }
     }
-    out.gl_Position = float4((pixel * _191.pixelToClip) + float2(-1.0, 1.0), 0.0, 1.0);
+    out.gl_Position = float4((pixel * _230.pixelToClip) + float2(-1.0, 1.0), 0.0, 1.0);
     return out;
 }

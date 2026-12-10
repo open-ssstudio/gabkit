@@ -34,17 +34,28 @@ float glowAlphaAt(vec2 texel) {
     vec2 base = floor(p);
     vec2 f = p - base;
     vec2 uv = (base + 1.0) / materialTextureSize();
-#ifdef SPRITE_ARRAY
+#ifdef MATERIAL_GLYPH
+    // A glyph's shape is its red channel; its outline counts as covered.
+    vec4 red = textureGather(imageTexture, vec3(uv, mode.w), 0);
+    vec4 g = vec4(materialGlyphCoverage(red.x, glyphShape.x), materialGlyphCoverage(red.y, glyphShape.x),
+                  materialGlyphCoverage(red.z, glyphShape.x), materialGlyphCoverage(red.w, glyphShape.x));
+#elif defined(SPRITE_ARRAY)
     vec4 g = textureGather(imageTexture, vec3(uv, mode.w), 3);
 #else
     vec4 g = textureGather(imageTexture, uv, 3);
 #endif
     vec2 c0 = base + 0.5;
     vec2 c1 = base + 1.5;
-    float x0 = (c0.x >= region.x && c0.x < region.z) ? 1.0 - f.x : 0.0;
-    float x1 = (c1.x >= region.x && c1.x < region.z) ? f.x : 0.0;
-    float y0 = (c0.y >= region.y && c0.y < region.w) ? 1.0 - f.y : 0.0;
-    float y1 = (c1.y >= region.y && c1.y < region.w) ? f.y : 0.0;
+#ifdef MATERIAL_GLYPH
+    // A glyph's region is the whole text; its own cell keeps a neighbouring glyph of the atlas out.
+    vec4 bounds = glyphCell;
+#else
+    vec4 bounds = region;
+#endif
+    float x0 = (c0.x >= bounds.x && c0.x < bounds.z) ? 1.0 - f.x : 0.0;
+    float x1 = (c1.x >= bounds.x && c1.x < bounds.z) ? f.x : 0.0;
+    float y0 = (c0.y >= bounds.y && c0.y < bounds.w) ? 1.0 - f.y : 0.0;
+    float y1 = (c1.y >= bounds.y && c1.y < bounds.w) ? f.y : 0.0;
     // Gather order: (x0, y1), (x1, y1), (x1, y0), (x0, y0).
     return g.w * x0 * y0 + g.z * x1 * y0 + g.y * x1 * y1 + g.x * x0 * y1;
 }

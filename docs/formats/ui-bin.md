@@ -246,7 +246,9 @@ material := str(name) str(shader) u64(layout_hash) u32(size) u32(pad) u32(textur
   runtime fills (inside `size`, 4-aligned) or `0xFFFFFFFF`. `block` is the preset's 64-byte std140 parameter block as
   little-endian words. A node's `material` indexes `materials` or is `0xFFFFFFFF`, and its `material_block` indexes
   `material_blocks` (the node's own copy of the block, when it changes a preset value) or is `0xFFFFFFFF`. A node without
-  a material has no block.
+  a material has no block. A node with a material has a sprite (tiled and filled included), a nine-slice or a text; the
+  reader refuses one with none of them. Readers before 0.3.0 M6 also refused a material on a tiled or filled sprite and on
+  a nine-slice or text node; the layout is unchanged, so the version stays 13.
 - Documents are sorted by UTF-8 name bytes. Each document's local nodes occupy one contiguous pre-order range.
   `subtree_end` is the exclusive end index of the node and its local descendants, so the next sibling is
   at that index. The base and component references are document indices. Reusable component nodes are

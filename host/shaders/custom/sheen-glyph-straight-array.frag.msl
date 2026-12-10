@@ -1,0 +1,111 @@
+// GabKit source SHA-256: b5ea32f01f406deb887475946736270f324ca0b790136cbbcc454ab7790b2b2a
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Params
+{
+    float4 tint;
+    float phase;
+    float width;
+    float slant;
+};
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 texcoord [[user(locn0)]];
+    float4 color [[user(locn1)]];
+    float4 mode [[user(locn2), flat]];
+    float4 region [[user(locn4), flat]];
+    float3 glyphShape [[user(locn5), flat]];
+    float4 glyphOutline [[user(locn6), flat]];
+};
+
+static inline __attribute__((always_inline))
+float materialGlyphCoverage(thread const float& red, thread const float& grow, thread float4& mode, thread float3& glyphShape)
+{
+    if (mode.y == 0.0)
+    {
+        return red;
+    }
+    float _distance = (((red - 0.501960813999176025390625) * (2.0 * mode.y)) + glyphShape.z) + grow;
+    return smoothstep(-mode.z, mode.z, _distance);
+}
+
+static inline __attribute__((always_inline))
+float4 materialSource(texture2d_array<float> imageTexture, sampler imageTextureSmplr, thread float2& texcoord, thread float4& mode, thread float3& glyphShape, thread float4& color, thread float4& glyphOutline)
+{
+    float3 _99 = float3(texcoord, mode.w);
+    float red = imageTexture.sample(imageTextureSmplr, _99.xy, uint(rint(_99.z))).x;
+    float param = red;
+    float param_1 = 0.0;
+    float fill = materialGlyphCoverage(param, param_1, mode, glyphShape) * color.w;
+    float4 g = float4(color.xyz * fill, fill);
+    if (glyphShape.x > 0.0)
+    {
+        float param_2 = red;
+        float param_3 = glyphShape.x;
+        float edge = glyphOutline.w * materialGlyphCoverage(param_2, param_3, mode, glyphShape);
+        g += (float4(glyphOutline.xyz * edge, edge) * (1.0 - fill));
+    }
+    return g;
+}
+
+static inline __attribute__((always_inline))
+float2 materialTextureSize(texture2d_array<float> imageTexture, sampler imageTextureSmplr)
+{
+    return float2(int3(imageTexture.get_width(), imageTexture.get_height(), imageTexture.get_array_size()).xy);
+}
+
+static inline __attribute__((always_inline))
+float2 materialTexel(texture2d_array<float> imageTexture, sampler imageTextureSmplr, thread float2& texcoord)
+{
+    return texcoord * materialTextureSize(imageTexture, imageTextureSmplr);
+}
+
+static inline __attribute__((always_inline))
+float4 materialResult(thread float4& c)
+{
+    float3 _160;
+    if (c.w > 0.0)
+    {
+        _160 = c.xyz / float3(c.w);
+    }
+    else
+    {
+        _160 = float3(0.0);
+    }
+    c.x = _160.x;
+    c.y = _160.y;
+    c.z = _160.z;
+    return c;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _207 [[buffer(0)]], texture2d_array<float> imageTexture [[texture(0)]], sampler imageTextureSmplr [[sampler(0)]])
+{
+    main0_out out = {};
+    float4 c = materialSource(imageTexture, imageTextureSmplr, in.texcoord, in.mode, in.glyphShape, in.color, in.glyphOutline);
+    float2 uv = (materialTexel(imageTexture, imageTextureSmplr, in.texcoord) - in.region.xy) / fast::max(in.region.zw - in.region.xy, float2(9.9999999747524270787835121154785e-07));
+    float x = uv.x + ((1.0 - uv.y) * _207.slant);
+    float centre = mix(-_207.width, (1.0 + _207.slant) + _207.width, _207.phase);
+    float band = 1.0 - smoothstep(0.0, fast::max(_207.width, 9.9999997473787516355514526367188e-05), abs(x - centre));
+    float4 _240 = c;
+    float _251 = c.w;
+    float _256 = c.w;
+    float3 _258 = fast::min(_240.xyz + (_207.tint.xyz * ((_207.tint.w * band) * _251)), float3(_256));
+    c.x = _258.x;
+    c.y = _258.y;
+    c.z = _258.z;
+    float4 param = c;
+    float4 _269 = materialResult(param);
+    out.pixel = _269;
+    return out;
+}

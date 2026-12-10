@@ -4,6 +4,7 @@
 const std = @import("std");
 const schema = @import("schema.zig");
 const transition = @import("transition.zig");
+const uib = @import("uib.zig");
 const motion = @import("gk_motion");
 
 /// The `gk_motion` module, for the types a caller needs (`motion.motions.Spec`, `Error`, ...).
@@ -16,8 +17,9 @@ pub const Options = motion.motions.Options;
 
 /// What a motion drives. `property` targets are the interpolable set of state transitions (`transition.lane`): offsets
 /// (`x`, `y`, `x_percent`, `y_percent`), `rotation`, `alpha`, `tint`, a size mode of one kind (for example `w` as
-/// px), size bounds that are set, `pivot`, `padding`, `gap`, `border`, `border_scale`, `line_height`. The others drive the node's
-/// paint transform (`Tree.setPaintTransform`), which does not relayout.
+/// px), size bounds that are set, `pivot`, `padding`, `gap`, `border`, `border_scale`, `line_height`. The paint targets drive
+/// the node's paint transform (`Tree.setPaintTransform`), which does not relayout. `material_param` drives one parameter of
+/// the node's own material block.
 pub const Target = union(enum) {
     property: schema.Property,
     /// Paint scale as vec2 `(sx, sy)` about the paint pivot. Neither axis may reach zero.
@@ -30,9 +32,28 @@ pub const Target = union(enum) {
     paint_rotation,
     /// Paint colour multiplier of the subtree, as RGBA (it includes coverage alpha).
     paint_tint,
+    /// A float parameter of the node's material (docs/ui-stack.md, "Materials"): `lanes` floats (1 to 4) at byte `offset` of
+    /// the node's own block, as `Tree.setMaterialParam` writes them. Usually `.{ .offset = @offsetOf(sheen.Params, "width") }`
+    /// for a shader from `addMaterialShader`, or `material_layout.BuiltinParams("glow")` for a built-in. The motion's kind
+    /// follows the lanes: `f32`, `vec2`, `vec3` or `vec4`. Only this node changes. A clip that starts a track on the same
+    /// bytes, or a `setMaterialParam` on them, takes the parameter over, and a bind takes it from a clip.
+    material_param: MaterialParam,
 
-    /// Two targets with the same channel write the same state, so one replaces the other.
-    pub const Channel = union(enum) { property: schema.Property, scale, paint_offset, paint_rotation, paint_tint };
+    pub const MaterialParam = struct {
+        /// Byte offset in the node's parameter block, a multiple of 4.
+        offset: u16,
+        /// Floats the parameter has: 1 to 4.
+        lanes: u8 = 1,
+
+        /// The parameter as a clip track packs it (`Track.param`).
+        pub fn param(p: MaterialParam) u32 {
+            return uib.materialParam(p.offset, p.lanes);
+        }
+    };
+
+    /// Two targets with the same channel write the same state, so one replaces the other. A material parameter is its own
+    /// channel per offset and lane count.
+    pub const Channel = union(enum) { property: schema.Property, scale, paint_offset, paint_rotation, paint_tint, material_param: MaterialParam };
 
     pub fn channel(t: Target) Channel {
         return switch (t) {
@@ -41,11 +62,12 @@ pub const Target = union(enum) {
             .paint_offset => .paint_offset,
             .paint_rotation => .paint_rotation,
             .paint_tint => .paint_tint,
+            .material_param => |p| .{ .material_param = p },
         };
     }
 
     pub fn isPaint(t: Target) bool {
-        return t != .property;
+        return t != .property and t != .material_param;
     }
 };
 

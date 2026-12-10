@@ -1,0 +1,158 @@
+// GabKit source SHA-256: 70a99a95571780aaf6636cb5f98966e279e4f88365232e11b151e5f9e390f33d
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct Params
+{
+    float4 light0;
+    float4 light1;
+    float4 light2;
+    float4 shape;
+};
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 texcoord [[user(locn0)]];
+    float4 color [[user(locn1)]];
+    float4 mode [[user(locn2), flat]];
+    float3 glyphShape [[user(locn5), flat]];
+    float4 glyphOutline [[user(locn6), flat]];
+};
+
+static inline __attribute__((always_inline))
+float materialGlyphCoverage(thread const float& red, thread const float& grow, thread float4& mode, thread float3& glyphShape)
+{
+    if (mode.y == 0.0)
+    {
+        return red;
+    }
+    float _distance = (((red - 0.501960813999176025390625) * (2.0 * mode.y)) + glyphShape.z) + grow;
+    return smoothstep(-mode.z, mode.z, _distance);
+}
+
+static inline __attribute__((always_inline))
+float4 materialSource(thread float4& mode, thread float3& glyphShape, texture2d_array<float> imageTexture, sampler imageTextureSmplr, thread float2& texcoord, thread float4& color, thread float4& glyphOutline)
+{
+    float3 _88 = float3(texcoord, mode.w);
+    float red = imageTexture.sample(imageTextureSmplr, _88.xy, uint(rint(_88.z))).x;
+    float param = red;
+    float param_1 = 0.0;
+    float fill = materialGlyphCoverage(param, param_1, mode, glyphShape) * color.w;
+    float4 g = float4(color.xyz * fill, fill);
+    if (glyphShape.x > 0.0)
+    {
+        float param_2 = red;
+        float param_3 = glyphShape.x;
+        float edge = glyphOutline.w * materialGlyphCoverage(param_2, param_3, mode, glyphShape);
+        g += (float4(glyphOutline.xyz * edge, edge) * (1.0 - fill));
+    }
+    return g;
+}
+
+static inline __attribute__((always_inline))
+void lightTerm(thread const float4& light, thread const float3& n, thread const float2& at, thread float& num, thread float& den)
+{
+    float radius = fast::max(floor(light.z), 1.0);
+    float falloff = fract(light.z) * 16.0;
+    float2 d = light.xy - at;
+    float t = 1.0 - (length(d) / radius);
+    bool _192 = t <= 0.0;
+    bool _199;
+    if (!_192)
+    {
+        _199 = light.w <= 0.0;
+    }
+    else
+    {
+        _199 = _192;
+    }
+    if (_199)
+    {
+        return;
+    }
+    float w = light.w * exp2(falloff * log2(t));
+    float3 l = fast::normalize(float3(d.x, -d.y, 0.5 * radius));
+    num += ((w * fast::max(dot(n, l), 0.0)) / l.z);
+    den += w;
+}
+
+static inline __attribute__((always_inline))
+float4 materialResult(thread float4& c)
+{
+    float3 _148;
+    if (c.w > 0.0)
+    {
+        _148 = c.xyz / float3(c.w);
+    }
+    else
+    {
+        _148 = float3(0.0);
+    }
+    c.x = _148.x;
+    c.y = _148.y;
+    c.z = _148.z;
+    return c;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _255 [[buffer(0)]], texture2d_array<float> imageTexture [[texture(0)]], texture2d<float> auxTexture [[texture(1)]], sampler imageTextureSmplr [[sampler(0)]], sampler auxTextureSmplr [[sampler(1)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    float4 c = materialSource(in.mode, in.glyphShape, imageTexture, imageTextureSmplr, in.texcoord, in.color, in.glyphOutline);
+    float3 n = (auxTexture.sample(auxTextureSmplr, in.texcoord).xyz * 2.0) - float3(1.0);
+    n = fast::normalize(mix(float3(0.0, 0.0, 1.0), n, float3(_255.shape.z)));
+    float num = _255.shape.y;
+    float den = _255.shape.y;
+    float2 at = gl_FragCoord.xy;
+    float4 param = _255.light0;
+    float3 param_1 = n;
+    float2 param_2 = at;
+    float param_3 = num;
+    float param_4 = den;
+    lightTerm(param, param_1, param_2, param_3, param_4);
+    num = param_3;
+    den = param_4;
+    float4 param_5 = _255.light1;
+    float3 param_6 = n;
+    float2 param_7 = at;
+    float param_8 = num;
+    float param_9 = den;
+    lightTerm(param_5, param_6, param_7, param_8, param_9);
+    num = param_8;
+    den = param_9;
+    float4 param_10 = _255.light2;
+    float3 param_11 = n;
+    float2 param_12 = at;
+    float param_13 = num;
+    float param_14 = den;
+    lightTerm(param_10, param_11, param_12, param_13, param_14);
+    num = param_13;
+    den = param_14;
+    float _323;
+    if (den > 0.0)
+    {
+        _323 = num / den;
+    }
+    else
+    {
+        _323 = 1.0;
+    }
+    float k = _323;
+    float4 _333 = c;
+    float3 _335 = _333.xyz * fast::clamp(k, 0.0, 2.0);
+    c.x = _335.x;
+    c.y = _335.y;
+    c.z = _335.z;
+    float4 param_15 = c;
+    float4 _346 = materialResult(param_15);
+    out.pixel = _346;
+    return out;
+}

@@ -1,0 +1,279 @@
+// GabKit source SHA-256: 986a06f9e76fd419bc9f4eace0b4b63b191a3a22345d72ecd11fe24af3204856
+#pragma clang diagnostic ignored "-Wmissing-prototypes"
+
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+// Implementation of the GLSL mod() function, which is slightly different than Metal fmod()
+template<typename Tx, typename Ty>
+inline Tx mod(Tx x, Ty y)
+{
+    return x - y * floor(x / y);
+}
+
+struct MaskLevel
+{
+    float4 row0;
+    float4 row1;
+    float4 kx;
+    float4 ky;
+    float4 ux;
+    float4 uy;
+};
+
+struct MaskLevel_1
+{
+    float4 row0;
+    float4 row1;
+    float4 kx;
+    float4 ky;
+    float4 ux;
+    float4 uy;
+};
+
+struct Mask
+{
+    float4 maskHead;
+    MaskLevel_1 maskLevel[2];
+};
+
+struct Params
+{
+    float4 a;
+    float4 b;
+    float4 cell;
+};
+
+struct main0_out
+{
+    float4 pixel [[color(0)]];
+};
+
+struct main0_in
+{
+    float2 texcoord [[user(locn0)]];
+    float4 color [[user(locn1)]];
+    float4 mode [[user(locn2), flat]];
+    float4 region [[user(locn4), flat]];
+    float3 glyphShape [[user(locn5), flat]];
+    float4 glyphOutline [[user(locn6), flat]];
+};
+
+static inline __attribute__((always_inline))
+float materialGlyphCoverage(thread const float& red, thread const float& grow, thread float4& mode, thread float3& glyphShape)
+{
+    if (mode.y == 0.0)
+    {
+        return red;
+    }
+    float _distance = (((red - 0.501960813999176025390625) * (2.0 * mode.y)) + glyphShape.z) + grow;
+    return smoothstep(-mode.z, mode.z, _distance);
+}
+
+static inline __attribute__((always_inline))
+float4 materialSource(texture2d_array<float> imageTexture, sampler imageTextureSmplr, thread float2& texcoord, thread float4& mode, thread float3& glyphShape, thread float4& color, thread float4& glyphOutline)
+{
+    float3 _395 = float3(texcoord, mode.w);
+    float red = imageTexture.sample(imageTextureSmplr, _395.xy, uint(rint(_395.z))).x;
+    float param = red;
+    float param_1 = 0.0;
+    float fill = materialGlyphCoverage(param, param_1, mode, glyphShape) * color.w;
+    float4 g = float4(color.xyz * fill, fill);
+    if (glyphShape.x > 0.0)
+    {
+        float param_2 = red;
+        float param_3 = glyphShape.x;
+        float edge = glyphOutline.w * materialGlyphCoverage(param_2, param_3, mode, glyphShape);
+        g += (float4(glyphOutline.xyz * edge, edge) * (1.0 - fill));
+    }
+    return g;
+}
+
+static inline __attribute__((always_inline))
+float2 materialTextureSize(texture2d_array<float> imageTexture, sampler imageTextureSmplr)
+{
+    return float2(int3(imageTexture.get_width(), imageTexture.get_height(), imageTexture.get_array_size()).xy);
+}
+
+static inline __attribute__((always_inline))
+float2 materialTexel(texture2d_array<float> imageTexture, sampler imageTextureSmplr, thread float2& texcoord)
+{
+    return texcoord * materialTextureSize(imageTexture, imageTextureSmplr);
+}
+
+static inline __attribute__((always_inline))
+float maskKnot(thread const float4& k, thread const float4& u, thread const float& p)
+{
+    if (p < k.y)
+    {
+        return mix(u.x, u.y, fast::clamp((p - k.x) / fast::max(k.y - k.x, 9.9999999747524270787835121154785e-07), 0.0, 1.0));
+    }
+    if (p < k.z)
+    {
+        return mix(u.y, u.z, fast::clamp((p - k.y) / fast::max(k.z - k.y, 9.9999999747524270787835121154785e-07), 0.0, 1.0));
+    }
+    return mix(u.z, u.w, fast::clamp((p - k.z) / fast::max(k.w - k.z, 9.9999999747524270787835121154785e-07), 0.0, 1.0));
+}
+
+static inline __attribute__((always_inline))
+float maskCoverage(thread const int& level0, thread const float2& pixel, constant Mask& _128, texture2d_array<float> maskArray0, sampler maskArray0Smplr, texture2d_array<float> maskArray1, sampler maskArray1Smplr, texture2d<float> maskImage0, sampler maskImage0Smplr, texture2d<float> maskImage1, sampler maskImage1Smplr)
+{
+    MaskLevel m;
+    m.row0 = _128.maskLevel[level0].row0;
+    m.row1 = _128.maskLevel[level0].row1;
+    m.kx = _128.maskLevel[level0].kx;
+    m.ky = _128.maskLevel[level0].ky;
+    m.ux = _128.maskLevel[level0].ux;
+    m.uy = _128.maskLevel[level0].uy;
+    float2 p = float2(dot(m.row0.xyz, float3(pixel, 1.0)), dot(m.row1.xyz, float3(pixel, 1.0)));
+    int flags = int(m.row1.w + 0.5);
+    float a = 0.0;
+    bool _181 = p.x >= m.kx.x;
+    bool _189;
+    if (_181)
+    {
+        _189 = p.x <= m.kx.w;
+    }
+    else
+    {
+        _189 = _181;
+    }
+    bool _197;
+    if (_189)
+    {
+        _197 = p.y >= m.ky.x;
+    }
+    else
+    {
+        _197 = _189;
+    }
+    bool _205;
+    if (_197)
+    {
+        _205 = p.y <= m.ky.w;
+    }
+    else
+    {
+        _205 = _197;
+    }
+    if (_205)
+    {
+        a = m.row0.w;
+        if ((flags & 2) != 0)
+        {
+            float4 param = m.kx;
+            float4 param_1 = m.ux;
+            float param_2 = p.x;
+            float4 param_3 = m.ky;
+            float4 param_4 = m.uy;
+            float param_5 = p.y;
+            float2 uv = float2(maskKnot(param, param_1, param_2), maskKnot(param_3, param_4, param_5));
+            float shape;
+            if ((flags & 4) != 0)
+            {
+                float _245;
+                if (level0 == 0)
+                {
+                    float3 _256 = float3(uv, 0.0);
+                    _245 = maskArray0.sample(maskArray0Smplr, _256.xy, uint(rint(_256.z)), level(0.0)).w;
+                }
+                else
+                {
+                    float3 _265 = float3(uv, 0.0);
+                    _245 = maskArray1.sample(maskArray1Smplr, _265.xy, uint(rint(_265.z)), level(0.0)).w;
+                }
+                shape = _245;
+            }
+            else
+            {
+                float _272;
+                if (level0 == 0)
+                {
+                    _272 = maskImage0.sample(maskImage0Smplr, uv, level(0.0)).w;
+                }
+                else
+                {
+                    _272 = maskImage1.sample(maskImage1Smplr, uv, level(0.0)).w;
+                }
+                shape = _272;
+            }
+            a *= shape;
+        }
+    }
+    float _296;
+    if ((flags & 1) != 0)
+    {
+        _296 = 1.0 - a;
+    }
+    else
+    {
+        _296 = a;
+    }
+    return _296;
+}
+
+static inline __attribute__((always_inline))
+float softMask(constant Mask& _128, texture2d_array<float> maskArray0, sampler maskArray0Smplr, texture2d_array<float> maskArray1, sampler maskArray1Smplr, texture2d<float> maskImage0, sampler maskImage0Smplr, texture2d<float> maskImage1, sampler maskImage1Smplr, thread float4& gl_FragCoord)
+{
+    float2 pixel = gl_FragCoord.xy * _128.maskHead.xy;
+    int param = 0;
+    float2 param_1 = pixel;
+    float coverage = maskCoverage(param, param_1, _128, maskArray0, maskArray0Smplr, maskArray1, maskArray1Smplr, maskImage0, maskImage0Smplr, maskImage1, maskImage1Smplr);
+    if (_128.maskHead.z > 1.5)
+    {
+        int param_2 = 1;
+        float2 param_3 = pixel;
+        coverage *= maskCoverage(param_2, param_3, _128, maskArray0, maskArray0Smplr, maskArray1, maskArray1Smplr, maskImage0, maskImage0Smplr, maskImage1, maskImage1Smplr);
+    }
+    return coverage;
+}
+
+static inline __attribute__((always_inline))
+float4 materialResult(thread float4& c, constant Mask& _128, texture2d_array<float> maskArray0, sampler maskArray0Smplr, texture2d_array<float> maskArray1, sampler maskArray1Smplr, texture2d<float> maskImage0, sampler maskImage0Smplr, texture2d<float> maskImage1, sampler maskImage1Smplr, thread float4& gl_FragCoord)
+{
+    float3 _454;
+    if (c.w > 0.0)
+    {
+        _454 = c.xyz / float3(c.w);
+    }
+    else
+    {
+        _454 = float3(0.0);
+    }
+    c.x = _454.x;
+    c.y = _454.y;
+    c.z = _454.z;
+    if (c.w > 0.0)
+    {
+        c.w *= softMask(_128, maskArray0, maskArray0Smplr, maskArray1, maskArray1Smplr, maskImage0, maskImage0Smplr, maskImage1, maskImage1Smplr, gl_FragCoord);
+    }
+    return c;
+}
+
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _495 [[buffer(0)]], constant Mask& _128 [[buffer(1)]], texture2d_array<float> imageTexture [[texture(0)]], texture2d<float> maskImage0 [[texture(2)]], texture2d_array<float> maskArray0 [[texture(3)]], texture2d<float> maskImage1 [[texture(4)]], texture2d_array<float> maskArray1 [[texture(5)]], sampler imageTextureSmplr [[sampler(0)]], sampler maskImage0Smplr [[sampler(2)]], sampler maskArray0Smplr [[sampler(3)]], sampler maskImage1Smplr [[sampler(4)]], sampler maskArray1Smplr [[sampler(5)]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    float4 c = materialSource(imageTexture, imageTextureSmplr, in.texcoord, in.mode, in.glyphShape, in.color, in.glyphOutline);
+    float2 local = floor((materialTexel(imageTexture, imageTextureSmplr, in.texcoord) - in.region.xy) / float2(_495.cell.x));
+    float4 _509;
+    if (mod(local.x + local.y, 2.0) < 0.5)
+    {
+        _509 = _495.a;
+    }
+    else
+    {
+        _509 = _495.b;
+    }
+    float4 fill = _509;
+    float _521 = c.w;
+    float3 _522 = fill.xyz * _521;
+    c.x = _522.x;
+    c.y = _522.y;
+    c.z = _522.z;
+    float4 param = c;
+    float4 _533 = materialResult(param, _128, maskArray0, maskArray0Smplr, maskArray1, maskArray1Smplr, maskImage0, maskImage0Smplr, maskImage1, maskImage1Smplr, gl_FragCoord);
+    out.pixel = _533;
+    return out;
+}

@@ -21,7 +21,7 @@ const uib = ui.uib;
 
 const canvas: [2]f32 = .{ 480, 800 };
 const scale = 2;
-const usage = "usage: zig build mask-demo -- [--shot FILE.png | --frames DIR N | --check | --materials FILE.png | --material-screen FILE.png]\n";
+const usage = "usage: zig build mask-demo -- [--shot FILE.png | --frames DIR N | --check | --materials FILE.png | --material-screen FILE.png | --material-kinds DIR]\n";
 const bg: ui.draw.Color = .{ .r = 18, .g = 20, .b = 28, .a = 255 };
 
 const art = [_]struct { path: []const u8, bytes: []const u8, w: u32, h: u32 }{
@@ -242,7 +242,7 @@ pub fn main(init: std.process.Init) !void {
     };
 }
 
-const Mode = union(enum) { shot: [:0]const u8, frames: struct { dir: []const u8, count: u32 }, check, materials: [:0]const u8, material_screen: [:0]const u8 };
+const Mode = union(enum) { shot: [:0]const u8, frames: struct { dir: []const u8, count: u32 }, check, materials: [:0]const u8, material_screen: [:0]const u8, material_kinds: []const u8 };
 
 /// The whole demo with `main`'s arguments; the iOS metal check (`tools/metal-check.zig`) calls it too.
 pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
@@ -256,6 +256,8 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void
         .{ .materials = args[1] }
     else if (args.len == 2 and std.mem.eql(u8, args[0], "--material-screen"))
         .{ .material_screen = args[1] }
+    else if (args.len == 2 and std.mem.eql(u8, args[0], "--material-kinds"))
+        .{ .material_kinds = args[1] }
     else {
         std.debug.print("{s}", .{usage});
         return if (args.len == 0) {} else error.InvalidArguments;
@@ -269,6 +271,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void
     defer drawer.deinit();
     if (mode == .materials) return materialsShot(io, a, &drawer, device, mode.materials);
     if (mode == .material_screen) return materialScreenShot(io, a, &drawer, device, mode.material_screen);
+    if (mode == .material_kinds) return materialKindsShots(io, a, &drawer, device, mode.material_kinds);
     var target = try gpu.Offscreen.init(device, canvas[0] * scale, canvas[1] * scale);
     defer target.deinit();
     const nodes = try build(a);
@@ -295,7 +298,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void
             }
         },
         .check => try check(io, a, &drawer, &target, &demo),
-        .materials, .material_screen => unreachable,
+        .materials, .material_screen, .material_kinds => unreachable,
     }
 }
 
@@ -368,6 +371,104 @@ fn materialScreenShot(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, dev
     const stats = try drawer.render(target, .{ .layers = &layer, .clear = bg });
     std.debug.print("material-screen: {d} draws, {d} material switches\n", .{ stats.draws, stats.material_switches });
     try target.writePng(a, path);
+}
+
+// One material on every kind of node that takes one (docs/host.md "Materials on UI nodes"): the sheen example shader on a
+// nine-slice button, a tiled strip, a radial fill, a bar fill and a line of text. It reads the node's rectangle from
+// `region`, so its band crosses each node once; three shots move it from left to right.
+const kinds_canvas: [2]f32 = .{ 360, 300 };
+const material_kinds =
+    \\.{ .name = "M6", .kind = .screen, .canvas = .{ 360, 300 },
+    \\  .root = .{ .name = "Root", .children = .{
+    \\    .{ .name = "Button", .offset = .{ 20, 20 }, .size = .{ .w = 200, .h = 56 }, .nine = .{ .tex = "panel.png", .border = 8, .border_scale = 2, .tint = "#2F6FB8" }, .material = "sheen", .children = .{
+    \\      .{ .name = "Caption", .size = .{ .w = 200, .h = 56 }, .text = .{ .style = "title", .str = "PLAY", .tint = "#FFFFFF", .halign = .center, .valign = .center } },
+    \\    } },
+    \\    .{ .name = "Strip", .offset = .{ 20, 96 }, .size = .{ .w = 320, .h = 32 }, .sprite = .{ .tex = "star.png", .tint = "#B58CFF" }, .tile = .{ .scale = 0.5 }, .material = "sheen" },
+    \\    .{ .name = "Radial", .offset = .{ 20, 148 }, .size = .{ .w = 72, .h = 72 }, .sprite = .{ .tex = "white.png", .tint = "#3C8C5A" }, .fill = .{ .amount = 0.7 }, .material = "sheen" },
+    \\    .{ .name = "Bar", .offset = .{ 112, 168 }, .size = .{ .w = 228, .h = 32 }, .nine = .{ .tex = "panel.png", .border = 8, .border_scale = 2, .tint = "#C0507A" }, .fill = .{ .amount = 0.8, .kind = .from_start }, .material = "sheen" },
+    \\    .{ .name = "Line", .offset = .{ 20, 236 }, .size = .{ .w = 320, .h = 40 }, .text = .{ .style = "title", .str = "Sheen across a line", .tint = "#FFD26A" }, .material = "sheen" },
+    \\  } },
+    \\  .materials = .{
+    \\    .sheen = .{ .shader = "sheen", .params = .{ .tint = .{ 1, 1, 1, 0.9 }, .phase = 0.5, .width = 0.12, .slant = 0.3 } },
+    \\  },
+    \\}
+;
+/// The sheen's parameter block, as `shaders.sh --material` writes it.
+const sheen_layout: ui.material_layout.Layout = .{ .name = "sheen", .size = 28, .members = &.{
+    .{ .name = "tint", .kind = .vec4, .offset = 0 },
+    .{ .name = "phase", .kind = .float, .offset = 16 },
+    .{ .name = "width", .kind = .float, .offset = 20 },
+    .{ .name = "slant", .kind = .float, .offset = 24 },
+} };
+
+fn materialKindsShots(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, device: gpu.Device, out_dir: []const u8) !void {
+    try drawer.enableMaterials();
+    _ = try drawer.registerMaterial(.{
+        .name = "sheen",
+        .fragment = host.shaders.sheen,
+        .fragment_array = host.shaders.sheen_array,
+        .fragment_straight = host.shaders.sheen_straight,
+        .fragment_straight_array = host.shaders.sheen_straight_array,
+        .fragment_masked_straight = host.shaders.sheen_masked_straight,
+        .fragment_masked_straight_array = host.shaders.sheen_masked_straight_array,
+        .fragment_glyph = host.shaders.sheen_glyph,
+        .fragment_glyph_masked = host.shaders.sheen_glyph_masked,
+        .abi = gpu.material_abi,
+        .samplers = 1,
+        .layout_hash = ui.material_layout.hash(sheen_layout),
+    });
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    var diag: ui.zon.Diagnostics = .{ .arena = arena.allocator() };
+    const cwd = std.Io.Dir.cwd();
+    try cwd.createDirPath(io, "artifacts/m6-project");
+    var dir = try cwd.openDir(io, "artifacts/m6-project", .{});
+    defer dir.close(io);
+    for (art) |source| try dir.writeFile(io, .{ .sub_path = source.path, .data = source.bytes });
+    const document = try ui.zon.parse(a, "M6.ui.zon", material_kinds, &diag);
+    const model = ui.bake.buildWithMaterials(a, &diag, io, dir, &.{.{ .path = "M6.ui.zon", .document = document }}, .{}, .{}, null, &.{sheen_layout}) catch |err| {
+        for (diag.messages.items) |m| std.debug.print("{s}\n", .{m});
+        return err;
+    };
+    const project: ui.Project = .{ .arena = .init(a), .model = model, .content_hash = 0 };
+    const engine = try a.create(host.text.Engine);
+    defer a.destroy(engine);
+    engine.* = try host.text.Engine.init(a, io, .{ .atlas = .{}, .assets = host.text.bundled_assets, .fallback = .none });
+    defer engine.deinit();
+    _ = try engine.addStyle(.{ .name = "title", .fonts = host.text.bundled_fonts, .size = 30, .mode = .sdf });
+    const scale_px: f32 = scale;
+    var screen = try project.create(a, "M6", .{ .pixels = .{ kinds_canvas[0] * scale_px, kinds_canvas[1] * scale_px }, .engine = engine.apiEngine() });
+    defer screen.deinit();
+    screen.setCanvas(.{ kinds_canvas[0] * scale_px, kinds_canvas[1] * scale_px }, kinds_canvas);
+    var materials = try gpu.UiMaterials.init(a, &drawer.materials, model.materials);
+    defer materials.deinit(a);
+    var textures: [art.len]?gpu.Texture = @splat(null);
+    defer for (textures) |texture| if (texture) |tex| drawer.releaseTexture(tex);
+    for (model.textures, 0..) |texture, i| for (art) |source| {
+        if (std.mem.eql(u8, source.path, texture.path)) textures[i] = try drawer.loadImage(source.bytes, .{});
+    };
+    var target = try gpu.Offscreen.init(device, kinds_canvas[0] * scale_px, kinds_canvas[1] * scale_px);
+    defer target.deinit();
+    try cwd.createDirPath(io, out_dir);
+    for ([_]f32{ 0.25, 0.5, 0.75 }) |phase| {
+        for ([_][]const u8{ "Button", "Strip", "Radial", "Bar", "Line" }) |name| {
+            try screen.runtime.setMaterialParam(screen.runtime.find(name).?, 16, phase);
+        }
+        const painted = try screen.collectPaint(true);
+        const layer = [_]gpu.Layer{.{ .ui = .{
+            .commands = painted.list.commands,
+            .paint_table = painted.list.paint_table,
+            .mask_table = painted.list.mask_table,
+            .materials = try materials.fill(a, painted.list, textures[0..model.textures.len], 0),
+            .textures = textures[0..model.textures.len],
+            .canvas_scale = painted.canvas_scale,
+        } }};
+        const stats = try drawer.render(target, .{ .layers = &layer, .text = .capture(engine.apiEngine()), .clear = bg });
+        const path = try std.fmt.allocPrintSentinel(a, "{s}/sheen-{d:0>2}.png", .{ out_dir, @as(u32, @intFromFloat(phase * 100)) }, 0);
+        defer a.free(path);
+        try target.writePng(a, path);
+        std.debug.print("material-kinds: {s}: {d} draws, {d} material switches\n", .{ path, stats.draws, stats.material_switches });
+    }
 }
 
 // Materials on masked nodes (docs/host.md "Materials on UI nodes"): presets as a screen's `.materials` bakes them, one per

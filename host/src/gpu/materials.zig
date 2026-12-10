@@ -240,6 +240,12 @@ pub const Desc = struct {
     /// frame with `error.UnmaskableMaterial` until it is compiled again with `host/scripts/shaders.sh --material`.
     fragment_masked_straight: ?Code = null,
     fragment_masked_straight_array: ?Code = null,
+    /// The variants a UI text's material draws its glyphs with (`NAME-glyph-straight-array.frag`, and `NAME-glyph-masked-
+    /// straight-array.frag` under a soft mask, built with `-DMATERIAL_GLYPH`): `materialSource()` reads the glyph atlas as
+    /// the glyph's shape. Optional: a shader compiled before they existed still draws sprites, and text with it draws plain
+    /// until it is compiled again with `host/scripts/shaders.sh --material`.
+    fragment_glyph: ?Code = null,
+    fragment_glyph_masked: ?Code = null,
     /// Samplers the shader reads: 1 (the sprite) or 2 (plus `Material.texture`).
     samplers: u8 = 2,
     /// `gk_ui.material_layout.hash` of the shader's parameter block, which `addMaterialShader` fills from the layout file.
@@ -312,6 +318,15 @@ pub const Registry = struct {
         if (slot == 0) return r.builtin;
         const desc = r.custom[slot - 1] orelse return false;
         return (if (array) desc.fragment_masked_straight_array else desc.fragment_masked_straight) != null;
+    }
+
+    /// Whether `id` can draw a UI text's glyphs (`masked`: under a soft mask). The built-ins always can; a custom shader
+    /// needs its glyph variants.
+    pub fn supportsGlyph(r: *const Registry, id: MaterialId, masked: bool) bool {
+        const slot = shaderSlot(id) orelse return id == .default;
+        if (slot == 0) return r.builtin;
+        const desc = r.custom[slot - 1] orelse return false;
+        return (if (masked) desc.fragment_glyph_masked else desc.fragment_glyph) != null;
     }
 };
 

@@ -706,7 +706,7 @@ pub fn build(b: *std.Build) void {
                 const history_bench = executable(b, fast_live, "history-bench", "tools/history_bench.zig");
                 b.step("history-bench", "Measure the rewind history: per-tick capture at 1k and 10k entities, per-frame log, rewind latency (ReleaseFast host with live control)").dependOn(&b.addRunArtifact(history_bench).step);
                 const material_bench = executable(b, fast_live, "material-bench", "tools/material-bench.zig");
-                b.step("material-bench", "Measure UI materials per frame: paint, fill and batching of 512 sprites sharing a preset, with overrides and animated values (ReleaseFast)").dependOn(&b.addRunArtifact(material_bench).step);
+                b.step("material-bench", "Measure UI materials per frame: paint, fill and batching of 512 sprites sharing a preset, with overrides and animated values , and 512 nine-slices and texts plain and with a preset (ReleaseFast)").dependOn(&b.addRunArtifact(material_bench).step);
                 const history_bench_debug = executable(b, debug, "history-bench-debug", "tools/history_bench.zig");
                 b.step("history-bench-debug", "history-bench on the Debug host (the dev profile): the restart-in-history cost with lazy image hashes").dependOn(&b.addRunArtifact(history_bench_debug).step);
             }
@@ -907,7 +907,7 @@ pub fn build(b: *std.Build) void {
     mask_run.addPassthruArgs();
     mask_run.stdio = .inherit;
     mask_run.setCwd(b.path("."));
-    b.step("mask-demo", "Render the soft-mask demo: mask-demo -- [--shot out.png | --frames DIR N | --check]").dependOn(&mask_run.step);
+    b.step("mask-demo", "Render the soft-mask demo: mask-demo -- [--shot out.png | --frames DIR N | --check | --materials out.png | --material-screen out.png | --material-kinds DIR]").dependOn(&mask_run.step);
     const mask_check = b.addRunArtifact(addMaskDemo(b, debug));
     mask_check.addArg("--check");
     mask_check.stdio = .inherit;
@@ -2026,6 +2026,17 @@ pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, optio
         const file = b.fmt("{s}{s}", .{ options.name, suffix });
         _ = files.addCopyFile(b.path(b.fmt("{s}/{s}", .{ options.compiled, file })), file);
     };
+    // The glyph variants (a UI text's material) are newer still: without them the material draws sprites, and text with it
+    // draws plain until `-Dregenerate-materials` builds them.
+    const glyph_suffixes = [_][]const u8{ "-glyph-straight-array.frag.spv", "-glyph-straight-array.frag.msl", "-glyph-masked-straight-array.frag.spv", "-glyph-masked-straight-array.frag.msl" };
+    const has_glyph = options.regenerate or blk: {
+        b.root.access(b.graph.io, b.fmt("{s}/{s}{s}", .{ options.compiled, options.name, glyph_suffixes[0] }), .{}) catch break :blk false;
+        break :blk true;
+    };
+    if (has_glyph) for (glyph_suffixes) |suffix| {
+        const file = b.fmt("{s}{s}", .{ options.name, suffix });
+        _ = files.addCopyFile(b.path(b.fmt("{s}/{s}", .{ options.compiled, file })), file);
+    };
     const n = options.name;
     // The layout file (`NAME.layout.zon`, docs/formats/material-layout.md) gives `Params` and the layout hash. A `compiled`
     // directory built before layout files existed still embeds: the material works from code and cannot be named in a screen
@@ -2069,6 +2080,11 @@ pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, optio
         \\    .fragment_masked_straight_array = .{{ @embedFile("{[n]s}-masked-straight-array.frag.spv"), @embedFile("{[n]s}-masked-straight-array.frag.msl") }},
         \\
     , .{ .n = n }) else "";
+    const glyph_fields = if (has_glyph) b.fmt(
+        \\    .fragment_glyph = .{{ @embedFile("{[n]s}-glyph-straight-array.frag.spv"), @embedFile("{[n]s}-glyph-straight-array.frag.msl") }},
+        \\    .fragment_glyph_masked = .{{ @embedFile("{[n]s}-glyph-masked-straight-array.frag.spv"), @embedFile("{[n]s}-glyph-masked-straight-array.frag.msl") }},
+        \\
+    , .{ .n = n }) else "";
     const source = b.fmt(
         \\pub const name = "{[n]s}";
         \\/// The GABKIT_MATERIAL_ABI the shader was compiled against.
@@ -2086,13 +2102,13 @@ pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, optio
         \\    .fragment_array = .{{ @embedFile("{[n]s}-array.frag.spv"), @embedFile("{[n]s}-array.frag.msl") }},
         \\    .fragment_straight = .{{ @embedFile("{[n]s}-straight.frag.spv"), @embedFile("{[n]s}-straight.frag.msl") }},
         \\    .fragment_straight_array = .{{ @embedFile("{[n]s}-straight-array.frag.spv"), @embedFile("{[n]s}-straight-array.frag.msl") }},
-        \\{[masked]s}    .layout_hash = layout_hash,
+        \\{[masked]s}{[glyph]s}    .layout_hash = layout_hash,
         \\    }};
         \\    if (@FieldType(Desc, "source") != void) d.source = source_path;
         \\    return d;
         \\}}
         \\{[layout]s}
-    , .{ .n = n, .samplers = options.samplers, .masked = masked_fields, .path = std.zig.fmtString(source_path), .layout = layout_decls });
+    , .{ .n = n, .samplers = options.samplers, .masked = masked_fields, .glyph = glyph_fields, .path = std.zig.fmtString(source_path), .layout = layout_decls });
     return b.createModule(.{ .root_source_file = files.add(b.fmt("{s}_material.zig", .{n}), source) });
 }
 

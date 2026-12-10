@@ -1,4 +1,4 @@
-// GabKit source SHA-256: 7ad51207fba69dcd2996d6c1438d46fa5509c8ff75f16d4c1c1f550124abf26b
+// GabKit source SHA-256: 6e19a3ee6170517b14b3509412cd639480ce56fe9fbc28f595fe4bc02ff64b0a
 #pragma clang diagnostic ignored "-Wmissing-prototypes"
 
 #include <metal_stdlib>
@@ -89,24 +89,24 @@ float4 materialSource(texture2d_array<float> imageTexture, sampler imageTextureS
     {
         c = float4(0.0);
     }
-    bool _181 = mode.x == 1.0;
-    bool _189;
-    if (!_181)
+    bool _188 = mode.x == 1.0;
+    bool _196;
+    if (!_188)
     {
-        _189 = mode.x == 2.0;
+        _196 = mode.x == 2.0;
     }
     else
     {
-        _189 = _181;
+        _196 = _188;
     }
-    if (_189)
+    if (_196)
     {
-        float _193 = c.w;
-        float4 _194 = c;
-        float3 _196 = _194.xyz * _193;
-        c.x = _196.x;
-        c.y = _196.y;
-        c.z = _196.z;
+        float _200 = c.w;
+        float4 _201 = c;
+        float3 _203 = _201.xyz * _200;
+        c.x = _203.x;
+        c.y = _203.y;
+        c.z = _203.z;
     }
     return c;
 }
@@ -120,33 +120,34 @@ float materialAlphaAt(thread const float2& texel, texture2d_array<float> imageTe
         return 0.0;
     }
     int3 size = int3(imageTexture.get_width(), imageTexture.get_height(), imageTexture.get_array_size());
-    int2 at = clamp(int2(floor(texel)), int2(0), size.xy - int2(1));
-    int3 _154 = int3(at, clamp(int(mode.w + 0.5), 0, size.z - 1));
-    float a = imageTexture.read(uint2(_154.xy), uint(_154.z), 0).w;
+    int2 at = int2(floor(texel));
+    at -= (size.xy * int2(floor(float2(at) / float2(size.xy))));
+    int3 _161 = int3(at, clamp(int(mode.w + 0.5), 0, size.z - 1));
+    float a = imageTexture.read(uint2(_161.xy), uint(_161.z), 0).w;
     return a * color.w;
 }
 
 static inline __attribute__((always_inline))
 float4 materialResult(thread float4& c, thread float4& mode)
 {
-    bool _208 = mode.x == 2.0;
-    bool _216;
-    if (!_208)
+    bool _215 = mode.x == 2.0;
+    bool _223;
+    if (!_215)
     {
-        _216 = mode.x == 3.0;
+        _223 = mode.x == 3.0;
     }
     else
     {
-        _216 = _208;
+        _223 = _215;
     }
-    if (_216)
+    if (_223)
     {
         c.w = 0.0;
     }
     return c;
 }
 
-fragment main0_out main0(main0_in in [[stage_in]], constant Params& _256 [[buffer(0)]], texture2d_array<float> imageTexture [[texture(0)]], sampler imageTextureSmplr [[sampler(0)]])
+fragment main0_out main0(main0_in in [[stage_in]], constant Params& _263 [[buffer(0)]], texture2d_array<float> imageTexture [[texture(0)]], sampler imageTextureSmplr [[sampler(0)]])
 {
     main0_out out = {};
     float4 c = materialSource(imageTexture, imageTextureSmplr, in.texcoord, in.region, in.mode, in.color);
@@ -157,15 +158,15 @@ fragment main0_out main0(main0_in in [[stage_in]], constant Params& _256 [[buffe
     float2 param_3 = t - float2(0.0, 2.0);
     float inner = fast::min(fast::min(materialAlphaAt(param, imageTexture, imageTextureSmplr, in.region, in.mode, in.color), materialAlphaAt(param_1, imageTexture, imageTextureSmplr, in.region, in.mode, in.color)), fast::min(materialAlphaAt(param_2, imageTexture, imageTextureSmplr, in.region, in.mode, in.color), materialAlphaAt(param_3, imageTexture, imageTextureSmplr, in.region, in.mode, in.color)));
     float edge = fast::clamp(1.0 - inner, 0.0, 1.0);
-    float flick = 0.5 + (0.5 * sin((((_256.timing.x * 7.0) + _256.timing.y) + (t.x * 0.89999997615814208984375)) + (t.y * 1.2999999523162841796875)));
-    float _294 = c.w;
-    float4 _296 = c;
-    float3 _298 = _296.xyz + ((_256.ink.xyz * ((edge * (0.550000011920928955078125 + (0.449999988079071044921875 * flick))) * _256.ink.w)) * _294);
-    c.x = _298.x;
-    c.y = _298.y;
-    c.z = _298.z;
+    float flick = 0.5 + (0.5 * sin((((_263.timing.x * 7.0) + _263.timing.y) + (t.x * 0.89999997615814208984375)) + (t.y * 1.2999999523162841796875)));
+    float _301 = c.w;
+    float4 _303 = c;
+    float3 _305 = _303.xyz + ((_263.ink.xyz * ((edge * (0.550000011920928955078125 + (0.449999988079071044921875 * flick))) * _263.ink.w)) * _301);
+    c.x = _305.x;
+    c.y = _305.y;
+    c.z = _305.z;
     float4 param_4 = c;
-    float4 _309 = materialResult(param_4, in.mode);
-    out.pixel = _309;
+    float4 _316 = materialResult(param_4, in.mode);
+    out.pixel = _316;
     return out;
 }
