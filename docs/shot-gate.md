@@ -176,6 +176,33 @@ no HUD), waits a frame, waits for the query `gallery.idle` (a scene with a `tick
 gate. A new scene list has no approved shots, so its first `check-shots-gallery` fails until the owner approves it
 (`approve-shots-gallery`); agents never run it.
 
+## Clips as stills
+
+A UI clip is approved as a set of stills: its look at a few times. Posing a clip is a pure function of its time
+([ui-stack.md](ui-stack.md#clips)), so every still is the same on every run and a change to a clip fails `check-shots` like any
+other regression. `host.clipShotScenes` makes one script scene per time:
+
+```zig
+_ = host.addShotGate(b, host_dep, .{
+    .exe = game_exe,                       // a dev build: the `clip` step needs agent control
+    .name = "intro-clip",                  // a gate beside the game's own: check-shots-intro-clip, approve-shots-intro-clip
+    .scenes = host.clipShotScenes(b, .{ .clip = "intro", .times = &.{ 0, 0.1, 0.2, 0.4, 0.8 } }),
+    .tiers = &.{.{ .name = "default" }},
+    .downscale = 3,
+});
+```
+
+Each scene is `intro-0100ms` and so on (the time in milliseconds, at least four digits) and its script is
+`.clip = .{ .action = .seek, .name = "intro", .at = 0.1 }`, `wait_frames = 1`, `shot` `intro-0100ms.png`. The `seek` poses the clip
+and holds it paused, so a frame rate or a hitch cannot move it. Pick the times at the beats: the start, the end and a frame at
+each mark. `.on = "Hud/Card"` takes the clip of a component instance. The screen must be registered with agent control
+(`addScreen`; an engine `ui` screen is), and the game starts on the screen the clip belongs to. A clip name no screen has fails its render with a
+message. A new clip has no approved shots, so its first `check-shots-intro-clip` fails until the owner approves (`approve-shots-intro-clip`); agents never run it.
+
+To look first, without a gate: `gk-ctl ui clip seek intro 0.4` then `gk-ctl shot out.png`, or `ui-shot ... --clip intro --frames 8` for
+one contact sheet of the whole clip. No package of the repository has a clip gate yet, because none has a UI screen with a clip to
+approve; `host.clipShotScenes` is the adopter's one line.
+
 Two other ways to look. `gk-ctl gallery shots` writes every scene's still to a folder while the game runs and checks that
 each scene comes back to the same pixels at the same time (a determinism check, with no approved set to compare to).
 `gk-ctl gallery show NAME T` then `gk-ctl shot FILE` takes a still at any other time. The example gate is

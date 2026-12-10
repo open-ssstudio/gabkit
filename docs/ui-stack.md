@@ -1601,6 +1601,17 @@ one way for each thing.
 starting `i * stagger` seconds after `at`. The bake expands uses into plain tracks, so the player never sees them. Uses
 nest at most four deep, a clip cannot reach itself through them, and a used clip must fit in the user's length.
 
+A use can also name a clip of another document as `"Doc/clip"`, such as `"GkMotion/pop_in"` (`docs/ui-motion-standard.md`
+"Clip library"). The baker copies that clip's tracks onto the `on` node, so the form needs no new binary format. The library
+document's marks and curves resolve in the library document. A library clip may use clips of its own document, but not of a
+third one, and it must have no keys: a use cannot carry an event, so a clip with keys is refused. `Doc` is a document of the
+project, or a library GabKit ships (`GkMotion`). A project document with the same name wins, so a game forks a library by
+adding a document with that name. A library is only read. It adds no screen, no clip and no name to the game's `Clip` enum.
+A clip name cannot contain a `/`. A use drops `then` and cannot repeat a clip, so a clip with `then` or `.loop` cannot be used,
+local or library: use both clips, or chain them in the clip that uses them. The four-deep limit counts the uses inside one document.
+The nesting a `Doc/clip` use adds is bounded, because a library clip cannot use a clip of a third document, but it is not counted
+in that limit.
+
 **Keys.** `.{ .at, .event, .burst? }` reports an event from the document's `.events` list when the playhead passes it. `burst`
 names a node with `.particles` whose `.play` is `false`, and the key bursts it.
 
@@ -1698,7 +1709,24 @@ scale ring, an alpha tween and a rotation wobble; user-space instructions summed
 
 About 1,620 instructions per clip, 405 per track. An alpha write takes a short path (any byte is valid and it only
 repaints); the other property targets go through the full validated write, which costs about 2,000 instructions each.
-`zig build shot -- FILE.uib Screen W H OUT.png FONTS --clip NAME@SECONDS` renders a clip posed at a time.
+
+**Looking at a clip.** `ui-shot` poses a clip of the screen with no game running, and `gk-ctl` does it in a running game:
+
+```sh
+zig build shot -- FILE.uib Screen W H OUT.png FONTS --clip intro --at 0.4      # one frame at 0.4 s (--at is 0 without it)
+zig build shot -- FILE.uib Screen W H OUT.png FONTS --clip intro --frames 8    # a contact sheet of 8 frames from 0 to the clip's end
+gk-ctl ui clip list                      # the clips of every registered screen, with the time and state of those that play
+gk-ctl ui clip seek intro 0.4            # poses the clip at 0.4 s and holds it paused; then gk-ctl shot out.png
+gk-ctl ui clip play intro [--at S] [--speed X] [--on PATH]
+```
+
+`--clip NAME@SECONDS` is the older spelling of `--clip NAME --at SECONDS` and still works. A contact sheet is one PNG of up to 64
+frames, evenly spaced with the first at the start and the last at the end, laid out about as wide as tall, each with its time in
+seconds under it. A sheet more than 16384 pixels on a side is refused with a message. It writes the whole clip, so `--frames` does not take `--at`. Posing is a pure function of the time, so a sheet frame
+shows the same pixels as playing to that time. `--on PATH` of `gk-ctl` is the root of a component instance or item, to use its
+document's clips, and it must be such a root (another node is an error). After a `then` hand-off the player belongs to the next clip: `clip list`
+shows that clip as playing and the first as idle (`clip.handleFor`), and `seek` of the first restarts it. The commands are in [host.md](host.md#gk-ctl) and [formats/agent-control.md](formats/agent-control.md), and a clip
+becomes approved stills in the shot gate ([shot-gate.md](shot-gate.md#clips-as-stills)).
 
 ### View navigation
 

@@ -177,6 +177,27 @@ pub const MediaStart = struct {
     audio: bool = true,
 };
 
+/// Plays a UI clip, or poses it at a time and holds it there (docs/formats/agent-script.md, `clip`; `gk-ctl ui clip`).
+pub const ClipStep = struct {
+    pub const Action = enum {
+        /// Starts the clip at `at` seconds and lets it run with the game's time.
+        play,
+        /// Poses the clip at `at` seconds and holds it there: the clip is started paused when it is not playing.
+        seek,
+    };
+    action: Action = .play,
+    /// A clip of the screen, or of the component instance `on`.
+    name: []const u8,
+    /// Seconds into the clip. Without it `play` lets the clip pick its start (the beginning, or the end for a negative
+    /// speed) and `seek` poses it at 0.
+    at: ?f32 = null,
+    /// A node path (as for a target): the root of a component instance or runtime item, whose document's clip to use.
+    /// Without it the first screen with a clip of that name is used.
+    on: ?[]const u8 = null,
+    /// Clip seconds per second, for `play`.
+    speed: f32 = 1,
+};
+
 /// A step that injects input takes at least one frame, so the next step sees what the game did with it.
 pub const Step = union(enum) {
     wait_frames: u32,
@@ -210,6 +231,8 @@ pub const Step = union(enum) {
     /// End the capture and close the files (a run that ends with one open ends it).
     media_stop,
     call: Call,
+    /// A UI clip played or posed. Takes no frame: the next step may start in the same frame.
+    clip: ClipStep,
     log: []const u8,
     quit,
 };
@@ -455,6 +478,7 @@ pub fn validate(script: Script) ?Problem {
                 .axis => |m| if (!std.math.isFinite(m.value) or m.value < -1 or m.value > 1) "an axis value must be between -1 and 1" else null,
                 else => null,
             },
+            .clip => |c| if (c.name.len == 0) "clip needs a name" else if (c.at != null and !(std.math.isFinite(c.at.?) and c.at.? >= 0)) "at must be finite and not negative" else if (!std.math.isFinite(c.speed)) "speed must be finite" else if (c.on) |on| (if (on.len == 0) "on is a node path" else null) else null,
             .wait_seconds => |s| if (!std.math.isFinite(s) or s < 0 or s > max_wait_seconds) "seconds must be between 0 and 65535" else null,
             .key => |k| switch (k.key) {
                 // mapKey does not take Alt+letter for a shortcut (AltGr typing), so it would arrive as a raw key.

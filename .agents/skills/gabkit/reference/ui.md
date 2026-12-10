@@ -113,3 +113,12 @@ is built); text is `docs/text.md`. A worked screen is recipe 9 in [recipes.md](r
 A clean bake is not a visual check. Render it (a script `shot`, `gk-ctl shot`, or `cd ui && zig build shot -- ...` for a
 lone element) and read the PNG next to the mockup. To convert a mockup and compare rectangles instead of eyeballing, use
 `ui-shot ... --rects OUT.json` with the [mockup-to-gk-ui](../../mockup-to-gk-ui/SKILL.md) skill.
+
+A clip (`.clips` in the `.ui.zon`) is checked at its frames, not at one: `ui-shot FILE.uib Screen W H OUT.png FONTS --clip NAME --frames 8`
+writes one contact sheet with each frame's time (`--clip NAME --at 0.4` is one frame), and in a running dev build `gk-ctl ui clip list`,
+`gk-ctl ui clip seek NAME 0.4` (poses it and holds it paused) then `gk-ctl shot out.png`. `gk-ctl ui clip play NAME` runs it. Posing at a
+time shows the same pixels as playing to it. To keep a clip from regressing, approve it as stills (`host.clipShotScenes`, below).
+
+Standard beats are a library: a clip's `.uses` can name `"GkMotion/pop_in"`, `"GkMotion/slide_in"`, `press`, `release`, `cta` or `fold_away` on any node
+(`.uses = .{.{ .clip = "GkMotion/pop_in", .on = "Panel" }}`). The baker has the library built in, so nothing is copied, and a project document named `GkMotion` replaces it
+(`docs/ui-motion-standard.md` "Clip library").

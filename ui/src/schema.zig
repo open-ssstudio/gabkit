@@ -901,9 +901,12 @@ pub const ClipWobble = struct {
     pub const Fade = enum { none, in, out };
 };
 
-/// Another clip of the document played on `on`: its node paths are relative to that node. With several nodes, row `i`
-/// starts `i * stagger` seconds after `at`.
+/// Another clip played on `on`: its node paths are relative to that node. With several nodes, row `i` starts
+/// `i * stagger` seconds after `at`.
 pub const ClipUse = struct {
+    /// A clip of this document, or `"Doc/clip"` for a clip of a library document (a project document or one GabKit ships,
+    /// such as `"GkMotion/pop_in"`). The baker copies a library clip's tracks, marks and curves onto the `on` node. A library
+    /// clip must have no keys, and a library clip cannot use clips of a third document.
     clip: []const u8,
     /// One node path, or a list of them.
     on: []const []const u8,
