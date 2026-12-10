@@ -46,6 +46,8 @@ pub const Context = struct {
     list: []const project.Asset = &.{},
     /// The scene bake with the component types this baker was built with.
     scenes: *const scene_bake.SceneDef = &scene_bake.builtin_only,
+    /// Set by `scene_bake.outline`: a scene bake records its flattened object names here (the blob has keys only).
+    scene_outline: ?*scene_bake.Outline = null,
 
     pub const DepBlob = struct { name: []const u8, bytes: []const u8 };
 

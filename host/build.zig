@@ -156,6 +156,8 @@ pub fn build(b: *std.Build) void {
     b.step("test-notifications", "Run the local notification, open-URL and glue record tests").dependOn(&b.addRunArtifact(notifications_tests).step);
     const locale_tests = b.addTest(.{ .name = "locale-tests", .root_module = debug.host, .filters = &.{"locale.test."} });
     b.step("test-locale", "Run the device language tests").dependOn(&b.addRunArtifact(locale_tests).step);
+    const scene_draw_tests = b.addTest(.{ .name = "scene-draw-tests", .root_module = debug.host, .filters = &.{"scene.test."} });
+    b.step("test-scene-draw", "Run the host scene draw rows and scene hot reload tests").dependOn(&b.addRunArtifact(scene_draw_tests).step);
     const world_text_tests = b.addTest(.{ .name = "world-text-tests", .root_module = debug.host, .filters = &.{"world_text.test."} });
     b.step("test-world-text", "Run the world text tests").dependOn(&b.addRunArtifact(world_text_tests).step);
     const preset_tests = b.addTest(.{ .name = "preset-tests", .root_module = debug.host, .filters = &.{"graphics preset"} });
@@ -1045,6 +1047,24 @@ pub fn build(b: *std.Build) void {
     scene3d_check.stdio = .inherit;
     scene3d_check.setCwd(b.path("."));
     test_step.dependOn(&scene3d_check.step);
+    // The scene runtime demo (docs/scene.md "Drawing a scene"): the landmarks fixture through `host.scene.Draw`.
+    // The fixture names glTF meshes, so the bake needs a GabKit with mesh support.
+    const scene_baked = gabkit_build.addAssets(b, anim_gabkit, .{
+        .source = anim_gabkit.path("tests/fixtures/scene-project/assets"),
+        .scene_components = anim_gabkit.path("tests/fixtures/scene-project/scene_types.zig"),
+        .cache_name = "scene-demo",
+        .packs = &.{"main"},
+    });
+    const scene_demo_run = b.addRunArtifact(addSceneDemo(b, native, gabkit_dep, scene_baked));
+    scene_demo_run.addPassthruArgs();
+    scene_demo_run.stdio = .inherit;
+    scene_demo_run.setCwd(b.path("."));
+    b.step("scene-demo", "Render the scene runtime demo: scene-demo -- --shot out.png | --check").dependOn(&scene_demo_run.step);
+    const scene_demo_check = b.addRunArtifact(addSceneDemo(b, debug, gabkit_dep, scene_baked));
+    scene_demo_check.addArg("--check");
+    scene_demo_check.stdio = .inherit;
+    b.step("test-scene-demo", "Draw the landmarks fixture through host.scene.Draw and probe the frame").dependOn(&scene_demo_check.step);
+    test_step.dependOn(&scene_demo_check.step);
     // The sprite cards (G3-1c): the same executable, `--cards --check` for the card, flash and picking probes.
     const cards_check = b.addRunArtifact(addScene3dDemo(b, debug));
     cards_check.addArgs(&.{ "--cards", "--check" });
@@ -2928,6 +2948,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             // Not used by the host: an Android game builds `gk_impostor` over this module and takes the import from here.
             .{ .name = "gk_impostor_layout", .module = gabkit.module("gk_impostor_layout") },
             .{ .name = "gk_scene3d", .module = gabkit.module("gk_scene3d") },
+            .{ .name = "gk_scene", .module = gabkit.module("gk_scene") },
             .{ .name = "gk_rng", .module = gabkit.module("gk_rng") },
             .{ .name = "gk_world", .module = gabkit.module("gk_world") },
             .{ .name = "gk_save", .module = gabkit.module("gk_save") },
@@ -3417,6 +3438,19 @@ fn addFieldBench(b: *std.Build, m: Modules) *std.Build.Step.Compile {
     const exe = executable(b, m, "field-bench", "tools/field-bench.zig");
     exe.root_module.addImport("gk_env3d", addEnv3d(b, m));
     return exe;
+}
+
+fn addSceneDemo(b: *std.Build, m: Modules, gabkit: *std.Build.Dependency, baked: gabkit_build.BakedAssets) *std.Build.Step.Compile {
+    const demo = executable(b, m, "scene-demo", "tools/scene-demo.zig");
+    const gk_scene = m.host.import_table.get("gk_scene").?;
+    demo.root_module.addImport("gk_assets", m.host.import_table.get("gk_assets").?);
+    demo.root_module.addImport("gk_scene", gk_scene);
+    demo.root_module.addImport("scene_types", b.createModule(.{
+        .root_source_file = gabkit.path("tests/fixtures/scene-project/scene_types.zig"),
+        .imports = &.{.{ .name = "gk_scene", .module = gk_scene }},
+    }));
+    demo.root_module.addAnonymousImport("scene_pack", .{ .root_source_file = baked.pack(b, "main") });
+    return demo;
 }
 
 fn addScene3dDemo(b: *std.Build, m: Modules) *std.Build.Step.Compile {

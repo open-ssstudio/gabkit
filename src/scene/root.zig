@@ -98,13 +98,14 @@ pub const Sprite = struct {
 
 pub const LightKind = enum(u8) { point, spot };
 
-/// A light at the object's world position, shining along its forward axis (spot).
+/// A light at the object's world position, shining along its forward axis (-Z) when it is a spot. `color` is sRGB, as a
+/// colour picker gives it; the host decodes it to linear.
 pub const Light = struct {
     kind: LightKind = .point,
     color: [3]u8 = .{ 255, 255, 255 },
     intensity: f32 = 1,
     range: f32 = 10,
-    /// Spot cone angles in degrees.
+    /// Spot cone half angles in degrees: from the axis to the edge of the full beam and of the falloff.
     inner_angle: f32 = 30,
     outer_angle: f32 = 45,
     shadow: bool = false,
@@ -314,6 +315,11 @@ pub const Scene = struct {
         if (at != s.bytes.len) return error.BadSize;
     }
 
+    /// `parse` under the name the asset hot reload calls (`host.asset_reload.Reload.watchBlob(gk_scene.Scene, id, .scene)`).
+    pub fn load(bytes: []const u8) Error!Scene {
+        return parse(bytes);
+    }
+
     /// Checks the content hash over the whole blob (O(bytes)): a load-time or debug check, as `gk_assets.Pack.verify`.
     pub fn verify(s: Scene) Error!void {
         if (format.contentHash(s.bytes) != s.header.content_hash) return error.ContentHashMismatch;
@@ -431,18 +437,326 @@ pub const Scene = struct {
             const span = format.tableSpan(th.row_count, th.stride).?;
             if (th.name_id == name_id) {
                 if (th.schema_id != schema_id or th.stride != stride) return error.SchemaMismatch;
-                const rows_at = at + format.align8(th.row_count * 4);
-                return .{
-                    .count = th.row_count,
-                    .owners = s.bytes[at..][0 .. th.row_count * 4],
-                    .rows = s.bytes[rows_at..][0 .. th.row_count * th.stride],
-                };
+                return s.tableView(at, th);
             }
             at += span;
         }
         return null;
     }
+
+    fn tableView(s: Scene, at: usize, th: format.TableHeader) Table {
+        const rows_at = at + format.align8(th.row_count * 4);
+        return .{
+            .count = th.row_count,
+            .owners = s.bytes[at..][0 .. th.row_count * 4],
+            .rows = s.bytes[rows_at..][0 .. th.row_count * th.stride],
+        };
+    }
+
+    /// The encoded row of `object` in a table, or null when the object has none (binary search of the owners).
+    fn rowOf(table: Table, stride: usize, owner_index: u32) ?[]const u8 {
+        var lo: usize = 0;
+        var hi: usize = table.count;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const owner = std.mem.readInt(u32, table.owners[mid * 4 ..][0..4], .little);
+            if (owner == owner_index) return table.rows[mid * stride ..][0..stride];
+            if (owner < owner_index) lo = mid + 1 else hi = mid;
+        }
+        return null;
+    }
 };
+
+// --- spawning ----------------------------------------------------------------------------------------------------------
+
+/// Where a spawned World row came from: the scene's asset id and the object's key. Keep it on the row to find the object
+/// again after a hot reload or in a save (`scene.find(origin.key)`). The World snapshot never reads scene bytes.
+pub const Origin = struct {
+    scene: u64 = 0,
+    key: u64 = 0,
+};
+
+/// One object as `instantiate` hands it to a `Spawner` function.
+pub const Placed = struct {
+    /// The object's index in the scene (pre-order; 0 is the root).
+    index: u32,
+    parent: ?u32,
+    key: u64,
+    /// The scene's asset id and the object's key.
+    origin: Origin,
+    /// The object's world matrix for this placement.
+    world: Mat4,
+    /// Whether the object is active in the scene: its own flag is on and so is every ancestor's.
+    active: bool,
+};
+
+/// One placement of a scene for `instantiate`.
+pub const Placement = struct {
+    /// The scene's asset id (`ids.Scene.beacon_gate.id()`), copied into every `Placed.origin`.
+    scene_id: u64,
+    /// Where the scene's root goes.
+    root: Trs = .{},
+    /// Scratch for the world transforms, at least `scene.len()` long. After the call it holds every object's world
+    /// matrix for this placement.
+    transforms: []Mat4,
+};
+
+/// Spawns one placement of `scene` into the game's own World rows. `Spawner` is a struct with one function per component
+/// the game cares about, named after the component:
+///
+/// ```zig
+/// const Spawner = struct {
+///     pub fn prop(w: *World, at: gk_scene.Placed, p: scene_types.Prop) !void { ... }
+///     pub fn light(w: *World, at: gk_scene.Placed, l: gk_scene.Light) !void { ... }
+/// };
+/// try gk_scene.instantiate(scene, scene_types.components, Spawner, &world, .{ .scene_id = id, .transforms = &buf });
+/// ```
+///
+/// Each function name is a component of `set` or a built-in one (`builtin`), and its value parameter is that component's
+/// type: both are compile errors otherwise. Components without a function are skipped. The calls run object by object in
+/// pre-order and, for one object, in the order `Spawner` declares its functions. The first error stops the walk and is
+/// returned, with the rows already spawned left in place: check room first with `scene.count`. Allocates nothing.
+pub fn instantiate(scene: Scene, comptime set: anytype, comptime Spawner: type, ctx: anytype, at: Placement) !void {
+    const names = comptime spawnerNames(set, Spawner);
+    std.debug.assert(at.transforms.len >= scene.len());
+    scene.worldTransforms(at.root, at.transforms);
+    var its: SpawnIterators(set, names) = undefined;
+    inline for (names, 0..) |name, k| its[k] = try scene.componentsOf(ComponentType(set, name), name);
+    // Objects below this index are under a switched-off object (pre-order: a subtree is one run of indices).
+    var inactive_until: u32 = 0;
+    for (0..scene.len()) |i| {
+        const index: u32 = @intCast(i);
+        const own = scene.object(index);
+        if (!own.active and index >= inactive_until) inactive_until = own.subtree_end;
+        const active = index >= inactive_until;
+        var placed: ?Placed = null;
+        inline for (names, 0..) |name, k| {
+            const it = &its[k];
+            if (it.pos < it.len() and it.ownerAt(it.pos) == index) {
+                if (placed == null) {
+                    placed = .{ .index = index, .parent = own.parent, .key = own.key, .origin = .{ .scene = at.scene_id, .key = own.key }, .world = at.transforms[i], .active = active };
+                }
+                try @field(Spawner, name)(ctx, placed.?, it.next().?.value);
+            }
+        }
+    }
+}
+
+/// The component type named `name`: from `set`, else a built-in one.
+fn ComponentType(comptime set: anytype, comptime name: []const u8) type {
+    if (@hasField(@TypeOf(set), name)) return @field(set, name);
+    if (@hasField(@TypeOf(builtin), name)) return @field(builtin, name);
+    @compileError("gk_scene.instantiate: Spawner function '" ++ name ++ "' names no component of the set and no built-in one");
+}
+
+fn spawnerNames(comptime set: anytype, comptime Spawner: type) []const []const u8 {
+    comptime {
+        var out: []const []const u8 = &.{};
+        for (@typeInfo(Spawner).@"struct".decl_names) |name| {
+            const F = @TypeOf(@field(Spawner, name));
+            if (@typeInfo(F) != .@"fn") continue;
+            const params = @typeInfo(F).@"fn".param_types;
+            const T = ComponentType(set, name);
+            if (params.len != 3 or params[1] != Placed or params[2] != T)
+                @compileError("gk_scene.instantiate: Spawner." ++ name ++ " must be `fn (ctx, gk_scene.Placed, " ++ @typeName(T) ++ ") !void`");
+            out = out ++ .{name};
+        }
+        return out;
+    }
+}
+
+fn SpawnIterators(comptime set: anytype, comptime names: []const []const u8) type {
+    var types: [names.len]type = undefined;
+    for (names, &types) |name, *T| T.* = Components(ComponentType(set, name));
+    return @Tuple(&types);
+}
+
+// --- hot reload ----------------------------------------------------------------------------------------------------------
+
+/// How one object differs between two bakes of a scene, matched by key. Objects that did not change are not listed, even
+/// when their index moved: look objects up by key (`Scene.find`), never by an old index.
+pub const Change = struct {
+    key: u64,
+    /// The object's index in the old scene; null when it was added.
+    old: ?u32,
+    /// The object's index in the new scene; null when it was removed.
+    new: ?u32,
+    /// The object's local transform changed, or an ancestor's did: its world transform may differ.
+    moved: bool = false,
+    /// A component was added or removed or holds another value (or another layout). An `ObjectRef` of a component of the
+    /// set given to `diff` counts as the same value when its target has the same key; in other components it is compared
+    /// by object index.
+    changed: bool = false,
+    /// The `active` flag changed on the object or on an ancestor: whether it is active in the scene may differ.
+    switched: bool = false,
+};
+
+/// Lists the objects added, removed, moved, changed or switched between `old` and `new`, in ascending key order, into
+/// `out`. `set` is the game's component set (`scene_types.components`, or `.{}`): their object references are compared
+/// by target key. The descendants of a moved or switched object are listed with the same flag, so re-placing what is
+/// listed is enough. `out.len >= old.len() + new.len()` always suffices; a shorter buffer that runs out is
+/// `error.NoSpaceLeft`. Allocates nothing. Both scenes must have passed `parse`, and `old` must still be readable (after a
+/// hot reload: until the next one).
+pub fn diff(old: Scene, new: Scene, comptime set: anytype, out: []Change) error{NoSpaceLeft}![]Change {
+    var n: usize = 0;
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < old.len() or j < new.len()) {
+        const ka: ?format.KeyEntry = if (i < old.len()) old.keyEntry(i) else null;
+        const kb: ?format.KeyEntry = if (j < new.len()) new.keyEntry(j) else null;
+        var c: Change = undefined;
+        if (kb == null or (ka != null and ka.?.key < kb.?.key)) {
+            c = .{ .key = ka.?.key, .old = ka.?.index, .new = null };
+            i += 1;
+        } else if (ka == null or kb.?.key < ka.?.key) {
+            c = .{ .key = kb.?.key, .old = null, .new = kb.?.index };
+            j += 1;
+        } else {
+            i += 1;
+            j += 1;
+            const own = ownChange(old, ka.?.index, new, kb.?.index);
+            c = .{
+                .key = ka.?.key,
+                .old = ka.?.index,
+                .new = kb.?.index,
+                .moved = own.moved,
+                .switched = own.switched,
+                .changed = !sameComponents(set, old, ka.?.index, new, kb.?.index),
+            };
+            // An object matched by key has every ancestor matched too: a key is the hash of its name path.
+            var up = new.object(kb.?.index).parent;
+            while (up) |p| : (up = new.object(p).parent) {
+                if (c.moved and c.switched) break;
+                const parent = ownChange(old, old.find(new.object(p).key).?, new, p);
+                c.moved = c.moved or parent.moved;
+                c.switched = c.switched or parent.switched;
+            }
+            if (!c.moved and !c.switched and !c.changed) continue;
+        }
+        if (n == out.len) return error.NoSpaceLeft;
+        out[n] = c;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+/// Whether object `oi` of `old` and `ni` of `new` differ in their own transform or `active` flag.
+fn ownChange(old: Scene, oi: u32, new: Scene, ni: u32) struct { moved: bool, switched: bool } {
+    const ro = old.record(oi);
+    const rn = new.record(ni);
+    return .{
+        .moved = !std.mem.eql(f32, &(ro.position ++ ro.rotation ++ ro.scale), &(rn.position ++ rn.rotation ++ rn.scale)),
+        .switched = (ro.flags ^ rn.flags) & format.flag_active != 0,
+    };
+}
+
+/// Whether object `oi` of `old` and `ni` of `new` have rows in the same component tables with the same values. Rows of a
+/// component of `set` or of the built-in set that holds object references are compared by value, references by their
+/// target's key; every other row by its bytes.
+fn sameComponents(comptime set: anytype, old: Scene, oi: u32, new: Scene, ni: u32) bool {
+    var to: usize = 0;
+    var tn: usize = 0;
+    var at_o: usize = old.layout.tables_data;
+    var at_n: usize = new.layout.tables_data;
+    while (to < old.header.table_count or tn < new.header.table_count) {
+        const ho: ?format.TableHeader = if (to < old.header.table_count) old.tableHeader(to) else null;
+        const hn: ?format.TableHeader = if (tn < new.header.table_count) new.tableHeader(tn) else null;
+        const take_old = hn == null or (ho != null and ho.?.name_id <= hn.?.name_id);
+        const take_new = ho == null or (hn != null and hn.?.name_id <= ho.?.name_id);
+        const ro = if (take_old) Scene.rowOf(old.tableView(at_o, ho.?), ho.?.stride, oi) else null;
+        const rn = if (take_new) Scene.rowOf(new.tableView(at_n, hn.?), hn.?.stride, ni) else null;
+        if ((ro == null) != (rn == null)) return false;
+        if (ro != null) {
+            if (ho.?.schema_id != hn.?.schema_id) return false;
+            if (!sameRow(set, ho.?, ro.?, rn.?, old, new)) return false;
+        }
+        if (take_old) {
+            at_o += format.tableSpan(ho.?.row_count, ho.?.stride).?;
+            to += 1;
+        }
+        if (take_new) {
+            at_n += format.tableSpan(hn.?.row_count, hn.?.stride).?;
+            tn += 1;
+        }
+    }
+    return true;
+}
+
+/// Two encoded rows of one table: by value when the table is a component with object references, else by bytes.
+fn sameRow(comptime set: anytype, th: format.TableHeader, a: []const u8, b: []const u8, old: Scene, new: Scene) bool {
+    inline for (.{ set, builtin }) |group| {
+        inline for (@typeInfo(@TypeOf(group)).@"struct".field_names) |name| {
+            const T = @field(group, name);
+            if (comptime hasRefs(T)) {
+                if (th.name_id == nameId(name) and th.schema_id == schemaId(T) and th.stride == maxEncodedSize(T)) {
+                    var va: T = undefined;
+                    var vb: T = undefined;
+                    var ra: codec.Reader = .{ .data = a };
+                    var rb: codec.Reader = .{ .data = b };
+                    codec.readInto(T, &ra, &va) catch return false;
+                    codec.readInto(T, &rb, &vb) catch return false;
+                    return sameValue(T, &va, &vb, old, new);
+                }
+            }
+        }
+    }
+    return std.mem.eql(u8, a, b);
+}
+
+fn hasRefs(comptime T: type) bool {
+    if (isObjectRef(T)) return true;
+    if (gk_world.registry.isText(T)) return false;
+    return switch (@typeInfo(T)) {
+        .@"struct" => |info| inline for (info.field_types, info.field_attrs) |FT, attr| {
+            if (!attr.@"comptime" and hasRefs(FT)) break true;
+        } else false,
+        .array => |info| hasRefs(info.child),
+        .optional => |o| hasRefs(o.child),
+        .@"union" => |info| inline for (info.field_types) |FT| {
+            if (hasRefs(FT)) break true;
+        } else false,
+        else => false,
+    };
+}
+
+/// Field by field; an `ObjectRef` by the key of its target in its own scene, a float by its bits.
+fn sameValue(comptime T: type, a: *const T, b: *const T, old: Scene, new: Scene) bool {
+    if (comptime isObjectRef(T)) {
+        const ia = a.get() orelse return b.get() == null;
+        const ib = b.get() orelse return false;
+        return old.object(ia).key == new.object(ib).key;
+    }
+    if (comptime gk_world.registry.isText(T)) return std.mem.eql(u8, a.slice(), b.slice());
+    switch (@typeInfo(T)) {
+        .@"struct" => |info| {
+            if (info.layout == .@"packed") return std.meta.eql(a.*, b.*);
+            inline for (info.field_names, info.field_types, info.field_attrs) |name, FT, attr| {
+                if (!attr.@"comptime" and !sameValue(FT, &@field(a.*, name), &@field(b.*, name), old, new)) return false;
+            }
+            return true;
+        },
+        .array => |info| {
+            for (a, b) |*x, *y| if (!sameValue(info.child, x, y, old, new)) return false;
+            return true;
+        },
+        .optional => |o| {
+            const x = if (a.*) |*v| v else return b.* == null;
+            const y = if (b.*) |*v| v else return false;
+            return sameValue(o.child, x, y, old, new);
+        },
+        .@"union" => {
+            if (std.meta.activeTag(a.*) != std.meta.activeTag(b.*)) return false;
+            switch (a.*) {
+                inline else => |*pa, tag| return sameValue(@TypeOf(pa.*), pa, &@field(b.*, @tagName(tag)), old, new),
+            }
+        },
+        .float => |f| {
+            const Bits = std.meta.Int(.unsigned, f.bits);
+            return @as(Bits, @bitCast(a.*)) == @as(Bits, @bitCast(b.*));
+        },
+        else => return std.meta.eql(a.*, b.*),
+    }
+}
 
 /// Every `ObjectRef` inside `v` is empty or below `objects`.
 fn refsInRange(comptime T: type, v: *const T, objects: u32) bool {
@@ -485,13 +799,17 @@ pub fn Components(comptime T: type) type {
             return it.rows[r * stride ..][0..stride];
         }
 
+        fn ownerAt(it: Self, r: usize) u32 {
+            return std.mem.readInt(u32, it.owners[r * 4 ..][0..4], .little);
+        }
+
         /// Row `r` (below `len()`).
         pub fn at(it: Self, r: u32) Component(T) {
             var v: T = undefined;
             var reader: codec.Reader = .{ .data = it.rowBytes(r) };
             // `Scene.componentsOf` decoded and checked every row already.
             codec.readInto(T, &reader, &v) catch unreachable;
-            return .{ .object = std.mem.readInt(u32, it.owners[r * 4 ..][0..4], .little), .value = v };
+            return .{ .object = it.ownerAt(r), .value = v };
         }
 
         pub fn next(it: *Self) ?Component(T) {

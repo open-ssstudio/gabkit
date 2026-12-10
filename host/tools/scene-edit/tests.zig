@@ -6,6 +6,7 @@ test {
     _ = @import("overlay.zig");
     _ = @import("agent.zig");
     _ = @import("command-error.zig");
+    _ = @import("document.zig");
 }
 
 test "a failed mesh is isolated, cached, and retried after its source changes or Reload" {
@@ -175,4 +176,180 @@ test "opening a missing or non-glTF asset cannot add a catalog root" {
     const index = try c.openAsset(valid);
     try std.testing.expectEqualStrings(valid, c.files.items[index].path);
     try std.testing.expectEqual(2, c.roots.len);
+}
+
+const document = @import("document.zig");
+const CommandError = @import("command-error.zig").CommandError;
+const gk_assets = @import("gk_assets");
+
+const lamp_prefab =
+    \\.{
+    \\    .root = .{
+    \\        .name = "Lamp",
+    \\        .mesh = .{ .asset = "props/bare.glb" },
+    \\        .children = .{
+    \\            .{ .name = "Glow", .position = .{ 0, 2, 0 }, .light = .{ .range = 6 } },
+    \\        },
+    \\    },
+    \\}
+    \\
+;
+
+const room =
+    \\// A room with one lamp.
+    \\.{
+    \\    .root = .{
+    \\        .name = "Room",
+    \\        .children = .{
+    \\            .{ .name = "Lamp1", .instance = "props/lamp.scene.zon", .position = .{ 1, 0, 0 } },
+    \\            // Where the boss stands.
+    \\            .{ .name = "Marker", .position = .{ 0, 0, -2 } },
+    \\        },
+    \\    },
+    \\}
+    \\
+;
+
+const SceneFixture = struct {
+    tmp: std.testing.TmpDir,
+    root: [:0]const u8,
+    doc: document.Document,
+
+    fn init() !SceneFixture {
+        const io = std.testing.io;
+        const a = std.testing.allocator;
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "assets/props");
+        try tmp.dir.createDirPath(io, "assets/levels");
+        try tmp.dir.writeFile(io, .{ .sub_path = "assets/props/bare.glb", .data = @embedFile("bare.glb") });
+        try tmp.dir.writeFile(io, .{ .sub_path = "assets/props/lamp.scene.zon", .data = lamp_prefab });
+        try tmp.dir.writeFile(io, .{ .sub_path = "assets/levels/room.scene.zon", .data = room });
+        const root = try tmp.dir.realPathFileAlloc(io, "assets", a);
+        errdefer a.free(root);
+        return .{ .tmp = tmp, .root = root, .doc = try document.Document.open(a, io, root, "levels/room.scene.zon", null) };
+    }
+
+    fn deinit(f: *SceneFixture) void {
+        f.doc.deinit();
+        std.testing.allocator.free(f.root);
+        f.tmp.cleanup();
+    }
+
+    fn disk(f: *SceneFixture) ![]u8 {
+        return f.tmp.dir.readFileAlloc(std.testing.io, "assets/levels/room.scene.zon", std.testing.allocator, .limited(1 << 20));
+    }
+
+    fn index(f: *const SceneFixture, path: []const u8) u32 {
+        for (f.doc.objects(), 0..) |o, i| if (std.mem.eql(u8, o.path, path)) return @intCast(i);
+        std.debug.panic("no object {s}", .{path});
+    }
+};
+
+test "a scene file opens with instances expanded, and only its own objects are editable" {
+    var f = try SceneFixture.init();
+    defer f.deinit();
+    const objects = f.doc.objects();
+    try std.testing.expectEqual(@as(usize, 4), objects.len);
+    const lamp = objects[f.index("Lamp1")];
+    try std.testing.expect(lamp.instance);
+    try std.testing.expectEqual(@as(?u32, 1), lamp.source);
+    // An instance's root is the placing file's object; what it brings in comes from the prefab.
+    try std.testing.expectEqualStrings("levels/room.scene.zon", lamp.origin);
+    try std.testing.expectEqual(gk_assets.idOfPath("props/bare.glb"), lamp.mesh.?.asset);
+    const glow = objects[f.index("Lamp1/Glow")];
+    try std.testing.expectEqual(@as(?u32, null), glow.source);
+    try std.testing.expectEqualStrings("props/lamp.scene.zon", glow.origin);
+    try std.testing.expectEqual(@as(f32, 2), glow.local.translation.y);
+    try std.testing.expectEqual(@as(?u32, 2), objects[f.index("Marker")].source);
+    try std.testing.expectEqual(@as(?u32, 0), objects[0].source);
+
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try f.doc.writeComponents(f.index("Lamp1/Glow"), &out.writer);
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"light\":{") != null);
+
+    try std.testing.expectError(CommandError.ReadOnlyObject, f.doc.setTransform(f.index("Lamp1/Glow"), .{}, null));
+    try std.testing.expectError(CommandError.ReadOnlyObject, f.doc.setField(f.index("Lamp1/Glow"), "light.range", "2"));
+}
+
+test "edits are written to the file with comments kept, baked again, and undone by text" {
+    var f = try SceneFixture.init();
+    defer f.deinit();
+    const marker = f.index("Marker");
+    var t = f.doc.objects()[marker].local;
+    t.translation.z = -3;
+    t.scale = .{ .x = 2, .y = 2, .z = 2 };
+    try f.doc.setTransform(marker, t, .{ 0, 90, 0 });
+    try f.doc.setField(marker, "light.range", "4");
+    const text = try f.disk();
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(
+        \\// A room with one lamp.
+        \\.{
+        \\    .root = .{
+        \\        .name = "Room",
+        \\        .children = .{
+        \\            .{ .name = "Lamp1", .instance = "props/lamp.scene.zon", .position = .{ 1, 0, 0 } },
+        \\            // Where the boss stands.
+        \\            .{ .name = "Marker", .position = .{ 0, 0, -3 }, .rotation = .{ 0, 90, 0 }, .scale = 2, .light = .{ .range = 4 } },
+        \\        },
+        \\    },
+        \\}
+        \\
+    , text);
+    const moved = f.doc.objects()[marker];
+    try std.testing.expectEqual(@as(f32, -3), moved.local.translation.z);
+    try std.testing.expectEqual([3]f32{ 0, 90, 0 }, moved.euler);
+    try std.testing.expectApproxEqAbs(@as(f32, std.math.sqrt1_2), moved.local.rotation.y, 1e-6);
+
+    try std.testing.expect(try f.doc.undo(false));
+    try std.testing.expect(try f.doc.undo(false));
+    try std.testing.expect(!try f.doc.undo(false));
+    const back = try f.disk();
+    defer std.testing.allocator.free(back);
+    try std.testing.expectEqualStrings(room, back);
+    try std.testing.expectEqual(@as(f32, -2), f.doc.objects()[marker].local.translation.z);
+    try std.testing.expect(try f.doc.undo(true));
+    try std.testing.expectEqual(@as(f32, -3), f.doc.objects()[marker].local.translation.z);
+
+    // An instance's own transform is the file's to edit.
+    const lamp = f.index("Lamp1");
+    var lt = f.doc.objects()[lamp].local;
+    lt.translation = .zero;
+    try f.doc.setTransform(lamp, lt, null);
+    const cleared = try f.disk();
+    defer std.testing.allocator.free(cleared);
+    try std.testing.expect(std.mem.find(u8, cleared, ".{ .name = \"Lamp1\", .instance = \"props/lamp.scene.zon\" }") != null);
+}
+
+test "a value the bake rejects puts the old text back and says why; another writer's change is never overwritten" {
+    var f = try SceneFixture.init();
+    defer f.deinit();
+    const marker = f.index("Marker");
+    try std.testing.expectError(CommandError.SceneBakeRejected, f.doc.setField(marker, "light.colour", "1"));
+    const text = try f.disk();
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(room, text);
+    try std.testing.expect(!f.doc.canUndo());
+    try std.testing.expect(f.doc.diagnostics.items.len != 0);
+    try std.testing.expect(std.mem.find(u8, f.doc.diagnostics.items[0], "colour") != null);
+    try std.testing.expectEqual(@as(usize, 4), f.doc.objects().len);
+
+    // A value is one ZON expression: text that closes the object and adds fields never reaches the file.
+    try std.testing.expectError(CommandError.InvalidArg, f.doc.setField(marker, "light.range", "1 }, .instance = \"props/lamp.scene.zon\", .light = .{ .range = 2"));
+    try std.testing.expectError(CommandError.InvalidArg, f.doc.setField(marker, "light.range", "1, .kind = .spot"));
+    const untouched = try f.disk();
+    defer std.testing.allocator.free(untouched);
+    try std.testing.expectEqualStrings(room, untouched);
+
+    try f.doc.setField(marker, "active", "false");
+    const edited = try std.mem.replaceOwned(u8, std.testing.allocator, room, "-2", "-5");
+    defer std.testing.allocator.free(edited);
+    try f.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "assets/levels/room.scene.zon", .data = edited });
+    try std.testing.expectError(CommandError.ChangedOnDisk, f.doc.setField(marker, "active", "true"));
+    try std.testing.expectError(CommandError.ChangedOnDisk, f.doc.undo(false));
+    try f.doc.reload();
+    try std.testing.expect(!f.doc.canUndo());
+    try std.testing.expectEqual(@as(f32, -5), f.doc.objects()[marker].local.translation.z);
 }

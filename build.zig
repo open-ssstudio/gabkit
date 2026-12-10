@@ -1435,7 +1435,7 @@ fn sceneBaker(b: *std.Build, dep: *std.Build.Dependency, types: std.Build.LazyPa
     for (scene_bakers.items) |known| {
         if (sameBuilderPath(known.dep.builder, "", dep.builder, "") and sameLazyPath(known.types, types)) return known.exe;
     }
-    const exe = sceneBakerExe(b, dep.module("gk_asset_bake"), dep.path("tools/asset-bake/scene_main.zig"), types, .ReleaseSafe);
+    const exe = sceneBakerExe(b, dep.module("gk_asset_bake"), dep.path("tools/asset-bake/scene_main.zig"), types, tool_optimize);
     scene_bakers.append(b.allocator, .{ .dep = dep, .types = types, .exe = exe }) catch @panic("OOM");
     return exe;
 }

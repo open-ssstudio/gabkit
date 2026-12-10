@@ -74,6 +74,10 @@ pub const Name = enum {
     recording_info,
     begin_rename,
     palette,
+    open_scene,
+    set_field,
+    clear_field,
+    document,
 };
 
 pub const Ref = struct { ref: ?[]const u8 = null };
@@ -110,6 +114,10 @@ const Assets = struct { root: ?[]const u8 = null, filter: ?[]const u8 = null, of
 const History = struct { script: bool = false, path: ?[]const u8 = null, offset: usize = 0, limit: ?usize = null };
 const Reserve = struct { next_id: model.Id };
 const ScreenPos = struct { ref: []const u8 };
+const document = @import("document.zig");
+const OpenScene = struct { path: []const u8, root: ?[]const u8 = null };
+const SetField = struct { ref: ?[]const u8 = null, field: []const u8, value: []const u8 };
+const ClearField = struct { ref: ?[]const u8 = null, field: []const u8 };
 const journal = @import("journal.zig");
 const RecordingInfo = journal.RecordingInfo;
 const Empty = struct {};
@@ -141,6 +149,10 @@ fn arguments(comptime name: Name) type {
         .turntable => seeing.Turntable,
         .reserve_ids => Reserve,
         .recording_info => RecordingInfo,
+        .open_scene => OpenScene,
+        .set_field => SetField,
+        .clear_field => ClearField,
+        .document => Empty,
         .undo, .redo, .pause_clip, .toggle_clip, .return_to_scene, .reload, .camera, .diagnostics, .selection, .handles, .begin_rename, .palette => Empty,
     };
 }
@@ -365,6 +377,26 @@ fn makeSchema(comptime name: Name) Agent.Spec {
         ),
         .begin_rename => spec("Open the rename field for the selected object in the GUI.", &.{}, "{}"),
         .palette => spec("Open the GUI command palette.", &.{}, "{}"),
+        .open_scene => spec("Open a *.scene.zon: its objects replace the scene, its own objects' transforms and component fields become editable, and every edit is written to the file and baked.", &.{
+            arg("path", "string", "The scene file"),
+            arg("root", "string", "Its asset root; default the --root directory that holds it"),
+        },
+            \\{"path":"assets/landmarks/beacon_gate.scene.zon"}
+        ),
+        .set_field => spec("Set a field of an object of the open scene file, as ZON text; a component it lacks is added.", &.{
+            ref,
+            arg("field", "string", "active, exported, or component.field such as light.range; a bare component name sets the whole component"),
+            arg("value", "string", "The value as ZON: 8.2, .{ 255, 90, 24 }, .point, true"),
+        },
+            \\{"ref":"Brazier1/Glow","field":"light.range","value":"8.2"}
+        ),
+        .clear_field => spec("Remove a field of an object of the open scene file so it takes its default; a bare component name removes the component.", &.{
+            ref,
+            arg("field", "string", "active, exported, or component.field such as light.range"),
+        },
+            \\{"ref":"Glow","field":"light.range"}
+        ),
+        .document => spec("Read the open scene file: its objects, which are editable, their components, the undo depth and the bake's diagnostics.", &.{}, "{}"),
     };
 }
 
@@ -452,9 +484,15 @@ pub fn help(name: ?[]const u8, out: *Writer) !void {
 
 fn recorded(name: Name) bool {
     return switch (name) {
-        .recording_info, .scene, .object, .asset, .assets, .camera, .screen_pos, .diagnostics, .history, .shot, .turntable, .selection, .handles, .begin_rename, .palette, .bake, .open_root => false,
+        .recording_info, .scene, .object, .asset, .assets, .camera, .screen_pos, .diagnostics, .history, .shot, .turntable, .selection, .handles, .begin_rename, .palette, .bake, .open_root, .document => false,
         else => true,
     };
+}
+
+/// The open scene file, for an editor that can open one.
+fn sceneFile(w: anytype) ?*document.Document {
+    if (!@hasField(@TypeOf(w.*), "doc")) return null;
+    return if (w.doc) |*d| d else null;
 }
 
 fn execute(w: anytype, name: Name, input: []const u8, out: *Writer) anyerror!void {
@@ -491,6 +529,10 @@ fn executeCommand(w: anytype, comptime name: Name, input: []const u8, out: *Writ
         } else w.journal.discard(call);
     };
     if (T == Empty) _ = try parse(T, scratch, args);
+    if (sceneFile(w) != null) switch (name) {
+        .place_asset, .rename, .duplicate, .delete, .reparent, .begin_rename => return CommandError.NotInSceneFile,
+        else => {},
+    };
     switch (name) {
         .select_path => {
             const v = try textArgs(T, "ref", scratch, args);
@@ -530,8 +572,13 @@ fn executeCommand(w: anytype, comptime name: Name, input: []const u8, out: *Writ
             const updated = t.apply(obj.transform);
             if (!model.Model.validTransform(updated)) return CommandError.InvalidTransform;
             const hint = if (t.rotation) |degrees| degrees else if (t.quaternion != null) null else obj.rotation_hint;
-            try w.model.setTransform(obj.id, updated, hint);
-            try w.inspector();
+            if (sceneFile(w)) |d| {
+                try d.setTransform(obj.id - 1, updated, hint);
+                try w.loadDocument();
+            } else {
+                try w.model.setTransform(obj.id, updated, hint);
+                try w.inspector();
+            }
         },
         .rename => {
             const v = try parse(T, scratch, args);
@@ -585,6 +632,10 @@ fn executeCommand(w: anytype, comptime name: Name, input: []const u8, out: *Writ
         .return_to_scene => try w.select(w.model.selection),
         .reload => {
             w.catalog.reload();
+            if (sceneFile(w)) |d| {
+                try d.reload();
+                try w.loadDocument();
+            }
             if (w.asset_choice) |i| try w.preview(i);
         },
         .open_root => {
@@ -689,6 +740,18 @@ fn executeCommand(w: anytype, comptime name: Name, input: []const u8, out: *Writ
         },
         .begin_rename => try w.panels.rename(w.selected() orelse return CommandError.NoSelection),
         .palette => try w.openPalette(),
+        .open_scene => {
+            const v = try pathArgs(T, scratch, args);
+            try w.openScene(v.path, v.root);
+        },
+        .set_field, .clear_field => {
+            const v = try parse(T, scratch, args);
+            const d = sceneFile(w) orelse return CommandError.NoSceneFile;
+            const id = try selected(w, v.ref);
+            if (name == .set_field) try d.setField(id - 1, v.field, v.value) else try d.clearField(id - 1, v.field);
+            try w.loadDocument();
+        },
+        .document => return queries.document(sceneFile(w) orelse return CommandError.NoSceneFile, out),
     }
     succeeded = true;
     try std.json.Stringify.value(.{ .selection = w.model.selection }, .{}, out);

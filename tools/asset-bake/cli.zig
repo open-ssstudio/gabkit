@@ -5,6 +5,7 @@
 //! gk-asset-bake SOURCE OUT [--check] [--verbose] [--cache DIR] [--ui-bake EXE] [--glyph-bake EXE] [--seal-key FILE] [--pack NAME]...
 //! gk-asset-bake scene validate SOURCE [SCENE...]
 //! gk-asset-bake scene inspect PACK SCENE
+//! gk-asset-bake scene outline SOURCE SCENE
 //! ```
 
 const std = @import("std");
@@ -18,6 +19,7 @@ const usage =
     \\Usage: gk-asset-bake SOURCE OUT [--check] [--verbose] [--cache DIR] [--ui-bake EXE] [--glyph-bake EXE] [--seal-key FILE] [--pack NAME]...
     \\       gk-asset-bake scene validate SOURCE [SCENE...]
     \\       gk-asset-bake scene inspect PACK SCENE
+    \\       gk-asset-bake scene outline SOURCE SCENE
     \\
     \\SOURCE is the asset root. OUT receives <pack>.gkpack per pack, assets.zig (typed ids), gen/*.zig and
     \\asset-bake.outputs. Only assets whose inputs, settings or baker changed are baked again.
@@ -32,6 +34,8 @@ const usage =
     \\scene validate  check scenes (every *.scene.zon of SOURCE when none is named) and print the diagnostics as JSON;
     \\                exit 1 when there is an error
     \\scene inspect   print a baked scene's objects and components as JSON (SCENE is its path in the asset root)
+    \\scene outline   bake one scene in memory and print its diagnostics, objects (with names and the file each came
+    \\                from) and components as JSON, for the scene editor; exit 1 when there is an error
     \\
 ;
 
@@ -54,6 +58,12 @@ pub fn main(init: std.process.Init, linked: Linked) !void {
         const sub = if (args.len >= 3) args[2] else "";
         if (std.mem.eql(u8, sub, "validate") and args.len >= 4) {
             const ok = try scene_bake.validate(gpa, io, linked.scenes, args[3], args[4..], &out.interface);
+            try out.interface.flush();
+            if (!ok) std.process.exit(1);
+            return;
+        }
+        if (std.mem.eql(u8, sub, "outline") and args.len == 5) {
+            const ok = try scene_bake.outline(gpa, io, linked.scenes, args[3], args[4], &out.interface);
             try out.interface.flush();
             if (!ok) std.process.exit(1);
             return;

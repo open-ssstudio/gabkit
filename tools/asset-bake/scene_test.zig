@@ -424,3 +424,28 @@ test "validate and inspect" {
     try testing.expectEqual(@as(usize, 6), json.value.object.get("objects").?.array.items.len);
     try testing.expectEqual(@as(usize, 2), json.value.object.get("components").?.object.get("light").?.array.items.len);
 }
+
+test "outline: names, paths and origins of the flattened objects, or the diagnostics" {
+    const p = try Project.init();
+    defer p.deinit();
+    try p.write("levels/gate.scene.zon", gate);
+    try p.write("levels/bad.scene.zon", ".{ .root = .{ .name = \"A\", .colour = 1 } }");
+    var out: Io.Writer.Allocating = .init(p.arena.allocator());
+    try testing.expect(try scene_bake.outline(testing.allocator, testing.io, &def, p.path("src"), "levels/gate.scene.zon", &out.writer));
+    const json = try std.json.parseFromSlice(std.json.Value, p.arena.allocator(), out.written(), .{});
+    const objects = json.value.object.get("objects").?.array.items;
+    try testing.expectEqual(@as(usize, 6), objects.len);
+    const glow = objects[2].object;
+    try testing.expectEqualStrings("Glow", glow.get("name").?.string);
+    try testing.expectEqualStrings("Brazier1/Glow", glow.get("path").?.string);
+    try testing.expectEqualStrings("props/brazier.scene.zon", glow.get("origin").?.string);
+    try testing.expectEqualStrings("Gate", objects[0].object.get("name").?.string);
+    try testing.expectEqualStrings("levels/gate.scene.zon", objects[5].object.get("origin").?.string);
+    try testing.expectEqual(@as(usize, 2), json.value.object.get("components").?.object.get("light").?.array.items.len);
+
+    out.clearRetainingCapacity();
+    try testing.expect(!try scene_bake.outline(testing.allocator, testing.io, &def, p.path("src"), "levels/bad.scene.zon", &out.writer));
+    const bad = try std.json.parseFromSlice(std.json.Value, p.arena.allocator(), out.written(), .{});
+    try testing.expect(bad.value.object.get("objects") == null);
+    try testing.expectEqual(@as(i64, 1), bad.value.object.get("errors").?.integer);
+}

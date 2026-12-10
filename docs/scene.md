@@ -9,9 +9,10 @@ headless: no text parsing, and no allocation after `Scene.parse`, which allocate
 Scenes are for content with a hierarchy, reuse or a spatial editor: set pieces, props with lights, levels. A flat list
 (a formation, a grid of rows) stays a config table.
 
-What 0.3.0 has: the source format, the bake with its checks and the read API below. Spawning a scene into World rows
-(`instantiate`), drawing its built-in components on the host, hot-reload diffs and saving from the scene editor
-(`docs/scene-edit.md`) come in the next wave.
+What 0.3.0 has: the source format, the bake with its checks, the read API, spawning into the game's rows
+(`instantiate`), drawing the built-in components on the host (`host.scene.Draw`), hot reload with a diff by key, and
+opening and saving scene files in the scene editor ([scene-edit.md](scene-edit.md#scene-files)). Instances are shown
+there but not editable: prefab mode is 0.4.0.
 
 ## Source format (`*.scene.zon`)
 
@@ -145,7 +146,7 @@ in the prefab, or on the instance's own line for the root.
 |---|---|---|
 | `mesh` | `gk_scene.Mesh` | `asset` (mesh, required), `metallic`, `roughness` (optional material overrides), `cast_shadow` (true), `occluder` |
 | `sprite` | `gk_scene.Sprite` | `asset` (texture or sprite set, required), `frame`, `size` (world units), `pivot` (0.5, 0), `tint`, `billboard` |
-| `light` | `gk_scene.Light` | `kind` (`point`, `spot`), `color`, `intensity` (1), `range` (10), `inner_angle`, `outer_angle` (degrees), `shadow` |
+| `light` | `gk_scene.Light` | `kind` (`point`, `spot`), `color`, `intensity` (1), `range` (10), `inner_angle`, `outer_angle` (half angles, degrees), `shadow`; `color` is sRGB |
 | `particles` | `gk_scene.Particles` | `effect` (particles asset, required), `play` (true) |
 
 `gk_scene.builtin` is the set of them, for `Scene.components`.
@@ -229,6 +230,14 @@ gk-asset-bake scene inspect zig-out/assets/main.gkpack landmarks/beacon_gate.sce
 the scene's objects (index, parent, key, transform, flags, origin) and its component rows. The name `gk-scene` is the
 scene editor's own CLI, so these live under the baker.
 
+```sh
+gk-asset-bake scene outline assets landmarks/beacon_gate.scene.zon
+```
+
+`outline` bakes one scene in memory and prints what an editor shows: the diagnostics, then every object of the expanded
+scene (index, parent, name, path, key, transform, flags and `origin`, the file it came from) and the component rows. The
+scene editor reads it to open a file.
+
 ## The bake
 
 The kind is `scene`, asset kind 18 in packs. A scene's sidecar takes `.pack`, `.name` and `.seal` like any asset; it
@@ -292,3 +301,102 @@ const i = scene.find(gk_scene.keyOf("Keep1/Glow")); // ?u32
 
 Keys are xxHash3-64 of the object's name path below the root, so they survive reordering and unrelated edits. A renamed
 object is a new object to a save.
+
+## Spawning (`instantiate`)
+
+The game's rows come from a `Spawner`: a struct with one function per component it wants, named after the component.
+
+```zig
+const Spawner = struct {
+    pub fn prop(w: *World, at: gk_scene.Placed, p: scene_types.Prop) !void {
+        try w.props.add(.{ .pos = at.world.transformPoint(.zero), .fire = p.fire, .origin = at.origin });
+    }
+    pub fn light(w: *World, at: gk_scene.Placed, l: gk_scene.Light) !void { ... }
+};
+
+try gk_scene.instantiate(scene, scene_types.components, Spawner, &world, .{
+    .scene_id = ids.Scene.beacon_gate.id(),
+    .root = .{ .translation = spot },
+    .transforms = transforms, // scene.len() matrices, filled first
+});
+```
+
+`instantiate` fills `transforms` with the world matrices, then walks the objects in pre-order and calls the Spawner once
+per component row, in the order the Spawner declares its functions. A function's name must be a component of the set or
+a built-in one (a compile error otherwise). The first error a function returns stops the walk. It allocates nothing.
+
+`Placed` carries the object's index, parent, key, world matrix, `active` flag and `origin`: `(scene id, key)`, the pair a
+row keeps so that a save or a hot reload can find its object again. A switched-off object, and everything below it, is
+still spawned, with `active = false`: the game decides what that means.
+
+## Hot reload
+
+A scene is a blob asset, so the host's asset reload watches it like any other (`Reload.watchBlob(gk_scene.Scene, id,
+.scene)`; `Scene.load` is the hook it calls). The slot then holds the new scene. The old view stays readable until the
+next reload, so the game diffs in `Options.on_reload`, when `report.changes` lists the scene's id, and keeps the new
+view for the next time:
+
+```zig
+fn onReload(userdata: ?*anyopaque, report: *const host.asset_reload.Report) void {
+    const g: *Game = @ptrCast(@alignCast(userdata.?));
+    for (report.changes) |c| if (c.id == ids.Scene.beacon_gate.id()) {
+        const changes = gk_scene.diff(g.spawned, g.slot.*, scene_types.components, &g.change_buf) catch unreachable;
+        g.patch(changes);
+        g.spawned = g.slot.*;
+    };
+}
+```
+
+`gk_scene.diff(old, new, set, out)` lists what changed by key, in ascending key order:
+
+| `Change` | Meaning |
+|---|---|
+| `old == null` | Added |
+| `new == null` | Removed |
+| `moved` | The local transform changed, on the object or on an ancestor |
+| `changed` | A component row holds another value, or a component was added or removed |
+| `switched` | `active` changed, on the object or on an ancestor |
+
+`set` is the game's component set. Object references in its components are compared by their target's key, so an
+added object that shifts indices changes nothing, and a reference that now points at another object is `changed` even
+when the index is the same. References in components outside `set` are compared by index. The descendants of a moved or
+switched object are listed with the same flag, since their world transform or effective `active` may differ.
+`out.len >= old.len() + new.len()` is always enough.
+
+After a reload, run `worldTransforms` again on the new scene before placing or drawing: the old matrices belong to the
+old scene's indices. Then the game picks one of two patterns:
+
+- **Respawn.** Despawn every row whose `origin.scene` is the scene and `instantiate` it again. Simplest, and right for
+  content without run-time state (props, lights, decoration).
+- **Patch.** Walk the diff: despawn the rows of removed keys, spawn added ones, re-place rows whose key is `moved` or
+  `switched`, and respawn only the `changed` ones. Rows with state (health, timers) keep it.
+
+`host.scene.Draw` needs neither: it re-resolves its assets on the first `append` after the content hash changed.
+
+## Drawing a scene (`host.scene.Draw`)
+
+`host.scene.Draw` turns the built-in components into rows for the existing renderers:
+
+```zig
+var draw = try host.scene.Draw.init(gpa, scene, .{ .ctx = &meshes, .mesh = Meshes.resolve }, &missing);
+defer draw.deinit();
+
+// Each frame, into caller buffers (`.initBuffer`), allocating nothing:
+out.clear();
+try draw.append(scene, transforms, &out);
+// out.instances -> Scene3d.instances, out.lights -> Scene3d.lights, out.billboards -> Scene3d.billboards
+```
+
+| Component | Row |
+|---|---|
+| `mesh` | `gpu.Instance3d` at the object's world matrix, with the material overrides; `cast_shadow = false` casts nothing |
+| `light` | `gpu.Light3d` at the object's position, shining along its forward axis (-Z); the colour bytes are sRGB, as a colour picker gives them, decoded to linear; the angles are half angles in degrees |
+| `sprite` with `billboard` | `gpu.Billboard3d` card, its size times the object's world scale |
+| `sprite` | `host.scene.Sprite`, a flat sprite with its world matrix, for the game's 2D layer |
+| `particles` | `host.scene.Emitter`: the game plays the effect in its `particles.System` and moves it to `position` |
+
+The `Resolver` maps asset ids to what the game loaded (a drawer mesh, a texture region, an effect handle). `init` fails
+with `error.MissingAsset` and names the id and component when one resolves to nothing. After a reload, `append` resolves
+again; a failure draws nothing and `append` returns that error again until the scene changes. Pass `append` the
+transforms of the scene it is given. Objects that are switched off, or below one, draw nothing. `zig build scene-demo` (host) draws resss04's landmarks fixture this way.
+

@@ -483,3 +483,56 @@ pub fn diagnostics(w: anytype, out: *Io.Writer) !void {
     try field(&json, "count", w.catalog.diagnostics.items.len);
     try json.endObject();
 }
+
+/// The open scene file: path, undo depth, the bake's diagnostics and every object with its components. Object `id` is the
+/// editor's `#id` (index + 1); `editable` is false for what an instance or a variant's base brings in.
+pub fn document(d: *const @import("document.zig").Document, out: *std.Io.Writer) !void {
+    var json: Json = .{ .writer = out };
+    try json.beginObject();
+    try json.objectField("path");
+    try json.write(d.path);
+    try json.objectField("root");
+    try json.write(d.root);
+    try json.objectField("undo");
+    try json.write(d.cursor);
+    try json.objectField("redo");
+    try json.write(d.history.items.len - d.cursor);
+    try json.objectField("diagnostics");
+    try json.write(d.diagnostics.items);
+    try json.objectField("objects");
+    try json.beginArray();
+    for (d.objects(), 0..) |o, i| {
+        try json.beginObject();
+        try json.objectField("id");
+        try json.write(i + 1);
+        try json.objectField("name");
+        try json.write(o.name);
+        try json.objectField("path");
+        try json.write(o.path);
+        try json.objectField("parent");
+        try json.write(if (o.parent) |p| p + 1 else null);
+        try json.objectField("origin");
+        try json.write(o.origin);
+        try json.objectField("editable");
+        try json.write(o.source != null);
+        try json.objectField("instance");
+        try json.write(o.instance);
+        try json.objectField("active");
+        try json.write(o.active);
+        try json.objectField("exported");
+        try json.write(o.exported);
+        try json.objectField("position");
+        try json.write([3]f32{ o.local.translation.x, o.local.translation.y, o.local.translation.z });
+        try json.objectField("rotation");
+        try json.write(o.euler);
+        try json.objectField("scale");
+        try json.write([3]f32{ o.local.scale.x, o.local.scale.y, o.local.scale.z });
+        try json.objectField("components");
+        try json.beginWriteRaw();
+        try d.writeComponents(@intCast(i), out);
+        json.endWriteRaw();
+        try json.endObject();
+    }
+    try json.endArray();
+    try json.endObject();
+}
