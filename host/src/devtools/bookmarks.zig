@@ -104,6 +104,10 @@ pub const Moment = struct { tick: ?u64 = null, offset: ?u64 = null };
 /// position names a moment exactly.
 pub const Saved = struct { tick: u64, offset: u64 };
 
+/// What opening a file did: the tick the game is at, and, when the file loaded but the replay to its saved moment did not
+/// finish (a tick hook failed, say), why. The World is then the file's up to where the replay stopped.
+pub const Opened = struct { tick: u64, warning: ?[]const u8 = null };
+
 pub fn writeSidecar(buf: []u8, tick: u64, offset: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "{{\"tick\":{d},\"offset\":{d}}}\n", .{ tick, offset });
 }

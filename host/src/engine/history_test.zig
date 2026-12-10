@@ -1100,7 +1100,7 @@ test "engine headless: a bookmark opens in place at the moment it was saved, and
     other.core.game_build = 0;
 
     const landed = try Ops.loadFile(other, file, saved_pos);
-    try testing.expectEqual(saved_at, landed);
+    try testing.expectEqual(saved_at, landed.tick);
     try testing.expectEqual(moment, other.hash());
     try testing.expect(other.hist.in_history);
     try testing.expectEqual(@as(u64, 70), other.hist.head_tick);
@@ -1109,7 +1109,7 @@ test "engine headless: a bookmark opens in place at the moment it was saved, and
     try testing.expect(!r.diverged);
     try testing.expectEqual(head, other.hash());
     // Without a position the jump lands at the head, live and paused.
-    try testing.expectEqual(@as(u64, 70), try Ops.loadFile(other, file, null));
+    try testing.expectEqual(@as(u64, 70), (try Ops.loadFile(other, file, null)).tick);
     try testing.expectEqual(head, other.hash());
     try testing.expect(!other.hist.in_history);
 
@@ -1121,9 +1121,21 @@ test "engine headless: a bookmark opens in place at the moment it was saved, and
     defer gpa.free(live_bytes);
     try temp.dir.writeFile(testing.io, .{ .sub_path = "live.gkimg", .data = live_bytes });
     const live_file = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/live.gkimg", .{temp.sub_path});
-    try testing.expectEqual(@as(u64, 75), try Ops.loadFile(other, live_file, live_pos));
+    const opened_live = try Ops.loadFile(other, live_file, live_pos);
+    try testing.expectEqual(@as(u64, 75), opened_live.tick);
+    try testing.expect(opened_live.warning == null);
     try testing.expectEqual(live_hash, other.hash());
     try testing.expect(!other.hist.in_history);
+
+    // The changed game fails a tick during the replay: the file is loaded all the same, and the reason comes back.
+    other.app.pause_on_error = true;
+    Hist.fail_at = 73; // the newest image is at tick 70, so the replay to tick 75 crosses it
+    defer Hist.fail_at = null;
+    const stopped = try Ops.loadFile(other, live_file, live_pos);
+    try testing.expect(stopped.warning != null);
+    try testing.expectEqual(@as(u64, 72), stopped.tick);
+    try testing.expectEqual(@as(u64, 75), other.hist.head_tick);
+    try testing.expect(other.hist.in_history);
 }
 
 const Other = struct {

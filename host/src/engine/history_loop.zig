@@ -807,7 +807,10 @@ pub fn Ops(comptime Loop: type) type {
             try gk_world.memory.startLike(gpa, scratch, self.core.world);
             _ = try gk_world.snapshot.restoreWith(gpa, image, scratch, &report, .{});
             const app = info.state("gk.app").?;
-            var next: @TypeOf(h.*) = .{};
+            // On the heap: a History is far too big for a small thread stack (Android's is 1 MiB).
+            const next = try gpa.create(@TypeOf(h.*));
+            defer gpa.destroy(next);
+            next.* = .{};
             const max_bytes = history.History(World).slotBytes(scratch) * h.slots.len;
             try next.start(gpa, scratch, std.mem.readInt(u64, app[0..8], .little), std.mem.readInt(u64, app[8..16], .little), self.core.hz, h.seconds, max_bytes, h.log.buf.len);
             errdefer next.deinit();
@@ -816,7 +819,9 @@ pub fn Ops(comptime Loop: type) type {
             if (self.app.failure != null) self.app.resumeRun();
             stopAudio(self);
             h.deinit();
-            h.* = next;
+            // The new history's storage now belongs to `h`; a byte copy moves it without a second copy on the stack.
+            @memcpy(std.mem.asBytes(h), std.mem.asBytes(next));
+            next.* = .{};
             load(self, image, &report);
             return self.core.tick_count;
         }
@@ -825,8 +830,11 @@ pub fn Ops(comptime Loop: type) type {
         /// mark's manifest records it; the head when null). The position is the one `hookSave` returned, which a tick number is
         /// not: a tick is a record followed by its frame, event and edit records, and the moment is after some of them. Saved in
         /// history the game comes back in history, paused at the cursor (Play branches). Saved live, or with no position, the replay
-        /// reaches the head: the run is live, the game's `restored` hook has run, and the game is paused. Returns the tick.
-        pub fn loadFile(self: *Loop, file: []const u8, offset: ?u64) anyerror!u64 {
+        /// reaches the head: the run is live, the game's `restored` hook has run, and the game is paused. A file that is refused
+        /// (`loadImage`'s errors) changes nothing. Once it loaded, nothing is an error: a replay that stops early (a tick hook of
+        /// a changed game fails, a record is damaged) leaves the game at the file's World as far as it got, and the reason is
+        /// `Opened.warning`.
+        pub fn loadFile(self: *Loop, file: []const u8, offset: ?u64) anyerror!bookmarks.Opened {
             const gpa = self.app.gpa;
             const io = std.Io.Threaded.global_single_threaded.io();
             const bytes = try std.Io.Dir.cwd().readFileAlloc(io, file, gpa, .limited(1 << 30));
@@ -834,19 +842,20 @@ pub fn Ops(comptime Loop: type) type {
             _ = try loadImage(self, bytes);
             const h = &self.hist;
             // A plain World image, or a history that did not carry, is already where the file says.
-            if (!h.in_history) return self.core.tick_count;
+            if (!h.in_history) return .{ .tick = self.core.tick_count };
             const at = @min(offset orelse h.log.end, h.log.end);
-            const i = h.imageAtOrBeforePos(at) orelse return error.OutOfWindow;
-            const s = h.slot(i);
-            try put(self, s);
-            h.cursor = s.pos;
-            h.cursor_tick = s.tick;
-            _ = replay(self, .{ .pos = at }, false, false) catch |err| {
-                log(self, "history: replaying the bookmark failed ({s})", .{@errorName(err)});
-                return error.Held;
-            };
+            var warning: ?[]const u8 = null;
+            if (h.imageAtOrBeforePos(at)) |i| {
+                const s = h.slot(i);
+                if (put(self, s)) {
+                    h.cursor = s.pos;
+                    h.cursor_tick = s.tick;
+                    if (replay(self, .{ .pos = at }, false, false)) |r| warning = r.stopped else |err| warning = @errorName(err);
+                } else |err| warning = @errorName(err);
+            } else warning = "no image at or before the saved position";
             pause(self);
-            return self.core.tick_count;
+            if (warning) |why| log(self, "history: the bookmark loaded, but the replay to its saved moment stopped at tick {d}: {s}", .{ self.core.tick_count, why });
+            return .{ .tick = self.core.tick_count, .warning = warning };
         }
 
         /// Takes the `gk.history` entry of the image the run was restored from (a live restart or a repro file), with
@@ -1036,7 +1045,7 @@ pub fn Ops(comptime Loop: type) type {
         }
 
         /// A bookmark's jump (`loadFile`).
-        fn hookLoad(userdata: *anyopaque, file: []const u8, offset: ?u64) anyerror!u64 {
+        fn hookLoad(userdata: *anyopaque, file: []const u8, offset: ?u64) anyerror!bookmarks.Opened {
             return loadFile(loopOf(userdata), file, offset);
         }
 

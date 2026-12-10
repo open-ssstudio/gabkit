@@ -265,9 +265,14 @@ fn bookmarkAction(ctx: ?*anyopaque, raw: []const u8, writer: *std.Io.Writer) !vo
             try writer.print(",\"tick\":{d}}}", .{tick});
         },
         .jump => {
-            const tick = dev.bookmarkJump(parsed.name) catch |err| return Agent.writeFailure(writer, "rejected", Dev.bookmarkMessage(&text, err, parsed.name), "gk-ctl bookmark list says which files load.");
+            const opened = dev.bookmarkJump(parsed.name) catch |err| return Agent.writeFailure(writer, "rejected", Dev.bookmarkMessage(&text, err, parsed.name), "gk-ctl bookmark list says which files load.");
             const h = dev.history.?;
-            try writer.print("{{\"ok\":true,\"tick\":{d},\"in_history\":{}}}", .{ tick, h.in_history(h.userdata) });
+            try writer.print("{{\"ok\":true,\"tick\":{d},\"in_history\":{}", .{ opened.tick, h.in_history(h.userdata) });
+            if (opened.warning) |why| {
+                try writer.writeAll(",\"warning\":");
+                try std.json.Stringify.value(why, .{}, writer);
+            }
+            try writer.writeByte('}');
         },
         .delete => {
             dev.bookmarkDelete(parsed.name) catch |err| return Agent.writeFailure(writer, "rejected", Dev.bookmarkMessage(&text, err, parsed.name), "gk-ctl bookmark list shows the names.");

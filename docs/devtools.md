@@ -422,7 +422,10 @@ game, and each row says what it found:
 | A layout signature longer than the part of the file the window reads (256 KiB) | "not checked: opening decides" | opens, or is refused at once with the layout sentence |
 | A history inside that is damaged, or longer than this run's log ring | nothing: the header is fine | refused with a sentence, nothing changes |
 
-The checks run before the World is touched, so a refused jump leaves the run exactly as it was. The layout check is the
+The checks run before the World is touched, so a refused jump leaves the run exactly as it was. Once a file is accepted it is
+opened, and a replay that then stops early is not an error: after a code edit the game's tick hook may fail inside the recorded
+run. The window, the log and `gk-ctl` report a warning with the reason ("opened at tick N, but the replay to its saved moment
+stopped: ..."), and the game is at the file's World as far as the replay got, paused in history. The layout check is the
 type signature the image carries, not a build number, so a rebuild that did not touch the World's types still opens its
 old bookmarks.
 

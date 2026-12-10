@@ -527,9 +527,10 @@ pub const Dev = if (enabled) struct {
         save: ?*const fn (*anyopaque, file: []const u8) anyerror!Saved = null,
         /// Whether the first bytes of a repro file belong to this game (bookmarks). Null when the engine cannot tell.
         inspect: ?*const fn (*anyopaque, prefix: []const u8) bookmarks.Compat = null,
-        /// Opens a repro file in the running game and replays it to the log position `offset` (the head when null); returns the
-        /// tick the game is at. Nothing changes when it fails. Null when the engine offers no such load.
-        load: ?*const fn (*anyopaque, file: []const u8, offset: ?u64) anyerror!u64 = null,
+        /// Opens a repro file in the running game and replays it to the log position `offset` (the head when null). Nothing changes
+        /// when the file is refused. Once it loaded the result says where the game is, with a warning when the replay stopped early.
+        /// Null when the engine offers no such load.
+        load: ?*const fn (*anyopaque, file: []const u8, offset: ?u64) anyerror!bookmarks.Opened = null,
         /// The World's bytes: a tunable pointing in here is game state.
         world: []const u8,
         /// The run is in history: World tunables wait until Play branches.
@@ -984,9 +985,11 @@ pub const Dev = if (enabled) struct {
     /// Opens a bookmark or a play-test mark's state in the running game: the World, tick and seed become the file's and the
     /// history starts again from it, at the moment it was saved. Saved in history, the game is paused in history there (Play
     /// branches, like after Back); saved live, or from a file that records no position, it reaches the head and runs live,
-    /// with the game's `restored` hook run, then pauses. Returns the tick. Nothing changes on an error: `error.OtherLayout` for a
-    /// file written by another build's World, `error.NoHistory` when the history is off, `error.NotFound` for an unknown name.
-    pub fn bookmarkJump(dev: *Dev, name: []const u8) !u64 {
+    /// with the game's `restored` hook run, then pauses. Returns the tick, with a warning when the replay to the saved moment stopped
+    /// early (the file loaded, and the game is at the World the replay reached). Nothing changes when the file is refused:
+    /// `error.OtherLayout` for a file written by another build's World, `error.NoHistory` when the history is off,
+    /// `error.NotFound` for an unknown name.
+    pub fn bookmarkJump(dev: *Dev, name: []const u8) !bookmarks.Opened {
         return dev.bookmarkOpen(try dev.bookmarkTarget(name, null));
     }
 
@@ -997,7 +1000,7 @@ pub const Dev = if (enabled) struct {
         return (if (kind) |k| state.findKind(k, name) else state.find(name)) orelse error.NotFound;
     }
 
-    fn bookmarkOpen(dev: *Dev, entry: *const bookmarks.Entry) !u64 {
+    fn bookmarkOpen(dev: *Dev, entry: *const bookmarks.Entry) !bookmarks.Opened {
         const h = dev.history orelse return error.NoHistory;
         const load_fn = h.load orelse return error.NoHistory;
         switch (entry.compat) {
@@ -1043,7 +1046,7 @@ pub const Dev = if (enabled) struct {
         var line: [256]u8 = undefined;
         var auto: [40]u8 = undefined;
         const state = dev.bookmarkState() catch return;
-        const result: anyerror!u64 = switch (action) {
+        const result: anyerror!bookmarks.Opened = switch (action) {
             .save => blk: {
                 const chosen = if (name.len != 0) name else dev.bookmarkAutoName(&auto) catch |err| break :blk err;
                 const tick = dev.bookmarkSave(chosen) catch |err| break :blk err;
@@ -1063,7 +1066,14 @@ pub const Dev = if (enabled) struct {
                 return;
             },
         };
-        if (result) |tick| {
+        if (result) |opened| {
+            const tick = opened.tick;
+            if (opened.warning) |why| {
+                const text = std.fmt.bufPrint(&line, "bookmark {s} opened at tick {d}, but the replay to its saved moment stopped: {s}", .{ name, tick, why }) catch "bookmark opened, but the replay stopped";
+                dev.logAs(.warn, .cmd, text);
+                state.setStatus("{s}", .{text});
+                return;
+            }
             // A state saved in history comes back in history; one saved live is at the head of its run, live.
             const h = dev.history.?;
             if (h.in_history(h.userdata)) {
@@ -1234,7 +1244,7 @@ pub const Disabled = struct {
     pub inline fn bookmarkSave(_: *@This(), _: []const u8) !u64 {
         return 0;
     }
-    pub inline fn bookmarkJump(_: *@This(), _: []const u8) !u64 {
+    pub inline fn bookmarkJump(_: *@This(), _: []const u8) !bookmarks.Opened {
         return 0;
     }
     pub inline fn bookmarkDelete(_: *@This(), _: []const u8) !void {}
@@ -1364,6 +1374,7 @@ const BookmarkHistory = struct {
     last_len: usize = 0,
     last_offset: ?u64 = null,
     cursor: u64 = 40,
+    warning: ?[]const u8 = null,
 
     fn save(u: *anyopaque, file: []const u8) anyerror!bookmarks.Saved {
         const h: *@This() = @ptrCast(@alignCast(u));
@@ -1379,13 +1390,13 @@ const BookmarkHistory = struct {
             else => .ok,
         };
     }
-    fn load(u: *anyopaque, file: []const u8, offset: ?u64) anyerror!u64 {
+    fn load(u: *anyopaque, file: []const u8, offset: ?u64) anyerror!bookmarks.Opened {
         const h: *@This() = @ptrCast(@alignCast(u));
         h.loaded += 1;
         @memcpy(h.last_file[0..file.len], file);
         h.last_len = file.len;
         h.last_offset = offset;
-        return if (offset) |o| o / 10 else 99;
+        return .{ .tick = if (offset) |o| o / 10 else 99, .warning = h.warning };
     }
     fn back(_: *anyopaque, _: bool) void {}
     fn live(_: *anyopaque) void {}
@@ -1450,7 +1461,7 @@ test "devtools bookmarks save, list, jump and delete, and say plainly when a fil
     try t.expectEqual(@as(?u64, 550), state.find(mark_name).?.offset);
 
     // A jump opens the file at the saved log position, through the engine.
-    try t.expectEqual(@as(u64, 40), try dev.bookmarkJump("before-boss"));
+    try t.expectEqual(@as(u64, 40), (try dev.bookmarkJump("before-boss")).tick);
     try t.expectEqual(@as(u32, 1), hist.loaded);
     try t.expectEqual(@as(?u64, 400), hist.last_offset);
     try t.expect(std.mem.endsWith(u8, hist.last_file[0..hist.last_len], "world/before-boss.gkimg"));
@@ -1465,6 +1476,13 @@ test "devtools bookmarks save, list, jump and delete, and say plainly when a fil
     // A mark opens at its own position.
     _ = try dev.bookmarkJump(mark_name);
     try t.expectEqual(@as(?u64, 550), hist.last_offset);
+    // A file that loaded but whose replay stopped early is an opened state with the reason, not an error.
+    hist.warning = "a tick hook failed; the failure is held";
+    try t.expectEqualStrings(hist.warning.?, (try dev.bookmarkJump("before-boss")).warning.?);
+    dev.bookmarkDo(.jump, "before-boss", null);
+    try t.expect(std.mem.indexOf(u8, dev.bookmark_state.?.status(), "stopped: a tick hook failed") != null);
+    try t.expectEqual(logs.Severity.warn, dev.commands.ring.newest(0).?.severity);
+    hist.warning = null;
 
     // The console says it in a sentence, with the way out.
     try dev.commands.submit("bookmark jump old");
@@ -1518,7 +1536,11 @@ test "devtools bookmarks gk-ctl's action lists, saves, jumps and refuses a file 
     try action.run(action.userdata, "", &out);
     try t.expect(std.mem.indexOf(u8, out.buffered(), "\"name\":\"old\",\"kind\":\"bookmark\",\"tick\":null,\"offset\":null,\"compat\":\"other_layout\",\"loadable\":false") != null);
     try t.expect(std.mem.indexOf(u8, out.buffered(), "\"name\":\"first\",\"kind\":\"bookmark\",\"tick\":40,\"offset\":400,\"compat\":\"ok\",\"loadable\":true") != null);
-    try t.expectEqual(@as(u32, 1), hist.loaded);
+    hist.warning = "a tick hook failed; the failure is held";
+    out.end = 0;
+    try action.run(action.userdata, "{\"op\":\"jump\",\"name\":\"first\"}", &out);
+    try t.expectEqualStrings("{\"ok\":true,\"tick\":40,\"in_history\":false,\"warning\":\"a tick hook failed; the failure is held\"}", out.buffered());
+    try t.expectEqual(@as(u32, 2), hist.loaded);
     agent_bridge.detach(&dev, &agent);
 }
 
