@@ -935,6 +935,15 @@ fn Baker(comptime game: anytype) type {
 
             var flat: std.ArrayList(Flat) = .empty;
             try flatten(&s, root, gk_scene.format.no_parent, "", &flat);
+            if (c.scene_outline) |o| {
+                const object_names = try s.a.alloc([]const u8, flat.items.len);
+                const paths = try s.a.alloc([]const u8, flat.items.len);
+                for (flat.items, object_names, paths) |f, *n, *p| {
+                    n.* = f.node.name;
+                    p.* = f.path;
+                }
+                o.* = .{ .names = object_names, .paths = paths };
+            }
 
             // Object references and asset ids, on each object's own copy of its values.
             var ids: std.ArrayList(u64) = .empty;
@@ -1112,10 +1121,7 @@ pub fn validate(gpa: Allocator, io: Io, def: *const SceneDef, source: []const u8
         defer root.close(io);
         const proj = try project.scan(a, io, root, &diags);
         for (scenes) |want| {
-            const found = for (proj.assets) |asset| {
-                if (std.mem.eql(u8, asset.path, want)) break asset.kind == .scene;
-            } else false;
-            if (!found) diags.err(want, "not a scene of this asset root", .{});
+            if (findScene(proj.assets, want) == null) diags.err(want, "not a scene of this asset root", .{});
         }
         for (proj.assets) |*asset| {
             if (asset.kind != .scene) continue;
@@ -1125,26 +1131,44 @@ pub fn validate(gpa: Allocator, io: Io, def: *const SceneDef, source: []const u8
                 } else false;
                 if (!listed) continue;
             }
-            var ctx: kinds.Context = .{
-                .a = a,
-                .gpa = gpa,
-                .io = io,
-                .root = root,
-                .root_path = source,
-                .tmp_dir = "",
-                .asset = asset,
-                .diags = &diags,
-                .ui_bake = null,
-                .tables = &.{},
-                .list = proj.assets,
-                .scenes = def,
-            };
-            _ = def.bake(&ctx) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.BakeFailed => {},
-            };
+            _ = try bakeOne(a, gpa, io, def, root, source, proj.assets, asset, &diags, null);
         }
     }
+    try writeDiags(&diags, out);
+    try out.writeAll("}\n");
+    return diags.errors == 0;
+}
+
+fn findScene(list: []const project.Asset, path: []const u8) ?*const project.Asset {
+    for (list) |*asset| if (asset.kind == .scene and std.mem.eql(u8, asset.path, path)) return asset;
+    return null;
+}
+
+/// Bakes one scene in memory; null after errors (they are in `diags`).
+fn bakeOne(a: Allocator, gpa: Allocator, io: Io, def: *const SceneDef, root: Io.Dir, source: []const u8, list: []const project.Asset, asset: *const project.Asset, diags: *Diags, names: ?*Outline) Allocator.Error!?cache.Object {
+    var ctx: kinds.Context = .{
+        .a = a,
+        .gpa = gpa,
+        .io = io,
+        .root = root,
+        .root_path = source,
+        .tmp_dir = "",
+        .asset = asset,
+        .diags = diags,
+        .ui_bake = null,
+        .tables = &.{},
+        .list = list,
+        .scenes = def,
+        .scene_outline = names,
+    };
+    return def.bake(&ctx) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.BakeFailed => null,
+    };
+}
+
+/// Writes `{"ok", "errors", "warnings", "diagnostics": [...]` without the closing brace.
+fn writeDiags(diags: *Diags, out: *Io.Writer) !void {
     diags.sort();
     try out.print("{{\"ok\":{},\"errors\":{d},\"warnings\":{d},\"diagnostics\":[", .{ diags.errors == 0, diags.errors, diags.warnings });
     for (diags.list.items, 0..) |d, i| {
@@ -1155,8 +1179,72 @@ pub fn validate(gpa: Allocator, io: Io, def: *const SceneDef, source: []const u8
             std.json.fmt(d.message, .{}),
         });
     }
-    try out.writeAll("]}\n");
-    return diags.errors == 0;
+    try out.writeAll("]");
+}
+
+/// The names of a scene's flattened objects, in pre-order: what `outline` adds to the blob's keys.
+pub const Outline = struct {
+    names: []const []const u8 = &.{},
+    /// Each object's name path below the root (`"Keep1/Glow"`; the root's is empty): the text its key hashes.
+    paths: []const []const u8 = &.{},
+};
+
+/// `gk-asset-bake scene outline SOURCE SCENE`: bakes one scene in memory, writing nothing, and prints the diagnostics and,
+/// when it bakes, its flattened objects with their names, paths, local transforms and the scene file each came from, and
+/// its component rows, as JSON. The scene editor shows a scene from this. True when there is no error.
+pub fn outline(gpa: Allocator, io: Io, def: *const SceneDef, source: []const u8, scene_path: []const u8, out: *Io.Writer) !bool {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var diags = Diags.init(a);
+    var names: Outline = .{};
+    var baked: ?cache.Object = null;
+    var list: []const project.Asset = &.{};
+    blk: {
+        var root = Io.Dir.cwd().openDir(io, source, .{ .iterate = true }) catch |e| {
+            diags.err(source, "cannot open the asset root: {s}", .{@errorName(e)});
+            break :blk;
+        };
+        defer root.close(io);
+        const proj = try project.scan(a, io, root, &diags);
+        list = proj.assets;
+        const asset = findScene(proj.assets, scene_path) orelse {
+            diags.err(scene_path, "not a scene of this asset root", .{});
+            break :blk;
+        };
+        baked = try bakeOne(a, gpa, io, def, root, source, proj.assets, asset, &diags, &names);
+    }
+    try writeDiags(&diags, out);
+    try out.print(",\"scene\":{f}", .{std.json.fmt(scene_path, .{})});
+    const obj = baked orelse {
+        try out.writeAll("}\n");
+        return false;
+    };
+    // The blob is arena memory at the arena's alignment; parse wants 8.
+    const bytes = try a.alignedAlloc(u8, .@"16", obj.entries[0].payload.len);
+    @memcpy(bytes, obj.entries[0].payload);
+    const scene = gk_scene.Scene.parse(bytes) catch unreachable;
+    try out.print(",\"structure_hash\":\"{x:0>16}\",\"objects\":[", .{scene.structureHash()});
+    for (0..scene.len()) |i| {
+        const o = scene.object(@intCast(i));
+        const t = o.local;
+        const origin = for (list) |asset| {
+            if (asset.id == o.origin) break asset.path;
+        } else "";
+        try out.print("{s}{{\"index\":{d},\"parent\":{?d},\"name\":{f},\"path\":{f},\"key\":\"{x:0>16}\",\"position\":[{d},{d},{d}],\"rotation\":[{d},{d},{d},{d}],\"scale\":[{d},{d},{d}],\"active\":{},\"exported\":{},\"origin\":{f}}}", .{
+            if (i == 0) "" else ",",            i,                                 o.parent,
+            std.json.fmt(names.names[i], .{}), std.json.fmt(names.paths[i], .{}), o.key,
+            t.translation.x,                   t.translation.y,                   t.translation.z,
+            t.rotation.x,                      t.rotation.y,                      t.rotation.z,
+            t.rotation.w,                      t.scale.x,                         t.scale.y,
+            t.scale.z,                         o.active,                          o.exported,
+            std.json.fmt(origin, .{}),
+        });
+    }
+    try out.writeAll("],\"components\":");
+    try def.dump(scene, out);
+    try out.writeAll("}\n");
+    return true;
 }
 
 /// `gk-asset-bake scene inspect PACK SCENE`: prints a baked scene's objects and component rows as JSON. `scene` is the
