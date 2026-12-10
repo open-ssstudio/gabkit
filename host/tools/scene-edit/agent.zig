@@ -530,7 +530,7 @@ fn executeCommand(w: anytype, comptime name: Name, input: []const u8, out: *Writ
     };
     if (T == Empty) _ = try parse(T, scratch, args);
     if (sceneFile(w) != null) switch (name) {
-        .place_asset, .rename, .duplicate, .delete, .reparent => return CommandError.NotInSceneFile,
+        .place_asset, .rename, .duplicate, .delete, .reparent, .begin_rename => return CommandError.NotInSceneFile,
         else => {},
     };
     switch (name) {

@@ -165,6 +165,7 @@ pub const Document = struct {
         const ref = try d.editable(index);
         var parts: [8][]const u8 = undefined;
         const path = try split(field, &parts);
+        try oneExpression(d.gpa, value);
         var src = try d.source();
         defer src.deinit();
         src.setField(ref, path, value) catch |err| return mapEdit(err);
@@ -414,6 +415,16 @@ fn vec3(buf: []u8, v: [3]f32) ![]const u8 {
 
 /// `light.range` to `{ "light", "range" }`. Object fields such as `name`, `children` and `instance` change the tree, which
 /// the editor does not do in a scene file yet.
+/// `value` must be one whole ZON expression on its own, so splicing it in cannot close the object and add fields
+/// (`1 }, .instance = "x.scene.zon", .{ ...`).
+fn oneExpression(gpa: Allocator, value: []const u8) !void {
+    const text = try gpa.dupeSentinel(u8, value, 0);
+    defer gpa.free(text);
+    var ast = try std.zig.Ast.parse(gpa, text, .{ .mode = .zon });
+    defer ast.deinit(gpa);
+    if (ast.errors.len != 0) return CommandError.InvalidArg;
+}
+
 fn split(field: []const u8, parts: *[8][]const u8) ![]const []const u8 {
     var n: usize = 0;
     var it = std.mem.splitScalar(u8, field, '.');

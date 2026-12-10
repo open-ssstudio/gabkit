@@ -160,7 +160,7 @@ const Window = struct {
     }
 
     pub fn toolbar(w: *Window) !void {
-        try w.panels.toolbar(w.stage.tool, w.stage.local, w.stage.snap, w.model.mode);
+        try w.panels.toolbar(w.stage.tool, w.stage.local, w.stage.snap, w.model.mode, w.doc != null);
     }
 
     pub fn selected(w: *const Window) ?model.Object {
@@ -280,6 +280,8 @@ const Window = struct {
     }
 
     pub fn placeFromGui(w: *Window, index: usize, position: V) !void {
+        // A scene file takes no new objects yet: the Place button is greyed out and a drop does nothing.
+        if (w.doc != null) return;
         const file = w.catalog.files.items[index];
         try w.action(.place_asset, .{ .path = file.relative, .root = file.root, .position = .{ position.x, position.y, position.z } });
     }
@@ -381,6 +383,7 @@ const Window = struct {
 
     fn reparent(w: *Window, target: u32, pos: kit.tree.DropPos) !void {
         try w.finishInteraction();
+        if (w.doc != null) return;
         const id = w.model.selection orelse return;
         const parent = w.panels.objectAt(target);
         if (parent == id) return;
@@ -396,7 +399,11 @@ const Window = struct {
     pub fn undo(w: *Window, redo: bool) !bool {
         try w.finishInteraction();
         if (w.doc) |*d| {
-            const stepped = try d.undo(redo);
+            const stepped = d.undo(redo) catch |err| {
+                // The file now holds the step's text even when it no longer bakes: show what the bake said.
+                w.loadDocument() catch {};
+                return err;
+            };
             if (stepped) {
                 try w.loadDocument();
                 try w.panels.say("{s} {s}", .{ if (redo) "Redid edit of" else "Undid edit of", d.path });

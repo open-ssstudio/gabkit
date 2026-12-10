@@ -352,7 +352,7 @@ pub const Panels = struct {
         try p.label("Workspace/Inspector/Playback/Time", try std.fmt.bufPrint(&buf, "{d:.2} s", .{v.time}));
     }
 
-    pub fn toolbar(p: *Panels, tool: giz.Tool, local: bool, snap: giz.Snap, mode: model.Mode) !void {
+    pub fn toolbar(p: *Panels, tool: giz.Tool, local: bool, snap: giz.Snap, mode: model.Mode, scene_file: bool) !void {
         try p.screen.node(p.find("Toolbar/Move/Active")).set(.visible, tool == .move);
         try p.screen.node(p.find("Toolbar/Rotate/Active")).set(.visible, tool == .rotate);
         try p.screen.node(p.find("Toolbar/Scale/Active")).set(.visible, tool == .scale);
@@ -361,7 +361,16 @@ pub const Panels = struct {
         try p.label("Toolbar/Mode/Label", if (mode == .@"3d") "3D" else "2D");
         for ([_][]const u8{ "Toolbar/Perspective", "Toolbar/Front", "Toolbar/Side", "Toolbar/Top" }) |path|
             try p.controls.setEnabled(p.find(path), mode == .@"3d");
+        // A scene file edits transforms and fields only (docs/scene-edit.md "Scene files").
+        for (scene_file_off) |path| try p.controls.setEnabled(p.find(path), !scene_file);
     }
+
+    const scene_file_off = [_][]const u8{
+        "Workspace/Left/Assets/Actions/Place",
+        "Workspace/Left/Hierarchy/Actions/Rename",
+        "Workspace/Left/Hierarchy/Actions/Duplicate",
+        "Workspace/Left/Hierarchy/Actions/Delete",
+    };
 
     pub fn snapIndex(p: *const Panels, id: Id) ?usize {
         for (p.snap_nodes, 0..) |n, i| if (n == id) return i;

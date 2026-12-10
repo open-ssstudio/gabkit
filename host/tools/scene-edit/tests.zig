@@ -336,6 +336,13 @@ test "a value the bake rejects puts the old text back and says why; another writ
     try std.testing.expect(std.mem.find(u8, f.doc.diagnostics.items[0], "colour") != null);
     try std.testing.expectEqual(@as(usize, 4), f.doc.objects().len);
 
+    // A value is one ZON expression: text that closes the object and adds fields never reaches the file.
+    try std.testing.expectError(CommandError.InvalidArg, f.doc.setField(marker, "light.range", "1 }, .instance = \"props/lamp.scene.zon\", .light = .{ .range = 2"));
+    try std.testing.expectError(CommandError.InvalidArg, f.doc.setField(marker, "light.range", "1, .kind = .spot"));
+    const untouched = try f.disk();
+    defer std.testing.allocator.free(untouched);
+    try std.testing.expectEqualStrings(room, untouched);
+
     try f.doc.setField(marker, "active", "false");
     const edited = try std.mem.replaceOwned(u8, std.testing.allocator, room, "-2", "-5");
     defer std.testing.allocator.free(edited);
