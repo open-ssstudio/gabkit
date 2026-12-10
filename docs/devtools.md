@@ -112,7 +112,9 @@ touch layout on Android and iOS, and on any device where the gesture opened the 
 layout), `.always` (to see the phone layout on a desktop, for example with `--gk-device`) or `.never`. `Options.touch_scale`
 is the zoom (device pixels per dev UI pixel, 1 to 16); null takes the screen's DPI divided by 100, between 1 and 4, which
 makes the 24 px menu bar about 6 mm tall on a phone, but never so large that the canvas is under 340 px wide (a 1080 px
-portrait phone gets 3.2, which is 4.7 mm at 400 DPI, so that the Console's filter row and the Tunables window fit). A desktop at 96 DPI stays at 1. In the touch layout:
+portrait phone gets 3.2, which is 4.7 mm at 400 DPI, so that the Console's filter row and the Tunables window fit), nor
+that half the screen's height is under 240 px of canvas (a 1080 px tall landscape phone gets 2.25), so that the Console
+prompt still fits above the keyboard. A desktop at 96 DPI stays at 1. In the touch layout:
 
 - The toolbar has a close button at its left end (the tooltip says "Close the dev tools"). File > Close dev tools works too.
 - A window's resize band is 10 px each side of its edge instead of 3 and 2, so a finger can grab it. Drag a window by its
@@ -121,8 +123,9 @@ portrait phone gets 3.2, which is 4.7 mm at 400 DPI, so that the Console's filte
   row under the finger), the Console log, the World list and the Profiler's call tree (a drag past 6 px scrolls them a row
   at a time, dragging down shows what is above). A tap on a row, a button or a field does what a click does.
 - A tap on a text field shows the on-screen keyboard. While it is up the dev UI shrinks to the part of the screen above it,
-  so the Console prompt stays in sight, and grows back when it goes. A window that was clamped into the smaller area is
-  part of the layout from then on.
+  so the Console prompt stays in sight, and grows back when it goes. The layout you arranged is not touched: a window the
+  smaller area pushes in is only drawn and hit-tested inside it, goes back where you put it when the area grows (unless you
+  moved it meanwhile), and the saved layout keeps your rectangle. This holds for the zoom too.
 - The toolbar is about 480 canvas pixels of buttons, and a portrait phone is 340 wide, so the buttons past Bookmarks (the
   Quality list, Capture, Save and the Console) are cut off there. Everything on the toolbar is also in the menus (Save in
   File, the windows in View, Capture in Tools), or use landscape. The Profiler is 360 wide at the least, a little more than
@@ -130,8 +133,9 @@ portrait phone gets 3.2, which is 4.7 mm at 400 DPI, so that the Console's filte
 
 **Without a touch screen.** `.always` with `touch_scale` shows the layout on a desktop with the mouse. A game with
 `Config.fingers` can run the gesture from a script or live: `gk-ctl finger down 0 300,300`, `finger down 1 400,300`,
-`finger down 2 500,300`, then `wait 45 frames` (the script's `.wait_frames`), and `finger up` for each. Under a fixed step
-the hold counts frames, so the run is the same on every machine. A game without `Config.fingers` cannot script fingers, and
+`finger down 2 500,300`, then `wait-frames 45`. The gesture cancels those fingers when it fires (the host forgets the
+agent's fingers as on a focus loss), so there is no `finger up` to send. Under a fixed step the hold counts whole frames,
+so the run is the same on every machine. A game without `Config.fingers` cannot script fingers, and
 uses F1.
 
 **Device check (not yet run on a device).** On a phone with a dev build of a game that attaches the dev tools:
@@ -145,7 +149,8 @@ uses F1.
 6. Drag a window by its title bar and resize it by an edge with one finger.
 7. Tap the Console, tap its prompt: the keyboard comes up and the Console stays above it. Type `help`, press Enter, dismiss
    the keyboard.
-8. Touch a value row and the game at once with two fingers: the game gets only the touch that is not on the tools.
+8. Touch a value row and the game at once with two fingers: the game gets only the touch that is not on the tools. This needs
+   a game with `Config.fingers`, which is what reports the second finger as an `Event.finger`.
 9. Rotate the phone with the tools open.
 
 ### Game windows
