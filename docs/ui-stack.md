@@ -855,8 +855,8 @@ One engine for all text, every script, English included. The U3 [text implementa
 - **Per-frame writes:** `.rotation` defaults to zero and uses Gum's degrees convention. Positive angles
   turn counterclockwise on screen around the node's `pivot`. RTL mirrors the horizontal pivot and
   preserves the angle's sign. Write the authored angle with `node.set(.rotation, degrees)` or through a
-  state. Each local paint transform scales about the paint scale pivot, applies the authored rotation
-  and then `PaintTransform.rotation` about the same node pivot, and finally applies paint translation
+  state. Each local paint transform scales about its paint pivot (`PaintTransform.pivot`, the node's centre when null), applies the authored rotation
+  and then `PaintTransform.rotation` about the paint pivot when `PaintTransform.pivot` is set, otherwise about the node pivot, and finally applies paint translation
   and position offset. The runtime angle defaults to zero and is set with `node.setPaintTransform`. State
   changes preserve it. Each scale axis accepts finite nonzero values. A negative axis reflects the node
   and its descendants about the scale pivot, including sprites, nine-slices and glyphs. Axis-aligned
@@ -1400,13 +1400,14 @@ filter. `sharp` needs the host to have enabled the sharp filter; the raylib rend
 pixels per texel (it follows the canvas scaler's sprite unit, like `.texture` sizes), `offset` is in repeats, so `1` is one
 whole tile and a loop of 0 to 1 is seamless; it moves the sampling window, so the picture scrolls the opposite way.
 `node.set(.tile_offset, .{ x, y })` scrolls it and patches one command. The emitter writes one quad whose `src` runs past
-the texture, with `repeat = true` for a repeating sampler. It works with `fill`. It is for sprites only and for whole
+the texture, with `tiled = true` for a repeating sampler. It works with `fill`. It is for sprites only and for whole
 textures only: a `region`, or a runtime texture registered as an atlas region, is an error. A soft mask ignores its own tile.
 
 **Paint pivot.** `PaintTransform.pivot` (`?[2]f32`, 0 to 1 from the left and top, not mirrored in RTL) makes the runtime
-scale and turn happen about that point instead of `px` and `py`, which are then ignored. Scale comes first, then the turn,
-both about the pivot, then the `dx`/`dy` move. The authored `rotation` still turns about the authored pivot, outside this
-step. `null` (the default) keeps the old maths exactly. `Tree.setPaintChannels` takes the pivot with `PaintChannels.pivot`.
+scale and turn happen about that point. Scale comes first, then the turn, both about the pivot, then the `dx`/`dy` move.
+The authored `rotation` still turns about the authored pivot, outside this step. `null` (the default) scales about the
+centre of the node and turns about the node's authored pivot, so a transform that scales and turns sets `pivot`. It is the
+only paint pivot: 0.2.x also had `px` and `py` (scale only), removed in 0.3.0 ([migrations/0.3.0.md](migrations/0.3.0.md)). `Tree.setPaintChannels` takes the pivot with `PaintChannels.pivot`.
 Hit testing follows the transform.
 
 Check: `cd ui && zig build test` (the fill geometry, the v12 format, the emitter and twin tests, and a raylib render of

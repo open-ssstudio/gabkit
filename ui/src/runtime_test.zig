@@ -1515,7 +1515,7 @@ test "zero-size groups and transformed overflowing children draw and hit inside 
     try testing.expectEqual(@as(usize, 3), (try cache.get(&t)).list.commands.len);
     try testing.expect(t.nodes[1].paint_skipped);
     try testing.expectEqual(@as(?tree.Id, 0), hit.hitTest(&t, 5, 5, null));
-    try t.setPaintTransform(2, .{ .dy = 5, .sy = 2, .py = 0 });
+    try t.setPaintTransform(2, .{ .dy = 5, .sy = 2, .pivot = .{ 0.5, 0 } });
     try testing.expect(!try layout.ensure(&t, view));
     try testing.expectEqual(@as(usize, 4), (try cache.get(&t)).list.commands.len);
     try testing.expectEqual(@as(?tree.Id, 2), hit.hitTest(&t, 5, 5, null));
@@ -1600,7 +1600,7 @@ test "subtree bounds retain pixels at fractional paint boundaries" {
     var cache = emit.Cache.init(a);
     defer cache.deinit();
     try t.setPaintTransform(1, .{ .dx = 1024 });
-    try t.setPaintTransform(2, .{ .dx = -1024, .sx = 0.5 - 0x1p-24, .px = -1 });
+    try t.setPaintTransform(2, .{ .dx = -1024, .sx = 0.5 - 0x1p-24, .pivot = .{ -1, 0.5 } });
     _ = try layout.ensure(&t, view);
     const frame = try cache.get(&t);
     try testing.expectEqual(@as(usize, 3), frame.list.commands.len);
@@ -1831,8 +1831,8 @@ test "nested rotations compose with each node's scale pivot and translation" {
     defer t.deinit();
     var cache = emit.Cache.init(a);
     defer cache.deinit();
-    try t.setPaintTransform(1, .{ .sx = 2, .sy = 3, .dx = 5, .dy = -2, .px = 0, .py = 0 });
-    try t.setPaintTransform(2, .{ .sx = 0.5, .sy = 1.5, .dx = 2, .dy = -1, .px = 0, .py = 0 });
+    try t.setPaintTransform(1, .{ .sx = 2, .sy = 3, .dx = 5, .dy = -2, .pivot = .{ 0, 0 } });
+    try t.setPaintTransform(2, .{ .sx = 0.5, .sy = 1.5, .dx = 2, .dy = -1, .pivot = .{ 0, 0 } });
     _ = try layout.ensure(&t, view);
     const quad = (try cache.get(&t)).list.commands[0].quad;
     const diagonal = @sqrt(@as(f32, 0.5));
@@ -2190,7 +2190,7 @@ test "scaling a snapped dynamic quad recovers collapsed edges" {
     _ = try layout.ensure(&t, view);
     const first = try cache.getPaint(&t, true);
     try testing.expectEqual(@as(f32, 0), first.list.commands[0].quad.dst.w);
-    try t.setPaintTransform(1, .{ .sx = 10, .px = 0 });
+    try t.setPaintTransform(1, .{ .sx = 10, .pivot = .{ 0, 0.5 } });
     _ = try layout.ensure(&t, view);
     const scaled = try cache.getPaint(&t, true);
     try testing.expect(scaled.changed);
@@ -2555,7 +2555,7 @@ test "paint pivot keeps its point fixed under scale and turn, with and without a
     }
 }
 
-test "a null paint pivot keeps the px and py maths, and px is ignored once a pivot is set" {
+test "a null paint pivot scales about the centre, and a pivot moves the scale to its point" {
     const model: uib.Model = .{
         .documents = &.{doc("Screen", .screen, 0)},
         .textures = textures,
@@ -2569,14 +2569,15 @@ test "a null paint pivot keeps the px and py maths, and px is ignored once a piv
     var cache = emit.Cache.init(a);
     defer cache.deinit();
     _ = try layout.ensure(&t, view);
-    try t.setPaintTransform(1, .{ .sx = 2, .px = 0, .py = 0 });
+    try t.setPaintTransform(1, .{ .sx = 2 });
     _ = try layout.ensure(&t, view);
-    const old = (try cache.get(&t)).list.commands[0].quad;
-    try testing.expectEqual(@as(f32, 60), old.dst.x);
-    try testing.expectEqual(@as(f32, 80), old.dst.w);
-    try t.setPaintTransform(1, .{ .sx = 2, .px = 1, .py = 1, .pivot = .{ 0, 0 } });
+    const centred = (try cache.get(&t)).list.commands[0].quad;
+    try testing.expectEqual(@as(f32, 40), centred.dst.x);
+    try testing.expectEqual(@as(f32, 80), centred.dst.w);
+    try t.setPaintTransform(1, .{ .sx = 2, .pivot = .{ 0, 0 } });
     _ = try layout.ensure(&t, view);
     const pivoted = (try cache.get(&t)).list.commands[0].quad;
-    try testing.expectEqual(old.dst, pivoted.dst);
+    try testing.expectEqual(@as(f32, 60), pivoted.dst.x);
+    try testing.expectEqual(@as(f32, 80), pivoted.dst.w);
     try testing.expectError(error.InvalidValue, t.setPaintTransform(1, .{ .pivot = .{ std.math.nan(f32), 0 } }));
 }

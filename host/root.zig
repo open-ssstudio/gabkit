@@ -42,9 +42,9 @@ pub const WorldText = @import("src/world_text.zig");
 // Lazy analysis would skip the Android-only bodies in every build that does not call them; `zig build cross` must compile them.
 comptime {
     if (@import("builtin").abi.isAndroid()) {
-        _ = &connectivity.Connectivity.start;
-        _ = &connectivity.Connectivity.stop;
-        _ = &connectivity.Connectivity.poll;
+        _ = &connectivity.Tracker.start;
+        _ = &connectivity.Tracker.stop;
+        _ = &connectivity.Tracker.poll;
         _ = &notifications.Notifications.start;
         _ = &notifications.Notifications.requestPermission;
         _ = &notifications.Notifications.defineChannel;

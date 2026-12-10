@@ -6,6 +6,16 @@
 
 - **Shadow strength.** `Sun.shadow_strength` and `Light3d.shadow_strength` (0 to 1, default 1) lighten the sun's and a shadowed light's shadow toward the lit pixel, so a game no longer has to raise the ambient light to fake it. The default renders the same pixels as before. `crowd-demo --night --shadow-strength S` shows it (`docs/3d.md` "Shadow strength").
 
+### Changed
+
+- `Camera2d.punching` is now `punch_spring`.
+- A transform that moves from `px`/`py` to `pivot` now turns about that point too, not about the node's authored pivot. In the battle-result demo the hero sways about its feet instead of its top left corner, so it sits about 10 to 17 px differently while it sways.
+
+### Removed
+
+- `PaintTransform.px` and `py`. `pivot` is the only paint pivot: scale and turn both happen about it. When it is null, scale is about the centre of the node as before ([migrations/0.3.0.md](docs/migrations/0.3.0.md)).
+- Names deprecated in 0.2.1 and 0.2.2: `host.connectivity.Connectivity` (use `Tracker`), `ui.schema.Fill.Mode` (use `Fill.Shape`), `host.devtools.windows.max_total` and `max_file_bytes` (use `max_windows` and `max_write_bytes`), `ui.draw.Quad.repeat` (use `tiled`; `ui.emit` no longer sets `repeat`) and `host.surface.setScale` (use `host.app.setSurfaceScale`).
+
 ### Fixed
 
 - iOS: an app links without referencing `host.notifications`. The bridge no longer holds a weak reference to `gk_ios_notifications_enabled`, which Zig's Mach-O linker reports as undefined. It now reads a weak default of 0 (`host/src/ios_optin.c`) that a game's `host.notifications` replaces with 1, so a game no longer needs `_ = host.notifications` in a `comptime` block. New step `zig build test-ios-optin` links both cases on Linux. The iOS fix is unverified on a Mac (GKIT-D226).

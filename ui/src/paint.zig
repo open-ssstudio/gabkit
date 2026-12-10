@@ -55,9 +55,9 @@ pub const Paint = struct {
                 tx = x + rx - (xx * qx + xy * qy) + dx;
                 ty = y + ry - (yx * qx + yy * qy) + dy;
             } else {
-                // Scale about its existing independent pivot, then rotate about the node origin.
-                const scale_dx = (@as(f64, n.rect.x) + @as(f64, p.px) * n.rect.w) * (1 - @as(f64, p.sx));
-                const scale_dy = (@as(f64, n.rect.y) + @as(f64, p.py) * n.rect.h) * (1 - @as(f64, p.sy));
+                // Scale about the centre, then rotate about the node's authored pivot.
+                const scale_dx = (@as(f64, n.rect.x) + 0.5 * n.rect.w) * (1 - @as(f64, p.sx));
+                const scale_dy = (@as(f64, n.rect.y) + 0.5 * n.rect.h) * (1 - @as(f64, p.sy));
                 tx = x * (1 - cos) - y * sin + cos * scale_dx + sin * scale_dy + dx;
                 ty = y * (1 - cos) + x * sin - sin * scale_dx + cos * scale_dy + dy;
             }
@@ -73,8 +73,8 @@ pub const Paint = struct {
                 .tint = parent.tint,
             };
         }
-        const fx: f64 = if (p.pivot) |pv| pv[0] else p.px;
-        const fy: f64 = if (p.pivot) |pv| pv[1] else p.py;
+        const fx: f64 = if (p.pivot) |pv| pv[0] else 0.5;
+        const fy: f64 = if (p.pivot) |pv| pv[1] else 0.5;
         const pivot_x = @as(f64, n.rect.x) + fx * n.rect.w;
         const pivot_y = @as(f64, n.rect.y) + fy * n.rect.h;
         return .{

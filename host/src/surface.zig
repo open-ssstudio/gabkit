@@ -64,9 +64,6 @@ pub fn applyScale(value: f32) void {
     hostlog.line(.info, "GabKit surface scale %.2f: the next swapchain is made at %.0f%% of the window's pixels", .{ @as(f64, factor), @as(f64, factor) * 100 });
 }
 
-/// Deprecated: use `host.app.setSurfaceScale`; removed in 0.3.0.
-pub const setScale = @import("app.zig").setSurfaceScale;
-
 test "surface scale is cut to its range and a NaN is off" {
     try std.testing.expectEqual(@as(f32, 0.8), clampScale(0.8));
     try std.testing.expectEqual(min_scale, clampScale(0.1));
@@ -87,10 +84,4 @@ test "surface scale is inactive off Android" {
     defer applyScale(1);
     try std.testing.expectEqual(@as(f32, 0.8), scale());
     try std.testing.expectEqual(builtin.abi.isAndroid(), active());
-}
-
-test "the deprecated setScale still sets the scale" {
-    setScale(0.6);
-    defer applyScale(1);
-    try std.testing.expectEqual(@as(f32, 0.6), scale());
 }

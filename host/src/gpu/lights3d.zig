@@ -350,11 +350,6 @@ pub fn assignLights(o: AssignOptions) !u32 {
     return overflow;
 }
 
-/// Deprecated: use `assignLights`; removed in 0.3.0.
-pub fn assign(g: Grid, proj: Mat4, bounds: []const Aabb, spheres: []const g3.Sphere, lamps: []const Lamp, counts: []u32, cells: []u32, indices: *std.ArrayList(u32), scores: []f32, a: std.mem.Allocator) !u32 {
-    return assignLights(.{ .grid = g, .proj = proj, .bounds = bounds, .spheres = spheres, .lamps = lamps, .counts = counts, .cells = cells, .indices = indices, .scores = scores, .allocator = a });
-}
-
 /// The bounding sphere of a spot light's cone (apex `position`, axis `dir` unit, half angle `outer`, length `range`): the
 /// cone's own, when that is smaller than the range sphere.
 pub fn spotSphere(position: Vec3, dir: Vec3, outer: f32, range: f32) g3.Sphere {
@@ -960,32 +955,6 @@ test "lights of equal weight at different distances: a crowded cell keeps the ne
     try expectLineKeepsNearest(&order);
     for (&order, 0..) |*o, i| o.* = @intCast((i * 37 + 11) % 80);
     try expectLineKeepsNearest(&order);
-}
-
-test "the deprecated positional assign gives what assignLights gives" {
-    const a = testing.allocator;
-    const g = try crowdGrid(a);
-    defer a.free(g.bounds);
-    var spheres: [80]g3.Sphere = undefined;
-    var lamps: [80]Lamp = undefined;
-    for (&spheres, &lamps, 0..) |*s, *l, i| {
-        s.* = .{ .center = Vec3.init(-4 + 0.1 * @as(f32, @floatFromInt(i)), 0, -10), .radius = 5 };
-        l.* = .{ .position = s.center, .range = 5, .weight = 1 };
-    }
-    var run = try Run.init(a, g.grid, g.proj, g.bounds, &spheres, &lamps);
-    defer run.deinit();
-    const counts = try a.alloc(u32, g.grid.cells());
-    defer a.free(counts);
-    const cells = try a.alloc(u32, g.grid.cells());
-    defer a.free(cells);
-    const scores = try a.alloc(f32, g.grid.cells() * max_per_cluster);
-    defer a.free(scores);
-    var indices: std.ArrayList(u32) = .empty;
-    defer indices.deinit(a);
-    const overflow = try assign(g.grid, g.proj, g.bounds, &spheres, &lamps, counts, cells, &indices, scores, a);
-    try testing.expectEqual(run.overflow, overflow);
-    try testing.expectEqualSlices(u32, run.cells, cells);
-    try testing.expectEqualSlices(u32, run.indices.items, indices.items);
 }
 
 test "a light matters more the nearer and the stronger it is, and not at all beyond its range" {

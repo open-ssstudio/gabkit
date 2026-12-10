@@ -29,10 +29,9 @@ pub const PaintTransform = struct {
     sy: f32 = 1,
     dx: f32 = 0,
     dy: f32 = 0,
-    px: f32 = 0.5,
-    py: f32 = 0.5,
-    /// When set, scale and turn happen about this point instead of `px` and `py`: 0..1 from the left and top of the node,
-    /// not mirrored in RTL. The authored `rotation` still turns about the authored pivot.
+    /// The one pivot of a paint transform: scale and turn both happen about this point, 0..1 from the left and top of the
+    /// node, not mirrored in RTL. The authored `rotation` still turns about the authored pivot. When null, scale is about the
+    /// centre of the node and the turn is about the node's authored pivot, so set it whenever the transform scales and turns.
     pivot: ?[2]f32 = null,
     /// Degrees counterclockwise around the node pivot, added to its authored rotation.
     rotation: f32 = 0,

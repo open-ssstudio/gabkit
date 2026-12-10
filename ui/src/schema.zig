@@ -532,9 +532,6 @@ pub const Fill = struct {
         /// A bar that grows from the bottom edge.
         from_bottom,
     };
-
-    /// Deprecated: use `Shape`; removed in 0.3.0.
-    pub const Mode = Shape;
 };
 
 /// Repeats a whole sprite texture across the node.
