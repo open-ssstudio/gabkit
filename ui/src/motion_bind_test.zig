@@ -972,3 +972,39 @@ test "reduced motion ends a bound motion: a finite one at its end value, an endl
     try testing.expect(!r.node().motionBound(.{ .property = .rotation }));
     try testing.expect(!r.node().motionBound(.paint_offset));
 }
+
+test "reduced motion puts back every target of one endless sequence, and of one motion bound in two trees" {
+    const r = try Rig.init(a);
+    defer r.deinit(a);
+    const seq = try r.bank.sequence(.{ .loops = .infinite });
+    const slide = try r.bank.append(seq, Spec.tween(f32, 0, 100, .{ .duration = 1 }));
+    const fade = try r.bank.join(seq, Spec.tween(i32, 255, 100, .{ .duration = 1 }));
+    try r.node().bindMotion(&r.bank, slide, .{ .property = .x });
+    try r.node().bindMotion(&r.bank, fade, .{ .property = .alpha });
+    r.frame(0.5);
+    try testing.expectEqual(@as(f32, 50), r.p().offset[0]);
+    r.screen.setReducedMotion(true);
+    r.frame(0.01);
+    try testing.expectEqual(@as(f32, 0), r.p().offset[0]);
+    try testing.expectEqual(@as(u8, 255), r.p().alpha);
+    try testing.expectEqual(@as(usize, 0), r.screen.runtime.bind_len);
+
+    // One endless motion in two trees: the first to end it cancels it, and the second still goes back to rest.
+    const other = try Rig.init(a);
+    defer other.deinit(a);
+    const pulse = try r.node().tweenTo(&r.bank, .{ .property = .x }, 100, .{ .duration = 1, .loops = .infinite });
+    try other.node().bindMotion(&r.bank, pulse, .{ .property = .x });
+    r.screen.setReducedMotion(false);
+    _ = r.bank.step(0.5, 0.5);
+    _ = r.screen.applyMotions();
+    _ = other.screen.applyMotions();
+    try testing.expectEqual(@as(f32, 50), r.p().offset[0]);
+    try testing.expectEqual(@as(f32, 50), other.p().offset[0]);
+    r.screen.setReducedMotion(true);
+    other.screen.setReducedMotion(true);
+    _ = r.screen.applyMotions();
+    _ = other.screen.applyMotions();
+    try testing.expectEqual(@as(f32, 0), r.p().offset[0]);
+    try testing.expectEqual(@as(f32, 0), other.p().offset[0]);
+    try testing.expectEqual(@as(usize, 0), r.screen.runtime.bind_len + other.screen.runtime.bind_len);
+}

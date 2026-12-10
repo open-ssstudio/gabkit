@@ -1295,7 +1295,7 @@ pub const Tree = struct {
             }
         }
         t.replaceBinds(node_id, channel, bank, handle);
-        t.binds[t.bind_len] = .{ .bank = bank, .handle = handle, .node = node_id, .target = target, .shape = source.shape, .size = source.size, .rest = rest };
+        t.binds[t.bind_len] = .{ .bank = bank, .handle = handle, .node = node_id, .target = target, .shape = source.shape, .size = source.size, .rest = rest, .endless = bank.endLanes(handle) == null };
         t.bind_len += 1;
         if (reading.phase != .pending and !t.beaten(t.bind_len - 1)) _ = t.writeBind(index, t.binds[t.bind_len - 1], reading.lanes);
     }
@@ -1520,14 +1520,7 @@ pub const Tree = struct {
     /// to its end value, an endless one (a pulse, a sheen) is cancelled and its target goes back to the value it had when it
     /// was bound, whatever the target.
     pub fn applyMotions(t: *Tree) motion_bind.Applied {
-        if (t.fx_reduced_motion) for (0..t.bind_len) |i| {
-            const b = t.binds[i];
-            if (b.bank.completeRoot(b.handle)) continue;
-            const reading = b.bank.read(b.handle) orelse continue;
-            if (reading.phase == .settled) continue;
-            _ = b.bank.cancelRoot(b.handle);
-            if (t.slot(b.node)) |index| _ = t.writeBind(index, b, b.rest);
-        };
+        if (t.fx_reduced_motion) t.endBindsForReducedMotion();
         var written: usize = 0;
         for (0..t.bind_len) |i| {
             const b = t.binds[i];
@@ -1560,6 +1553,24 @@ pub const Tree = struct {
     pub fn nonZeroScale(v: f32) f32 {
         const smallest = 1e-4;
         return if (@abs(v) < smallest) std.math.copysign(@as(f32, smallest), v) else v;
+    }
+
+    /// The reduced-motion pass of `applyMotions`, in two sweeps because motions can be shared: one endless sequence may drive
+    /// several binds, and one motion may be bound in several trees. The first sweep completes the finite motions and writes
+    /// the rest value of every endless one (a motion another tree already cancelled counts as endless when it was bound so);
+    /// the second cancels what still runs, once nothing reads it any more.
+    fn endBindsForReducedMotion(t: *Tree) void {
+        for (t.binds[0..t.bind_len]) |b| {
+            if (b.bank.completeRoot(b.handle)) continue;
+            if (b.bank.read(b.handle)) |reading| {
+                if (reading.phase == .settled) continue;
+            } else if (!b.endless) continue;
+            if (t.slot(b.node)) |index| _ = t.writeBind(index, b, b.rest);
+        }
+        for (t.binds[0..t.bind_len]) |b| {
+            const reading = b.bank.read(b.handle) orelse continue;
+            if (reading.phase != .settled) _ = b.bank.cancelRoot(b.handle);
+        }
     }
 
     fn writeBind(t: *Tree, index: Index, b: motion_bind.Bind, lanes: [4]f32) bool {
