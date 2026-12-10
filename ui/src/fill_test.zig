@@ -209,12 +209,3 @@ test "a state patch writes the fill amount and the tile offset" {
     try testing.expectEqual(@as(f32, 0.8), t.nodes[t.find("Group/Ring").?].p.fill.?.amount);
     try testing.expectEqual([2]f32{ 2.5, 1 }, t.nodes[t.find("Group/Sky").?].p.tile.?.offset);
 }
-
-test "a quad is tiled only when tiled is set" {
-    const zero: draw.Rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
-    const base: draw.Quad = .{ .texture = 0, .src = zero, .dst = zero, .tint = draw.Color.white };
-    try testing.expect(!base.isTiled());
-    var tiled = base;
-    tiled.tiled = true;
-    try testing.expect(tiled.isTiled());
-}

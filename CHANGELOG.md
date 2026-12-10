@@ -5,11 +5,12 @@
 ### Removed
 
 - `PaintTransform.px` and `py`. `pivot` is the only paint pivot: scale and turn both happen about it. When it is null, scale is about the centre of the node as before ([migrations/0.3.0.md](docs/migrations/0.3.0.md)).
-- Names deprecated in 0.2.1 and 0.2.2: `host.connectivity.Connectivity` (use `Tracker`), `ui.schema.Fill.Mode` (use `Fill.Shape`), `host.gpu.lights3d.assign` (use `assignLights`), `host.devtools.windows.max_total` and `max_file_bytes` (use `max_windows` and `max_write_bytes`), `ui.draw.Quad.repeat` (use `tiled`; `ui.emit` no longer sets `repeat`) and `host.surface.setScale` (use `host.app.setSurfaceScale`).
+- Names deprecated in 0.2.1 and 0.2.2: `host.connectivity.Connectivity` (use `Tracker`), `ui.schema.Fill.Mode` (use `Fill.Shape`), `host.devtools.windows.max_total` and `max_file_bytes` (use `max_windows` and `max_write_bytes`), `ui.draw.Quad.repeat` (use `tiled`; `ui.emit` no longer sets `repeat`) and `host.surface.setScale` (use `host.app.setSurfaceScale`).
 
 ### Changed
 
 - `Camera2d.punching` is now `punch_spring`.
+- A transform that moves from `px`/`py` to `pivot` now turns about that point too, not about the node's authored pivot. In the battle-result demo the hero sways about its feet instead of its top left corner, so it sits about 10 to 17 px differently while it sways.
 
 ## 0.2.2 (2026-12-09)
 

@@ -855,7 +855,7 @@ One engine for all text, every script, English included. The U3 [text implementa
   turn counterclockwise on screen around the node's `pivot`. RTL mirrors the horizontal pivot and
   preserves the angle's sign. Write the authored angle with `node.set(.rotation, degrees)` or through a
   state. Each local paint transform scales about its paint pivot (`PaintTransform.pivot`, the node's centre when null), applies the authored rotation
-  and then `PaintTransform.rotation` about the same node pivot, and finally applies paint translation
+  and then `PaintTransform.rotation` about the paint pivot when `PaintTransform.pivot` is set, otherwise about the node pivot, and finally applies paint translation
   and position offset. The runtime angle defaults to zero and is set with `node.setPaintTransform`. State
   changes preserve it. Each scale axis accepts finite nonzero values. A negative axis reflects the node
   and its descendants about the scale pivot, including sprites, nine-slices and glyphs. Axis-aligned

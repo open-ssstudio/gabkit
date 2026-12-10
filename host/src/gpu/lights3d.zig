@@ -957,32 +957,6 @@ test "lights of equal weight at different distances: a crowded cell keeps the ne
     try expectLineKeepsNearest(&order);
 }
 
-test "the deprecated positional assign gives what assignLights gives" {
-    const a = testing.allocator;
-    const g = try crowdGrid(a);
-    defer a.free(g.bounds);
-    var spheres: [80]g3.Sphere = undefined;
-    var lamps: [80]Lamp = undefined;
-    for (&spheres, &lamps, 0..) |*s, *l, i| {
-        s.* = .{ .center = Vec3.init(-4 + 0.1 * @as(f32, @floatFromInt(i)), 0, -10), .radius = 5 };
-        l.* = .{ .position = s.center, .range = 5, .weight = 1 };
-    }
-    var run = try Run.init(a, g.grid, g.proj, g.bounds, &spheres, &lamps);
-    defer run.deinit();
-    const counts = try a.alloc(u32, g.grid.cells());
-    defer a.free(counts);
-    const cells = try a.alloc(u32, g.grid.cells());
-    defer a.free(cells);
-    const scores = try a.alloc(f32, g.grid.cells() * max_per_cluster);
-    defer a.free(scores);
-    var indices: std.ArrayList(u32) = .empty;
-    defer indices.deinit(a);
-    const overflow = try assignLights(.{ .grid = g.grid, .proj = g.proj, .bounds = g.bounds, .spheres = &spheres, .lamps = &lamps, .counts = counts, .cells = cells, .indices = &indices, .scores = scores, .allocator = a });
-    try testing.expectEqual(run.overflow, overflow);
-    try testing.expectEqualSlices(u32, run.cells, cells);
-    try testing.expectEqualSlices(u32, run.indices.items, indices.items);
-}
-
 test "a light matters more the nearer and the stronger it is, and not at all beyond its range" {
     const box: Aabb = .{ .min = Vec3.init(-1, -1, -1), .max = Vec3.init(1, 1, 1) };
     const near: Lamp = .{ .position = Vec3.init(0, 0, 0), .range = 8, .weight = 1 };
