@@ -146,7 +146,7 @@ in the prefab, or on the instance's own line for the root.
 |---|---|---|
 | `mesh` | `gk_scene.Mesh` | `asset` (mesh, required), `metallic`, `roughness` (optional material overrides), `cast_shadow` (true), `occluder` |
 | `sprite` | `gk_scene.Sprite` | `asset` (texture or sprite set, required), `frame`, `size` (world units), `pivot` (0.5, 0), `tint`, `billboard` |
-| `light` | `gk_scene.Light` | `kind` (`point`, `spot`), `color`, `intensity` (1), `range` (10), `inner_angle`, `outer_angle` (half angles, degrees), `shadow` |
+| `light` | `gk_scene.Light` | `kind` (`point`, `spot`), `color`, `intensity` (1), `range` (10), `inner_angle`, `outer_angle` (half angles, degrees), `shadow`; `color` is sRGB |
 | `particles` | `gk_scene.Particles` | `effect` (particles asset, required), `play` (true) |
 
 `gk_scene.builtin` is the set of them, for `Scene.components`.
@@ -326,32 +326,50 @@ per component row, in the order the Spawner declares its functions. A function's
 a built-in one (a compile error otherwise). The first error a function returns stops the walk. It allocates nothing.
 
 `Placed` carries the object's index, parent, key, world matrix, `active` flag and `origin`: `(scene id, key)`, the pair a
-row keeps so that a save or a hot reload can find its object again. A switched-off object is still spawned, with
-`active = false`: the game decides what that means.
+row keeps so that a save or a hot reload can find its object again. A switched-off object, and everything below it, is
+still spawned, with `active = false`: the game decides what that means.
 
 ## Hot reload
 
 A scene is a blob asset, so the host's asset reload watches it like any other (`Reload.watchBlob(gk_scene.Scene, id,
-.scene)`; `Scene.load` is the hook it calls). After a reload, `gk_scene.diff(old, new, out)` lists what changed by key,
-in ascending key order:
+.scene)`; `Scene.load` is the hook it calls). The slot then holds the new scene. The old view stays readable until the
+next reload, so the game diffs in `Options.on_reload`, when `report.changes` lists the scene's id, and keeps the new
+view for the next time:
+
+```zig
+fn onReload(userdata: ?*anyopaque, report: *const host.asset_reload.Report) void {
+    const g: *Game = @ptrCast(@alignCast(userdata.?));
+    for (report.changes) |c| if (c.id == ids.Scene.beacon_gate.id()) {
+        const changes = gk_scene.diff(g.spawned, g.slot.*, scene_types.components, &g.change_buf) catch unreachable;
+        g.patch(changes);
+        g.spawned = g.slot.*;
+    };
+}
+```
+
+`gk_scene.diff(old, new, set, out)` lists what changed by key, in ascending key order:
 
 | `Change` | Meaning |
 |---|---|
 | `old == null` | Added |
 | `new == null` | Removed |
-| `moved` | The local transform changed |
-| `changed` | A component row changed, or a component was added or removed |
-| `switched` | `active` changed |
+| `moved` | The local transform changed, on the object or on an ancestor |
+| `changed` | A component row holds another value, or a component was added or removed |
+| `switched` | `active` changed, on the object or on an ancestor |
 
-`out.len >= old.len() + new.len()` is always enough. An object reference is an object index, so adding an object can
-mark the objects that reference later ones as `changed`.
+`set` is the game's component set. Object references in its components are compared by their target's key, so an
+added object that shifts indices changes nothing, and a reference that now points at another object is `changed` even
+when the index is the same. References in components outside `set` are compared by index. The descendants of a moved or
+switched object are listed with the same flag, since their world transform or effective `active` may differ.
+`out.len >= old.len() + new.len()` is always enough.
 
-The game picks one of two patterns:
+After a reload, run `worldTransforms` again on the new scene before placing or drawing: the old matrices belong to the
+old scene's indices. Then the game picks one of two patterns:
 
 - **Respawn.** Despawn every row whose `origin.scene` is the scene and `instantiate` it again. Simplest, and right for
   content without run-time state (props, lights, decoration).
-- **Patch.** Walk the diff: despawn the rows of removed keys, spawn added ones, move rows whose key `moved`, and respawn
-  only the `changed` ones. Rows with state (health, timers) keep it.
+- **Patch.** Walk the diff: despawn the rows of removed keys, spawn added ones, re-place rows whose key is `moved` or
+  `switched`, and respawn only the `changed` ones. Rows with state (health, timers) keep it.
 
 `host.scene.Draw` needs neither: it re-resolves its assets on the first `append` after the content hash changed.
 
@@ -372,12 +390,13 @@ try draw.append(scene, transforms, &out);
 | Component | Row |
 |---|---|
 | `mesh` | `gpu.Instance3d` at the object's world matrix, with the material overrides; `cast_shadow = false` casts nothing |
-| `light` | `gpu.Light3d` at the object's position, shining along its forward axis (-Z); colour 0 to 255 becomes 0 to 1, the angles are half angles in degrees |
+| `light` | `gpu.Light3d` at the object's position, shining along its forward axis (-Z); the colour bytes are sRGB, as a colour picker gives them, decoded to linear; the angles are half angles in degrees |
 | `sprite` with `billboard` | `gpu.Billboard3d` card, its size times the object's world scale |
 | `sprite` | `host.scene.Sprite`, a flat sprite with its world matrix, for the game's 2D layer |
 | `particles` | `host.scene.Emitter`: the game plays the effect in its `particles.System` and moves it to `position` |
 
 The `Resolver` maps asset ids to what the game loaded (a drawer mesh, a texture region, an effect handle). `init` fails
-with `error.MissingAsset` and names the id and component when one resolves to nothing. Objects that are switched off, or
-below one, draw nothing. `zig build scene-demo` (host) draws resss04's landmarks fixture this way.
+with `error.MissingAsset` and names the id and component when one resolves to nothing. After a reload, `append` resolves
+again; a failure draws nothing and `append` returns that error again until the scene changes. Pass `append` the
+transforms of the scene it is given. Objects that are switched off, or below one, draw nothing. `zig build scene-demo` (host) draws resss04's landmarks fixture this way.
 

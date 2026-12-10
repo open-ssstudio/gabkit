@@ -25,12 +25,13 @@ gk-scene --root assets exec --cmd 'open_scene {"path":"assets/levels/room.scene.
 
 - **Editable:** the transform, `active`, `exported` and the component fields of the file's own objects, including an
   instance's own transform and fields. `set_transform` (and the gizmo) writes `.position`, `.rotation` (Euler degrees)
-  and `.scale` and drops a field that is back at its default. `set_field` takes the value as ZON text
-  (`"field":"light.color","value":".{ 255, 90, 24 }"`); `clear_field` removes a field or, with a bare component name,
+  and `.scale` and drops a field that is back at its default. `set_field` takes the value as one ZON expression
+  (`"field":"light.color","value":".{ 255, 90, 24 }"`; anything more is `invalid_arg`); `clear_field` removes a field or, with a bare component name,
   the component.
 - **Read-only:** what an instance or a variant's base brings in (`read_only`); edit it in its own file. Prefab mode,
   which edits an instance's prefab in place, is 0.4.0. Adding, renaming, reparenting and deleting objects in a file is
-  not built yet (`not_in_scene_file`).
+  not built yet: Place, Rename, Duplicate and Delete are greyed out, a drop does nothing, and the commands return
+  `not_in_scene_file`.
 - **Save:** every edit is one splice of the file text through the same ZON editor as the UI editor, so comments and
   formatting stay. The file is written atomically and baked again; a value the bake rejects puts the old text back
   (`bake_rejected`) and `document` lists the diagnostics. A game running with asset hot reload picks the new bake up.
