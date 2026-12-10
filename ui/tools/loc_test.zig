@@ -403,6 +403,7 @@ test "Screen.useFontSet refreshes its text, also for a set already in effect, an
     var other = try shaped.Engine.init(a, std.testing.io, .{});
     defer other.deinit();
     try std.testing.expectError(error.FontLoad, screen.useFontSet(&other, null));
+}
 
 test "a plural key shows the form its count selects, through setTextArgsForm" {
     var env: Env = undefined;
