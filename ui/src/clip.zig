@@ -621,7 +621,7 @@ fn writePaint(t: *Tree, index: Index, tracks: []const uib.Track, states_: []cons
         if (!s.owned or !isPaint(track.target)) continue;
         any = true;
         if (s.pivot) |pv| pivot = pv;
-        const v = if (restore) neutral(track.target) else s.last;
+        const v = if (!restore) s.last else if (track.target == .parent_axes) s.rest else neutral(track.target);
         switch (track.target) {
             .offset => {
                 p.dx = v[0];
@@ -724,7 +724,7 @@ fn restoreAll(t: *Tree, slot: usize) void {
                 paint.sy = 1;
             },
             .rotation => paint.rotation = 0,
-            .parent_axes => paint.parent_axes = false,
+            .parent_axes => paint.parent_axes = o.rest[0] != 0,
             .tint => paint.tint = .{ .r = 255, .g = 255, .b = 255, .a = 255 },
             else => unreachable,
         }
@@ -838,7 +838,8 @@ fn begin(t: *Tree, slot: usize, index: u32) void {
         };
         if (t.slot(node)) |at| {
             s.capture = current(t, at, track.target, track.param);
-            s.base = if (isPaint(track.target)) neutral(track.target) else s.capture;
+            // `parent_axes` is a setting of the node, not a relative pose: it rests where the game left it.
+            s.base = if (isPaint(track.target) and track.target != .parent_axes) neutral(track.target) else s.capture;
         }
         s.rest = taken orelse s.base;
         // The chain's earlier value for this node: its rest stands; what this track's restore also resets leaves the list.

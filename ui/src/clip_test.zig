@@ -671,6 +671,19 @@ test "the reader rejects forged clip records" {
                 m.blocks[5].from[0] = 0.5;
             }
         }.f,
+        struct { // parent_axes neither 0 nor 1
+            fn f(m: Forge) void {
+                m.tracks[4].target = .parent_axes;
+                m.blocks[5].to[0] = 0.5;
+                m.blocks[5].from[0] = 0.5;
+            }
+        }.f,
+        struct { // parent_axes as a tween with a duration
+            fn f(m: Forge) void {
+                m.tracks[4].target = .parent_axes;
+                m.blocks[5].duration = 0.5;
+            }
+        }.f,
         struct { // squash of zero
             fn f(m: Forge) void {
                 m.tracks[1].target = .squash;

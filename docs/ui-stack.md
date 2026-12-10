@@ -1541,8 +1541,9 @@ way. As a matrix, the node's own axes give `R * S` and the parent's give `S * R`
 It is a setting of the node, not a value that animates, so every scale writer follows it: a `.scale` motion bound with
 `bindMotion`, a clip's `scale`, `scale_x`, `scale_y` and `squash` tracks, and a direct write. Set it once from code with
 `setPaintChannels(node, .{ .parent_axes = true }, .{ .parent_axes = true })`, and the `GkMotion` squash beats then
-squash that node flat too. A clip can also key it with a `parent_axes` track (steps only, `true` or `false`), which it
-puts back to `false` when stopped with restore. It is its own paint channel: writing the scale leaves it alone, and
+squash that node flat too. A clip can also key it with a `parent_axes` track (steps only, `true` or `false`). Like a
+property it starts from the node's value, holds it before its first step, and goes back to it when the clip is stopped
+with restore, restarted or replaced by a state switch. It is its own paint channel: writing the scale leaves it alone, and
 `setPaintTransform` writes it with the rest. The emitted quads, masks, material regions and hit testing all take the
 full affine, so nothing else changes. Prior art: Godot's `Node2D.skew` and Spine's shear add a shear angle, CSS orders
 `rotate()` and `scale()` as written, Flash exposes the matrix, and Unity's `RectTransform` has none. A shear angle would
@@ -1709,8 +1710,8 @@ from motions bound to them (`bindMotion`) and from other clips; a later bind, tr
 `setPaintChannels` on those values takes them back from the clip. A clip that ends holds its end values (`.held`, no cost
 per frame) until it is stopped or another writer takes them. `stop(h, true)` puts the authored screen back: property
 targets get the value they had before the first writer that animated them started (a clip that takes a value from
-another clip takes that clip's restore value too), paint targets get rest (no offset, scale 1, no rotation or tint,
-`parent_axes` false).
+another clip takes that clip's restore value too), paint targets get rest (no offset, scale 1, no rotation or tint).
+`parent_axes` is a setting of the node, so it restores like a property: to what it was when the clip started.
 A `then` chain counts as one clip: a value an earlier clip of the chain wrote and the next one does not key stays on
 the player's restore list, so `stop(h, true)`, a restart (playing the same clip again) and a state switch restore it too.
 

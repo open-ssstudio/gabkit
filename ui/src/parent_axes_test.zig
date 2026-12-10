@@ -1,5 +1,5 @@
 //! `PaintTransform.parent_axes`: a turned node stretches along its parent's axes, so a tilted card squashes flat
-//! (docs/ui-stack.md, "Paint pivot"). The paint map about the pivot, hit testing, a clip and a bound motion driving it,
+//! (docs/ui-stack.md, "Squash on the parent's axes"). The paint map about the pivot, hit testing, a clip and a bound motion driving it,
 //! and which writer owns it among the paint channels.
 const std = @import("std");
 const schema = @import("schema.zig");
@@ -154,6 +154,8 @@ const clip_source =
     \\  .root = .{ .name = "Root", .children = .{
     \\    .{ .name = "Card", .size = .{ .w = 40, .h = 20 }, .offset = .{ 80, 90 }, .rotation = 30 },
     \\  } },
+    \\  .states = .{ .pose = .{ .down = .{ .{ "Card", .x, 80 } }, .up = .{ .{ "Card", .x, 80 } } } },
+    \\  .transitions = .{ .pose = .{ .states = .{ .down = .{ .clip = "unset" } } } },
     \\  .clips = .{
     \\    .land = .{ .length = 0.4, .pivots = .{ .Card = .{ 0.5, 1 } }, .tracks = .{
     \\      .{ "Card", .parent_axes, .{.{ .to = true }} },
@@ -162,11 +164,51 @@ const clip_source =
     \\        .{ .at = 0.2, .dur = 0.2, .to = 1, .ease = .linear },
     \\      } },
     \\    } },
+    \\    .unset = .{ .length = 0.4, .tracks = .{ .{ "Card", .parent_axes, .{.{ .at = 0.1, .to = false }} } } },
     \\  },
     \\}
 ;
 
-const Clip = enum(u32) { land };
+const Clip = enum(u32) { land, unset };
+
+const Rig = struct {
+    arena: std.heap.ArenaAllocator,
+    bytes: []align(8) u8,
+    project: host.Project,
+    s: host.Screen,
+    id: tree.Id,
+
+    fn init() !*Rig {
+        const r = try a.create(Rig);
+        errdefer a.destroy(r);
+        r.arena = .init(a);
+        errdefer r.arena.deinit();
+        var diag: zon.Diagnostics = .{ .arena = r.arena.allocator() };
+        const baked = bakeModel(&r.arena, clip_source, &diag) catch |err| {
+            for (diag.messages.items) |msg| std.debug.print("{s}\n", .{msg});
+            return err;
+        };
+        r.bytes = try uib.write(a, baked);
+        errdefer a.free(r.bytes);
+        r.project = try host.Project.load(a, r.bytes);
+        errdefer r.project.deinit();
+        r.s = try r.project.create(a, "Hud", .{ .pixels = .{ 200, 200 } });
+        r.id = r.s.runtime.find("Card").?;
+        return r;
+    }
+
+    fn deinit(r: *Rig) void {
+        r.s.deinit();
+        r.project.deinit();
+        a.free(r.bytes);
+        r.arena.deinit();
+        a.destroy(r);
+    }
+
+    fn paint(r: *Rig) tree.PaintTransform {
+        return r.s.runtime.nodes[r.s.runtime.slot(r.id).?].paint;
+    }
+};
 
 fn bakeModel(arena: *std.heap.ArenaAllocator, text: [:0]const u8, diag: *zon.Diagnostics) !uib.Model {
     var tmp = testing.tmpDir(.{});
@@ -179,20 +221,10 @@ fn bakeModel(arena: *std.heap.ArenaAllocator, text: [:0]const u8, diag: *zon.Dia
 }
 
 test "a clip keys parent_axes with its squash; each paint channel has its own writer" {
-    var arena: std.heap.ArenaAllocator = .init(a);
-    defer arena.deinit();
-    var diag: zon.Diagnostics = .{ .arena = arena.allocator() };
-    const baked = bakeModel(&arena, clip_source, &diag) catch |err| {
-        for (diag.messages.items) |msg| std.debug.print("{s}\n", .{msg});
-        return err;
-    };
-    const bytes = try uib.write(a, baked);
-    defer a.free(bytes);
-    var project = try host.Project.load(a, bytes);
-    defer project.deinit();
-    var s = try project.create(a, "Hud", .{ .pixels = .{ 200, 200 } });
-    defer s.deinit();
-    const id = s.runtime.find("Card").?;
+    const r = try Rig.init();
+    defer r.deinit();
+    const s = &r.s;
+    const id = r.id;
     const node = &s.runtime.nodes[s.runtime.slot(id).?];
 
     const h = try s.play(Clip.land, .{});
@@ -227,6 +259,37 @@ test "a clip keys parent_axes with its squash; each paint channel has its own wr
     // A full write takes every channel.
     try s.node(id).setPaintTransform(.{});
     try testing.expect(!node.paint.parent_axes);
+}
+
+test "parent_axes restores like a property: what code set survives a stop, a restart and a state switch" {
+    const r = try Rig.init();
+    defer r.deinit();
+    const s = &r.s;
+    try s.node(r.id).setPaintChannels(.{ .parent_axes = true }, .{ .parent_axes = true });
+    // The clip keys false at 0.1 s; before that it holds the value it captured.
+    const h = try s.play(Clip.unset, .{});
+    _ = s.step(0.05);
+    try testing.expect(r.paint().parent_axes);
+    _ = s.step(0.1);
+    try testing.expect(!r.paint().parent_axes);
+    try testing.expect(s.stop(h, true));
+    try testing.expect(r.paint().parent_axes);
+    // A restart puts the value back before it captures again.
+    _ = try s.play(Clip.unset, .{});
+    _ = s.step(0.15);
+    try testing.expect(!r.paint().parent_axes);
+    const again = try s.play(Clip.unset, .{});
+    try testing.expect(r.paint().parent_axes);
+    _ = s.step(0.15);
+    try testing.expect(!r.paint().parent_axes);
+    try testing.expect(s.stop(again, true));
+    try testing.expect(r.paint().parent_axes);
+    // A state that plays the clip, then one that does not.
+    try s.node(0).setState("pose", "down");
+    _ = s.step(0.15);
+    try testing.expect(!r.paint().parent_axes);
+    try s.node(0).setState("pose", "up");
+    try testing.expect(r.paint().parent_axes);
 }
 
 test "parent_axes takes step blocks only" {

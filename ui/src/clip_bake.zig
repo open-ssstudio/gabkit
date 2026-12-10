@@ -483,9 +483,8 @@ const Doc = struct {
                     if (tag == .ring and !(std.math.isFinite(osc.decay) and osc.decay > 0)) try d.problem(field, "{s}: decay must be above 0", .{label});
                     return;
                 }
-                if (kind == .color or kind == .boolean) {
-                    return d.problem(field, "{s}: .{s} takes tween blocks only", .{ label, @tagName(target) });
-                }
+                if (kind == .color) return d.problem(field, "{s}: .{s} takes tween blocks only", .{ label, @tagName(target) });
+                if (kind == .boolean) return d.problem(field, "{s}: .{s} takes step blocks only", .{ label, @tagName(target) });
                 if (block.dur == null) try d.problem(field, "{s}: a .{s} block needs dur", .{ label, @tagName(tag) });
                 if (osc.amount != kind) {
                     try d.problem(field, "{s}: the amount must be a {s} for .{s}", .{ label, @tagName(kind), @tagName(target) });
