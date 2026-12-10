@@ -40,8 +40,9 @@ pub fn event(world: *World, ctx: *engine.Ctx, ev: engine.Event) !void {
 `period_s` (60 by default). Until the first event the calendar is empty (`cal.seen == false`): a game shows no daily
 state yet. The calendar adds no per-frame work and allocates nothing.
 
-A driven run (`--gk-script`, `--gk-record`, `--gk-seed`, a fixed step) gets no device reading. It gets
-`ClockConfig.driven` once at the start (2025-01-01 00:00 UTC by default), so a script and a replay repeat on any date.
+A driven run (`Context.driven`: `--gk-script`, `--gk-record`, `--gk-capture`, a fixed step or `--gk-seed`) gets no device
+reading. It gets `ClockConfig.driven` once at the start (2025-01-01 00:00 UTC by default), and nothing at a later foreground,
+so a script and a replay repeat on any date. The same predicate keeps `engine.settings` and `engine.saves` off the disk.
 A test can raise any sample itself (`loop.eventOnce(.{ .clock = ... })`, or `observe` directly on a `Calendar`).
 
 ## What the calendar does
@@ -50,16 +51,19 @@ A test can raise any sample itself (`loop.eventOnce(.{ .clock = ... })`, or `obs
 
 | Case | Verdict | `elapsed_s` (what an offline reward counts) | Trusted `now` |
 |---|---|---|---|
-| First sample | `first` | 0 | the wall clock |
-| Same boot, wall clock agrees with the boot clock within `tolerance_s` (120) | `ok` | the wall clock's advance | follows the wall clock |
+| First sample | `first` | 0 | the wall clock (or the server time) |
+| Same boot, wall clock agrees with the boot clock within `tolerance_s` (120) | `ok` | the boot clock's advance | advances by it |
 | Same boot, wall clock behind the boot clock | `set_back` | the boot clock's advance | advances by real time only |
 | Same boot, wall clock ahead of the boot clock | `set_forward` | the boot clock's advance | advances by real time only |
-| New boot or no boot clock, wall clock forward | `ok` | the wall clock's advance | follows the wall clock |
-| New boot or no boot clock, wall clock back more than the tolerance | `set_back` | 0 | holds |
+| New boot or no boot clock, wall clock at or past `now` (less the tolerance) | `ok` | the wall clock's advance since the last sample, but never more than it is ahead of `now` | advances by it |
+| New boot or no boot clock, wall clock more than the tolerance behind `now` | `set_back` | 0 | holds |
 
-`now` never moves back, so `cal.day()` never repeats a day. After a `set_back` or `set_forward` the difference stays: the
-calendar keeps counting real seconds from where trusted time was, and the wall clock is only compared with itself from then
-on. Setting the clock back to the true time later is one more `set_back` and costs nothing.
+Trusted time is a high-water mark: it never moves back except to meet a server time. `cal.day()` is a high-water mark too (it
+holds the highest trusted local day), so it never goes back, whether the player sets the clock back, travels west or a server time
+is lower. `cal.day() != stored_day` is therefore a safe "new day" test, and so is `Observation.new_day`. After a `set_back` or
+`set_forward` inside a boot the difference stays: the calendar keeps counting real seconds, and the wall clock is compared only
+with itself from then on. Without a boot clock, `set_back` is reported at every sample until the wall clock catches up with
+`now`, and nothing is paid meanwhile, so setting the clock forward, back and forward again pays once.
 
 What it cannot do, and says so: across a reboot nothing can be compared, so a player who sets the clock forward and
 reboots gets the time. A game caps offline progress for that reason (`@min(elapsed_s, cap)`). A platform with no boot clock
@@ -77,6 +81,12 @@ month resets.
 and on Linux and Android `CLOCK_BOOTTIME` (the clock under Java's `SystemClock.elapsedRealtime`, which counts deep sleep) with
 a hash of `/proc/sys/kernel/random/boot_id`. Apple platforms report no boot clock yet. The boot id is what keeps two boots
 from being compared: without it a reboot that ran longer than the previous boot would look like a clock set forward.
+
+## Not checked on a device yet
+
+Reading `/proc/sys/kernel/random/boot_id` from an Android app is not verified here (an SELinux policy may refuse it on some
+phones). When it cannot be read the boot id is 0 and the calendar uses its no-boot-clock rules, which stay safe but cannot see a
+clock set forward. Stage 6 checks it on the phone: `gk-ctl` or a log line that prints the sample on a device.
 
 ## Prior art taken
 

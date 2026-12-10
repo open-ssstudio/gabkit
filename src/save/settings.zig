@@ -17,7 +17,7 @@ pub const Outcome = enum {
     /// The file was read, migrated if it was older.
     loaded,
     /// The file is from a newer build of the game (a downgrade) or older than `min_version`. The value is the defaults; the
-    /// next `save` sets the file aside as `.newer-<n>`.
+    /// next `save` sets the file aside as `.newer-<n>`, so the newer build can still read it.
     unsupported,
     /// The file is damaged or does not fit the struct. It was set aside as `.corrupt-<n>` (or is replaced by the next save,
     /// which keeps it as `.bak`). The value is the defaults.
@@ -57,10 +57,16 @@ pub fn Settings(comptime M: type) type {
             return .{ .value = value, .outcome = .loaded };
         }
 
-        /// Writes the settings atomically (temporary file, fsync, rename); the previous file stays as `.bak`.
+        /// Writes the settings atomically (temporary file, fsync, rename); the previous file stays as `.bak`. A file whose
+        /// module version this build cannot read is set aside as `.newer-<n>` first, never overwritten.
         pub fn save(rt: *io.Runtime, value: Data) Store.Error!void {
             var st = Store.init(rt, dir);
             defer st.deinit();
+            if (st.loadDoc(M.id)) |found| {
+                var doc = found.doc;
+                defer doc.deinit();
+                if (doc.find(M.id)) |e| if (e.version > M.version or e.version < M.min_version) try st.setAsideNewer(M.id);
+            } else |_| {}
             var doc = Doc.init(rt.gpa);
             defer doc.deinit();
             doc.put(M, value) catch |err| return switch (err) {
@@ -74,11 +80,12 @@ pub fn Settings(comptime M: type) type {
 
 fn checkPlain(comptime T: type) void {
     switch (@typeInfo(T)) {
-        .pointer => @compileError("device settings must be plain data: `" ++ @typeName(T) ++ "` is a pointer or slice (use an enum or a fixed array)"),
-        .@"struct" => |s| for (s.field_types) |F| checkPlain(F),
+        .bool, .int, .float, .@"enum", .void => {},
         .array => |a| checkPlain(a.child),
         .optional => |o| checkPlain(o.child),
-        else => {},
+        .@"struct" => |st| for (st.field_types) |F| checkPlain(F),
+        .@"union" => |u| for (u.field_types) |F| checkPlain(F),
+        else => @compileError("device settings must be plain data: `" ++ @typeName(T) ++ "` is not (use an enum or a fixed array, no slices, pointers or errors)"),
     }
 }
 
@@ -149,6 +156,16 @@ test "an older version migrates, and a newer one falls back to the defaults" {
     const old_build = try Prefs1.load(rt);
     try std.testing.expectEqual(Outcome.unsupported, old_build.outcome);
     try std.testing.expectEqual(V1{}, old_build.value);
+
+    // The old build saves its own settings: the newer file is set aside, not destroyed.
+    try Prefs1.save(rt, .{ .volume = 0.9 });
+    _ = try tmp.dir.statFile(std.testing.io, "device/settings.json.newer-1", .{});
+    try std.testing.expectEqual(@as(f32, 0.9), (try Prefs1.load(rt)).value.volume);
+    // The newer build finds its own file again after restoring it.
+    try tmp.dir.rename("device/settings.json.newer-1", tmp.dir, "device/settings.json", std.testing.io);
+    const back = try Prefs2.load(rt);
+    try std.testing.expectEqual(Outcome.loaded, back.outcome);
+    try std.testing.expectEqual(@as(f32, 0.1), back.value.master);
 }
 
 test "damaged files give the defaults, and unknown or missing fields are tolerated" {

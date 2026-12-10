@@ -330,6 +330,18 @@ fn deleteImpl(env: Env, dir: []const u8, slot: []const u8) Error!void {
     if (!any) return error.NotFound;
 }
 
+/// Sets the slot's primary file aside as `.newer-<n>` without reading it, for a file this build cannot read and must not
+/// overwrite (a module of a newer version). `NotFound` when there is none.
+pub fn setAsideNewer(s: *Store, slot: []const u8) Error!void {
+    try s.acquire(slot);
+    defer s.release(slot);
+    const env = s.rt.ioEnv();
+    const primary = try primaryPath(env.gpa, s.dir, slot);
+    defer env.gpa.free(primary);
+    if (!files.exists(env.root, env.io, primary)) return error.NotFound;
+    _ = try quarantine(env, primary, "newer");
+}
+
 /// Removes the slot's primary and backup (quarantined files stay for inspection).
 pub fn delete(s: *Store, slot: []const u8) Error!void {
     try s.acquire(slot);

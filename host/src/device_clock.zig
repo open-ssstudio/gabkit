@@ -51,7 +51,7 @@ test "engine headless: the device clock reads a plausible time" {
     if (builtin.os.tag == .linux) {
         try std.testing.expect(s.boot_s.? > 0);
         try std.testing.expect(s.boot_id != 0);
-        // The boot clock never runs behind the wall clock's own advance by more than a second over a short gap.
+        // Two reads in a row: the boot clock does not go back and the boot id is the same.
         const later = read().?;
         try std.testing.expect(later.boot_s.? >= s.boot_s.?);
         try std.testing.expectEqual(s.boot_id, later.boot_id);

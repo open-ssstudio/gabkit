@@ -205,7 +205,7 @@ a still per scene for the shot gate. It never writes the World (a scene that kee
 the same World with or without it, and its frame and event hooks do nothing while the history replays a logged frame or event. Add it with `try app.add(engine.gallery)` (docs/dev-loop.md "Effect gallery").
 
 **Device settings (`engine.settings`).** `engine.settings.load(Settings, ctx)` and `save` keep volumes, vsync, haptics and the like in
-`device/<id>.json` under the saves root, outside the World save ([device-settings.md](device-settings.md)). A driven run, and a headless run
+`device/<id>.json` under the saves root, outside the World save ([device-settings.md](device-settings.md)). A driven run (`Context.driven`: script, recording, capture, fixed step or given seed), and a headless run
 without a saves root, touch no disk.
 
 **Saves (`engine.saves`).** A game opts in by declaring `pub const Save = engine.save.WorldModule(World, .{ .version = 1 })` in its

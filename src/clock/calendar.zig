@@ -33,11 +33,12 @@ pub const Options = struct {
 pub const Verdict = enum(u8) {
     /// The first sample this calendar saw.
     first,
-    /// The wall clock agrees with the monotonic clock, or moved forward across a reboot (nothing can be checked then).
+    /// The wall clock agrees with the boot clock, or is at or past the trusted time across a reboot (nothing can be checked then).
     ok,
-    /// The wall clock is behind where it must be. Trusted time did not go back.
+    /// The wall clock is behind where it must be: behind the boot clock within one boot, or behind the trusted time otherwise. It
+    /// stays `set_back`, with no time paid, until the wall clock catches up.
     set_back,
-    /// The wall clock is ahead of where it must be (same boot only). Trusted time advanced by the monotonic clock instead.
+    /// The wall clock is ahead of the boot clock (same boot only). Trusted time advanced by the boot clock instead.
     set_forward,
 };
 
@@ -45,7 +46,7 @@ pub const Observation = struct {
     verdict: Verdict,
     /// Trusted seconds since the previous sample: what an offline reward counts. Never negative; 0 for the first.
     elapsed_s: i64,
-    /// For `set_back` and `set_forward`: how far the wall clock is off, in seconds, negative when it went back. 0 otherwise.
+    /// For `set_back` and `set_forward`: how far the wall clock is off, in seconds, negative when it is behind. 0 otherwise.
     skew_s: i64,
     /// The trusted local day moved forward.
     new_day: bool,
@@ -56,16 +57,20 @@ pub const Calendar = struct {
     seen: bool = false,
     /// Trusted unix seconds at the last sample. It only moves forward, except to meet a server time.
     now: i64 = 0,
+    /// The highest trusted local day number so far: `day` reads it, so a day is never counted twice.
+    day_high: i64 = 0,
     /// The wall clock at the last sample, unix seconds.
     wall: i64 = 0,
     utc_offset_s: i32 = 0,
     boot_s: i64 = 0,
     boot_id: u64 = 0,
 
-    /// The trusted local day number (days since 1970-01-01). Use it for daily resets: it does not go back when the player
-    /// sets the clock back, and it does not jump when they set it forward within a boot.
+    /// The trusted local day number (days since 1970-01-01). Use it for daily resets: it never goes back, not when the
+    /// player sets the clock back, changes time zone westward or a server time is lower than the trusted time, so
+    /// `cal.day() != stored_day` means a new day. It does not jump when the wall clock is set forward within a boot. Read it
+    /// only after `seen`.
     pub fn day(c: *const Calendar) i64 {
-        return date.dayOf(c.now, c.utc_offset_s);
+        return c.day_high;
     }
 
     /// The day the device's own clock shows. A forgiving game resets a stored day that is ahead of this one; a strict game
@@ -74,23 +79,23 @@ pub const Calendar = struct {
         return date.dayOf(c.wall, c.utc_offset_s);
     }
 
-    /// Seconds until the next trusted local midnight, 1 to 86400.
+    /// Seconds until the trusted day after `day()` begins, at least 1 (up to 86400, more after a time zone change westward).
     pub fn secondsUntilNextDay(c: *const Calendar) i64 {
-        return date.secondsUntilNextDay(c.now, c.utc_offset_s);
+        return (c.day_high +| 1) *| date.seconds_per_day -| (c.now +| c.utc_offset_s);
     }
 
     /// Takes the host's latest sample.
     pub fn observe(c: *Calendar, s: Sample, o: Options) Observation {
-        const before = c.day();
+        const was_seen = c.seen;
         var obs: Observation = .{ .verdict = .first, .elapsed_s = 0, .skew_s = 0, .new_day = false };
-        if (!c.seen) {
+        if (!was_seen) {
             c.now = s.unix_s;
         } else {
             obs = c.compare(s, o);
             c.now +|= obs.elapsed_s;
         }
         if (s.server_s) |server| {
-            obs.elapsed_s += @max(server -| c.now, 0);
+            if (was_seen) obs.elapsed_s +|= @max(server -| c.now, 0);
             c.now = server;
         }
         c.seen = true;
@@ -98,25 +103,28 @@ pub const Calendar = struct {
         c.utc_offset_s = s.utc_offset_s;
         c.boot_s = s.boot_s orelse 0;
         c.boot_id = if (s.boot_s == null) 0 else s.boot_id;
-        obs.new_day = obs.verdict != .first and c.day() > before;
+        const today = date.dayOf(c.now, c.utc_offset_s);
+        obs.new_day = was_seen and today > c.day_high;
+        c.day_high = if (was_seen) @max(c.day_high, today) else today;
         return obs;
     }
 
     fn compare(c: *const Calendar, s: Sample, o: Options) Observation {
-        const wall_delta = s.unix_s -| c.wall;
-        const boot = s.boot_s orelse return unchecked(wall_delta, o);
-        if (s.boot_id == 0 or s.boot_id != c.boot_id or boot < c.boot_s) return unchecked(wall_delta, o);
-        const real = boot - c.boot_s;
-        const skew = wall_delta - real;
-        if (@abs(skew) <= o.tolerance_s) return .{ .verdict = .ok, .elapsed_s = @max(wall_delta, 0), .skew_s = 0, .new_day = false };
+        const boot = s.boot_s orelse return c.unchecked(s, o);
+        if (s.boot_id == 0 or s.boot_id != c.boot_id or boot < c.boot_s) return c.unchecked(s, o);
+        const real = boot -| c.boot_s;
+        const skew = (s.unix_s -| c.wall) -| real;
+        if (@abs(skew) <= o.tolerance_s) return .{ .verdict = .ok, .elapsed_s = real, .skew_s = 0, .new_day = false };
         return .{ .verdict = if (skew < 0) .set_back else .set_forward, .elapsed_s = real, .skew_s = skew, .new_day = false };
     }
 
-    /// No monotonic clock to compare with (a reboot, or a platform without one): a wall clock that went back is seen, a
-    /// jump forward cannot be told from time passing.
-    fn unchecked(wall_delta: i64, o: Options) Observation {
-        if (wall_delta >= -o.tolerance_s) return .{ .verdict = .ok, .elapsed_s = @max(wall_delta, 0), .skew_s = 0, .new_day = false };
-        return .{ .verdict = .set_back, .elapsed_s = 0, .skew_s = wall_delta, .new_day = false };
+    /// No boot clock to compare with (a reboot, or a platform without one). The trusted time is a high-water mark: the wall clock
+    /// pays at most what it moved since the last sample and never what it is ahead of the trusted time, so setting it forward,
+    /// back and forward again pays once. A jump forward the first time cannot be told from time passing.
+    fn unchecked(c: *const Calendar, s: Sample, o: Options) Observation {
+        const behind = s.unix_s -| c.now;
+        if (behind < -o.tolerance_s) return .{ .verdict = .set_back, .elapsed_s = 0, .skew_s = behind, .new_day = false };
+        return .{ .verdict = .ok, .elapsed_s = @max(@min(s.unix_s -| c.wall, behind), 0), .skew_s = 0, .new_day = false };
     }
 };
 
@@ -136,17 +144,25 @@ test "the first sample sets the time and nothing else" {
     try std.testing.expectEqual(@as(i64, 20_089), c.day());
 }
 
-test "steady time is ok and a small correction is absorbed" {
+test "steady time is ok and a small correction pays boot time, not the correction" {
     var c: Calendar = .{};
     _ = c.observe(sample(t0, 1000), .{});
     var o = c.observe(sample(t0 + 60, 1060), .{});
     try std.testing.expectEqual(Verdict.ok, o.verdict);
     try std.testing.expectEqual(@as(i64, 60), o.elapsed_s);
-    // The network corrects the wall clock by 30 s: inside the tolerance, and the trusted time follows it.
+    // The network corrects the wall clock by 30 s: inside the tolerance, and only the 60 real seconds are paid.
     o = c.observe(sample(t0 + 60 + 60 + 30, 1120), .{});
     try std.testing.expectEqual(Verdict.ok, o.verdict);
-    try std.testing.expectEqual(@as(i64, 90), o.elapsed_s);
-    try std.testing.expectEqual(t0 + 150, c.now);
+    try std.testing.expectEqual(@as(i64, 60), o.elapsed_s);
+    try std.testing.expectEqual(t0 + 120, c.now);
+    // Moving the clock back and forth by just under the tolerance gains nothing.
+    var before = c.now;
+    for (0..4) |i| {
+        const k: i64 = @intCast(i);
+        _ = c.observe(sample(t0 + 150 - 100 + 20 * k, 1120 + 10 * (k + 1)), .{});
+    }
+    try std.testing.expect(c.now - before <= 40);
+    before = c.now;
 }
 
 test "a clock set back inside a boot holds the trusted time and counts the monotonic seconds" {
@@ -159,6 +175,7 @@ test "a clock set back inside a boot holds the trusted time and counts the monot
     try std.testing.expectEqual(@as(i64, -3 * 86_400), o.skew_s);
     try std.testing.expectEqual(t0 + 3600, c.now);
     try std.testing.expect(c.wallDay() < c.day());
+    try std.testing.expectEqual(@as(i64, 20_089), c.day()); // t0 + 1 h is still the first day
     // The next samples are consistent again, so the offset stays.
     const next = c.observe(sample(t0 - 3 * 86_400 + 3660, 4660), .{});
     try std.testing.expectEqual(Verdict.ok, next.verdict);
@@ -192,14 +209,37 @@ test "a reboot cannot be checked: forward is believed, back is held" {
     try std.testing.expectEqual(t0 + 36_000, c.now);
 }
 
-test "without a boot clock only a wall clock set back is seen" {
+test "without a boot clock the trusted time is a high-water mark" {
     var c: Calendar = .{};
     _ = c.observe(.{ .unix_s = t0 }, .{});
     var o = c.observe(.{ .unix_s = t0 + 5 * 86_400 }, .{});
     try std.testing.expectEqual(Verdict.ok, o.verdict);
+    try std.testing.expectEqual(@as(i64, 5 * 86_400), o.elapsed_s);
     o = c.observe(.{ .unix_s = t0 }, .{});
     try std.testing.expectEqual(Verdict.set_back, o.verdict);
+    try std.testing.expectEqual(@as(i64, 0), o.elapsed_s);
     try std.testing.expectEqual(t0 + 5 * 86_400, c.now);
+    // Forward again by the same amount: it was paid already.
+    o = c.observe(.{ .unix_s = t0 + 5 * 86_400 }, .{});
+    try std.testing.expectEqual(@as(i64, 0), o.elapsed_s);
+    // Real time then passes normally.
+    o = c.observe(.{ .unix_s = t0 + 5 * 86_400 + 90 }, .{});
+    try std.testing.expectEqual(@as(i64, 90), o.elapsed_s);
+    // While the wall clock is still behind, nothing is paid, however it creeps.
+    _ = c.observe(.{ .unix_s = t0 }, .{});
+    o = c.observe(.{ .unix_s = t0 + 3600 }, .{});
+    try std.testing.expectEqual(Verdict.set_back, o.verdict);
+    try std.testing.expectEqual(@as(i64, 0), o.elapsed_s);
+}
+
+test "a set-forward inside a boot, then a reboot, pays only the real time" {
+    var c: Calendar = .{};
+    _ = c.observe(sample(t0, 1000), .{});
+    _ = c.observe(sample(t0 + 5 * 86_400, 1100), .{});
+    const o = c.observe(.{ .unix_s = t0 + 5 * 86_400 + 600, .boot_s = 50, .boot_id = 9 }, .{});
+    try std.testing.expectEqual(Verdict.ok, o.verdict);
+    try std.testing.expectEqual(@as(i64, 600), o.elapsed_s);
+    try std.testing.expectEqual(t0 + 700, c.now);
 }
 
 test "new day follows the trusted local day and the zone" {
@@ -213,6 +253,43 @@ test "new day follows the trusted local day and the zone" {
     // Travelling west puts the same instant on the earlier day: the day does not count as new.
     o = c.observe(.{ .unix_s = t0 + 24 * 3600 + 120, .utc_offset_s = -8 * 3600 }, .{});
     try std.testing.expect(!o.new_day);
+    try std.testing.expectEqual(@as(i64, 20_090), c.day());
+    try std.testing.expect(c.secondsUntilNextDay() > 86_400);
+    // Back east, the same trusted day is not new either.
+    o = c.observe(.{ .unix_s = t0 + 24 * 3600 + 180 }, .{});
+    try std.testing.expect(!o.new_day);
+}
+
+test "the day never goes back, even for a lower server time" {
+    var c: Calendar = .{};
+    _ = c.observe(.{ .unix_s = t0 + 2 * 86_400 + 3600 }, .{});
+    try std.testing.expectEqual(@as(i64, 20_091), c.day());
+    const o = c.observe(.{ .unix_s = t0 + 2 * 86_400 + 3660, .server_s = t0 }, .{});
+    try std.testing.expectEqual(t0, c.now);
+    try std.testing.expectEqual(@as(i64, 20_091), c.day());
+    try std.testing.expect(!o.new_day);
+    try std.testing.expect(c.secondsUntilNextDay() >= 1);
+}
+
+test "a server time on the first sample sets the time and pays nothing" {
+    var c: Calendar = .{};
+    const o = c.observe(.{ .unix_s = t0, .server_s = t0 + 7200 }, .{});
+    try std.testing.expectEqual(Verdict.first, o.verdict);
+    try std.testing.expectEqual(@as(i64, 0), o.elapsed_s);
+    try std.testing.expectEqual(t0 + 7200, c.now);
+}
+
+test "crafted samples do not trap" {
+    var c: Calendar = .{};
+    const big = std.math.maxInt(i64);
+    const small = std.math.minInt(i64);
+    _ = c.observe(.{ .unix_s = big, .boot_s = small, .boot_id = 1, .utc_offset_s = std.math.maxInt(i32) }, .{});
+    _ = c.observe(.{ .unix_s = small, .boot_s = big, .boot_id = 1, .utc_offset_s = std.math.minInt(i32) }, .{});
+    _ = c.observe(.{ .unix_s = 0, .boot_s = small, .boot_id = 1, .server_s = big }, .{});
+    _ = c.observe(.{ .unix_s = big, .server_s = small }, .{});
+    _ = c.day();
+    _ = c.wallDay();
+    _ = c.secondsUntilNextDay();
 }
 
 test "a server time wins over the device clock" {

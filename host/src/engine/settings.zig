@@ -1,9 +1,10 @@
 //! Device settings at the per-user directory: `load` and `save` for a `gk_save.Settings(Module)` type. The file is
 //! `device/<id>.json` beside `saves/`, in the directory the saves plugin uses (`State.root`, or `SDL_GetPrefPath`).
 //!
-//! A driven run (script, recording, given seed) and a headless run with no `State.root` read nothing and write nothing: `load`
-//! answers the defaults as `.fresh`, so a script gives the same result on every machine. The call is synchronous and small;
-//! call `save` when the player changes a setting, not every frame.
+//! A driven run (`Context.driven`) and a headless run with no `State.root` read nothing and write nothing: `load` answers the
+//! defaults as `.fresh`, so a script gives the same result on every machine. `save` also does nothing while a logged event is
+//! replayed or the World is held in the past (`App.past`, `App.inHistory`): the change was written when it first happened. The
+//! call is synchronous and small; call `save` when the player changes a setting, not every frame.
 
 const std = @import("std");
 const saves = @import("saves.zig");
@@ -31,7 +32,8 @@ pub fn load(comptime Settings: type, ctx: *Ctx) !Settings.Loaded {
 /// Writes the settings atomically. Does nothing in a run that must not touch the disk.
 pub fn save(comptime Settings: type, ctx: *Ctx, value: Settings.Data) !void {
     var root: ?[]const u8 = null;
-    if (!available(ctx, &root)) return;
+    const app = appOf(ctx);
+    if (app.past or app.inHistory() or !available(ctx, &root)) return;
     const rt = try saves.openRuntimeAt(appOf(ctx), root);
     defer rt.destroy();
     try Settings.save(rt, value);

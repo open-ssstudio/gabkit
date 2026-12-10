@@ -76,6 +76,25 @@ test "engine headless: clock, Event.clock reaches the game, and a replay sees th
     try testing.expectEqual(head, loop.hash());
 }
 
+test "engine headless: clock, Event.clock is logged after finger, and a sample round-trips with and without its optionals" {
+    const tags = @typeInfo(engine.Event).@"union".field_names;
+    try testing.expectEqual(tags.len - 1, std.meta.fieldIndex(engine.Event, "clock").?);
+    try testing.expectEqual(std.meta.fieldIndex(engine.Event, "finger").? + 1, std.meta.fieldIndex(engine.Event, "clock").?);
+    const samples = [_]gk_clock.Sample{
+        .{ .unix_s = t0 },
+        .{ .unix_s = t0, .boot_s = 9, .boot_id = 4, .utc_offset_s = -3600, .server_s = t0 + 5 },
+        .{ .unix_s = -1, .boot_s = null, .server_s = 7 },
+    };
+    var buf: [128]u8 = undefined;
+    var store: history.EventStore = .{};
+    for (samples) |sample| {
+        const bytes = history.encodeEvent(&buf, .{ .clock = sample }).?;
+        try testing.expectEqual(@as(u8, @intCast(std.meta.fieldIndex(engine.Event, "clock").?)), bytes[0]);
+        const back = history.decodeEvent(bytes, &store).?;
+        try testing.expectEqual(sample, back.clock);
+    }
+}
+
 const Prefs = save.Settings(save.Module(struct { master: f32 = 1, haptics: bool = true }, .{ .id = "settings", .version = 1 }));
 
 const SettingsGame = struct {

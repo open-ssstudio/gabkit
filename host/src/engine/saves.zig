@@ -118,11 +118,12 @@ pub const State = struct {
         s.apply = null;
     }
 
-    /// A run whose start the game does not own: a script, a recording, a given seed or `--gk-restore`.
+    /// A run whose start the game does not own: `Context.driven` (a script, a recording, a capture, a fixed step or a given seed)
+    /// or `--gk-restore`.
     pub fn driven(ctx: *const Ctx) bool {
         if (appOf(ctx).restored) return true;
         const hc = hostOf(ctx) orelse return false;
-        return hc.agent.has_script or hc.agent.recording() or hc.agent_seed != null;
+        return hc.driven();
     }
 
     /// Whether a save could be written now, apart from a failed load.
@@ -178,7 +179,7 @@ pub const State = struct {
     }
 
     fn loadSlot(s: *State, ctx: *Ctx, apply: Apply) !bool {
-        const rt = try s.openRuntime(appOf(ctx));
+        const rt = try openRuntimeAt(appOf(ctx), s.root);
         defer rt.destroy();
         var store = save.Store.init(rt, save.store.default_dir);
         defer store.deinit();
@@ -204,7 +205,7 @@ pub const State = struct {
         const app = appOf(ctx);
         if (app.live or driven(ctx)) return;
         if (hostOf(ctx) == null and s.root == null) return;
-        const rt = s.openRuntime(app) catch return;
+        const rt = openRuntimeAt(app, s.root) catch return;
         defer rt.destroy();
         _ = s.signerFor(rt, true);
     }
@@ -243,10 +244,6 @@ pub const State = struct {
         s.signer = null;
     }
 
-    fn openRuntime(s: *const State, app: *app_mod.App) !*io.Runtime {
-        return openRuntimeAt(app, s.root);
-    }
-
     /// `skip_same`: a lifecycle save skips a document identical to the last one written.
     fn write(s: *State, ctx: *Ctx, skip_same: bool) !void {
         const app = appOf(ctx);
@@ -267,7 +264,7 @@ pub const State = struct {
         if (skip_same and s.last_key == key) return;
         // Opening the directory and the fsync can outlast the freeze watchdog's threshold.
         host.watchdog.allowStall(save_grace_ms);
-        const rt = try s.openRuntime(app);
+        const rt = try openRuntimeAt(app, s.root);
         defer rt.destroy();
         var store = save.Store.init(rt, save.store.default_dir);
         defer store.deinit();
