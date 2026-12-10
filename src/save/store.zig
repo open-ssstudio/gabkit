@@ -330,16 +330,25 @@ fn deleteImpl(env: Env, dir: []const u8, slot: []const u8) Error!void {
     if (!any) return error.NotFound;
 }
 
-/// Sets the slot's primary file aside as `.newer-<n>` without reading it, for a file this build cannot read and must not
-/// overwrite (a module of a newer version). `NotFound` when there is none.
-pub fn setAsideNewer(s: *Store, slot: []const u8) Error!void {
+/// Why `setAside` moved a file.
+pub const Aside = enum { newer, older };
+
+/// Sets the slot's file aside without reading it, as `<file>.newer-<n>` or `<file>.older-<n>`, for a file this build cannot read
+/// and must not overwrite (a module of a newer version, or older than it can migrate). `source` says which file: the primary
+/// `<slot>.json` or its `.bak`, as a load reported it. Nothing happens when that file is not there.
+pub fn setAside(s: *Store, slot: []const u8, source: Source, comptime why: Aside) Error!void {
     try s.acquire(slot);
     defer s.release(slot);
     const env = s.rt.ioEnv();
     const primary = try primaryPath(env.gpa, s.dir, slot);
     defer env.gpa.free(primary);
-    if (!files.exists(env.root, env.io, primary)) return error.NotFound;
-    _ = try quarantine(env, primary, "newer");
+    const path = switch (source) {
+        .primary => primary,
+        .backup => std.fmt.allocPrint(env.gpa, "{s}.bak", .{primary}) catch return error.OutOfMemory,
+    };
+    defer if (source == .backup) env.gpa.free(path);
+    if (!files.exists(env.root, env.io, path)) return;
+    _ = try quarantine(env, path, @tagName(why));
 }
 
 /// Removes the slot's primary and backup (quarantined files stay for inspection).

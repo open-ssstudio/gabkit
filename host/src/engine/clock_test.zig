@@ -32,7 +32,7 @@ const ClockGame = struct {
                 const seen = world.cal.observe(sample, .{});
                 world.offline_s += seen.elapsed_s;
                 if (seen.verdict == .set_back) world.set_backs += 1;
-                if (world.cal.day() != world.last_claim) {
+                if (world.cal.day() > world.last_claim) {
                     world.last_claim = world.cal.day();
                     world.days_claimed += 1;
                 }

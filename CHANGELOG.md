@@ -9,7 +9,7 @@
   device clock was set back or forward, using the boot clock and a boot id. Day math: `dayOf`, `weekday`, `weekOf`, `civil`. The host
   reads the clocks with `host.device_clock` and delivers `Event.clock` when the game sets `Config.clock`, so a replay records the
   wall clock as input. A driven run gets a fixed sample ([clock.md](docs/clock.md)).
-- `Store.setAsideNewer(slot)` sets a slot's file aside as `.newer-<n>` without reading it. `host.app.Context.driven()` is the one test for a
+- `Store.setAside(slot, source, why)` sets a slot's file or its `.bak` aside as `.newer-<n>` or `.older-<n>` without reading it. `host.app.Context.driven()` is the one test for a
   run that is not the player's (script, recording, given seed), as `engine.saves` and the engine's seed rule already used it; `engine.settings` and
   `Config.clock` follow it.
 - `gk_save.Settings(Module)` and `engine.settings.load` and `save`: a typed, versioned device settings file (`device/<id>.json`)

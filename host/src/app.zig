@@ -108,7 +108,7 @@ pub const ClockConfig = struct {
     /// Seconds between samples while the app runs. One is also raised at the first frame and at every return to the
     /// foreground.
     period_s: u32 = 60,
-    /// What a driven run (`Context.driven`: a script, a recording or a given seed) gets instead of the
+    /// What a driven run (`Context.driven`: a script, a recording or a given seed, or any fixed step) gets instead of the
     /// device's clocks, once at the start, so it repeats on any date: 2025-01-01 00:00 UTC.
     driven: gk_clock.Sample = .{ .unix_s = 1_735_689_600, .boot_s = 0, .boot_id = 1 },
 };
@@ -633,6 +633,12 @@ pub const Context = struct {
     /// settings and no save, and takes no OS seed (docs/clock.md, docs/engine.md "Saves").
     pub fn driven(ctx: *const Context) bool {
         return ctx.agent.has_script or ctx.agent.recording() or ctx.agent_seed != null;
+    }
+
+    /// `driven`, or a fixed step (`--gk-fixed-step`, `--gk-capture`): such a run gets `ClockConfig.driven` instead of the device's
+    /// clocks, so a capture does not depend on the date. Saves, device settings and the seed keep `driven` alone.
+    fn clockDriven(ctx: *const Context) bool {
+        return ctx.driven() or ctx.agent.fixed_hz != null;
     }
 
     /// Asks `claims(userdata, pos)` once at each contact's down whether UI claims it (`Finger.captured`). A dev tools press
@@ -1162,7 +1168,7 @@ pub fn Callbacks(comptime Game: type) type {
                 ctx.syncGestures();
                 try deliverGame(state, .{ .resized = ctx.metrics });
                 // A driven run got its one sample at the start.
-                ctx.clock_due = !ctx.driven();
+                ctx.clock_due = !ctx.clockDriven();
                 try deliverGame(state, .foreground);
             }
             if (life.terminating) {
@@ -1435,7 +1441,7 @@ pub fn Callbacks(comptime Game: type) type {
         fn pollClock(state: *State, now: u64) !void {
             const ctx = &state.ctx;
             const cfg = ctx.clock_cfg orelse return;
-            const driven = ctx.driven();
+            const driven = ctx.clockDriven();
             if (!ctx.clock_due and (driven or now < ctx.clock_next_ns)) return;
             ctx.clock_due = false;
             ctx.clock_next_ns = now +| @as(u64, cfg.period_s) * std.time.ns_per_s;

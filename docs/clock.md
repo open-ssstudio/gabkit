@@ -29,7 +29,7 @@ pub fn event(world: *World, ctx: *engine.Ctx, ev: engine.Event) !void {
             const seen = world.cal.observe(sample, .{});
             world.offline_s += @min(seen.elapsed_s, max_offline_s); // trusted seconds since the last sample
             if (seen.verdict == .set_back) world.flagged = true;     // a game decides what to do about it
-            if (world.cal.day() != world.last_daily) { world.last_daily = world.cal.day(); /* new day */ }
+            if (world.cal.day() > world.last_daily) { world.last_daily = world.cal.day(); /* new day */ }
         },
         else => {},
     }
@@ -40,9 +40,9 @@ pub fn event(world: *World, ctx: *engine.Ctx, ev: engine.Event) !void {
 `period_s` (60 by default). Until the first event the calendar is empty (`cal.seen == false`): a game shows no daily
 state yet. The calendar adds no per-frame work and allocates nothing.
 
-A driven run (`Context.driven`: `--gk-script`, `--gk-record` or `--gk-seed`) gets no device
-reading. It gets `ClockConfig.driven` once at the start (2025-01-01 00:00 UTC by default), and nothing at a later foreground,
-so a script and a replay repeat on any date. The same predicate keeps `engine.settings` and `engine.saves` off the disk.
+A driven run (`Context.driven`: `--gk-script`, `--gk-record` or `--gk-seed`, and also any fixed step, so `--gk-capture` and
+`--gk-fixed-step` runs do not depend on the date) gets no device reading. It gets `ClockConfig.driven` once at the start (2025-01-01 00:00 UTC by default), and nothing at a later foreground,
+so a script and a replay repeat on any date. Only the clock treats a fixed step as driven: `engine.settings`, `engine.saves` and the seed rule use `Context.driven` alone.
 A test can raise any sample itself (`loop.eventOnce(.{ .clock = ... })`, or `observe` directly on a `Calendar`).
 
 ## What the calendar does
@@ -55,20 +55,28 @@ A test can raise any sample itself (`loop.eventOnce(.{ .clock = ... })`, or `obs
 | Same boot, wall clock agrees with the boot clock within `tolerance_s` (120) | `ok` | the boot clock's advance | advances by it |
 | Same boot, wall clock behind the boot clock | `set_back` | the boot clock's advance | advances by real time only |
 | Same boot, wall clock ahead of the boot clock | `set_forward` | the boot clock's advance | advances by real time only |
-| New boot or no boot clock, wall clock at or past `now` (less the tolerance) | `ok` | the wall clock's advance since the last sample, but never more than it is ahead of `now` | advances by it |
-| New boot or no boot clock, wall clock more than the tolerance behind `now` | `set_back` | 0 | holds |
+| New boot or no boot clock, wall clock not more than the tolerance below the highest wall clock seen (`wall_high`) | `ok` | how far the wall clock rose above `wall_high`, if it did | advances by it |
+| New boot or no boot clock, wall clock more than the tolerance below `wall_high` | `set_back` | 0 | holds |
 
-Trusted time is a high-water mark: it never moves back except to meet a server time. `cal.day()` is a high-water mark too (it
-holds the highest trusted local day), so it never goes back, whether the player sets the clock back, travels west or a server time
-is lower. `cal.day() != stored_day` is therefore a safe "new day" test, and so is `Observation.new_day`. After a `set_back` or
+`now` is not the wall time. It is the first sample's time plus every second paid since, until a server sample sets it (and that
+sample pays the gap once, when `now` was behind). `now` and `cal.day()` never move back, except to meet a server sample: it
+sets `now`, and it sets `day()` to the server's day, so a day that a wrong wall clock pushed ahead comes back. Test a new day
+with `cal.day() > stored_day` (or `Observation.new_day`), never `!=`, so a stored day that is ahead waits for the real one.
+Otherwise `day()` holds the highest trusted day: a clock set back or a trip west does not lower it. After a `set_back` or
 `set_forward` inside a boot the difference stays: the calendar keeps counting real seconds, and the wall clock is compared only
-with itself from then on. Without a boot clock, `set_back` is reported at every sample until the wall clock catches up with
-`now`, and nothing is paid meanwhile, so setting the clock forward, back and forward again pays once.
+with itself from then on.
+
+Without a boot clock only the wall clock rising above `wall_high` pays. The server never changes `wall_high`, so setting the
+clock forward, back and forward again pays once, however often the player goes online in between, and a device clock that is
+steadily slow is not behind its own past (the check never compares it with the server). `set_back` is reported at every sample
+until the wall clock catches up with `wall_high`, and nothing is paid meanwhile.
 
 What it cannot do, and says so: across a reboot nothing can be compared, so a player who sets the clock forward and
 reboots gets the time. A game caps offline progress for that reason (`@min(elapsed_s, cap)`). A platform with no boot clock
 (Windows, and Apple platforms until a boot id is read there) sees a clock set back but not one set forward. A server time
-closes both: set `Sample.server_s` (the host leaves it empty) from the game's own time call, and `now` takes it.
+closes both: set `Sample.server_s` (the host leaves it empty) from the game's own time call, and `now` takes it. One honest loss
+remains: if the network corrects the wall clock back by more than the tolerance and the device then reboots, the next samples are
+`set_back` and pay nothing until the wall clock climbs back past its old high, which costs that player the size of the correction.
 
 Two days a game can use: `cal.day()` is trusted and strict (a clock set back locks a daily until real time catches up);
 `cal.wallDay()` is what the device shows, for a forgiving game that resets a stored day that is ahead of it when the verdict

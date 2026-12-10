@@ -17,7 +17,7 @@ pub const Outcome = enum {
     /// The file was read, migrated if it was older.
     loaded,
     /// The file is from a newer build of the game (a downgrade) or older than `min_version`. The value is the defaults; the
-    /// next `save` sets the file aside as `.newer-<n>`, so the newer build can still read it.
+    /// next `save` sets the file aside as `.newer-<n>` (`.older-<n>` for a too old one), so it is not destroyed.
     unsupported,
     /// The file is damaged or does not fit the struct. It was set aside as `.corrupt-<n>` (or is replaced by the next save,
     /// which keeps it as `.bak`). The value is the defaults.
@@ -58,14 +58,18 @@ pub fn Settings(comptime M: type) type {
         }
 
         /// Writes the settings atomically (temporary file, fsync, rename); the previous file stays as `.bak`. A file whose
-        /// module version this build cannot read is set aside as `.newer-<n>` first, never overwritten.
+        /// module version this build cannot read is set aside first as `.newer-<n>` (or `.older-<n>`), never overwritten; the
+        /// file is kept for recovery by hand, and so is a `.bak` that holds such a version.
         pub fn save(rt: *io.Runtime, value: Data) Store.Error!void {
             var st = Store.init(rt, dir);
             defer st.deinit();
             if (st.loadDoc(M.id)) |found| {
                 var doc = found.doc;
                 defer doc.deinit();
-                if (doc.find(M.id)) |e| if (e.version > M.version or e.version < M.min_version) try st.setAsideNewer(M.id);
+                if (doc.find(M.id)) |e| {
+                    if (e.version > M.version) try st.setAside(M.id, found.source, .newer);
+                    if (e.version < M.min_version) try st.setAside(M.id, found.source, .older);
+                }
             } else |_| {}
             var doc = Doc.init(rt.gpa);
             defer doc.deinit();
@@ -166,6 +170,26 @@ test "an older version migrates, and a newer one falls back to the defaults" {
     const back = try Prefs2.load(rt);
     try std.testing.expectEqual(Outcome.loaded, back.outcome);
     try std.testing.expectEqual(@as(f32, 0.1), back.value.master);
+}
+
+test "a newer version that is only in the backup is set aside too" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rt = try testRt(&tmp);
+    defer rt.destroy();
+
+    try Prefs2.save(rt, .{ .master = 0.2 });
+    try Prefs2.save(rt, .{ .master = 0.3 });
+    try tmp.dir.deleteFile(std.testing.io, "device/settings.json");
+    // Only settings.json.bak is left, and it is newer than this build.
+    try std.testing.expectEqual(Outcome.unsupported, (try Prefs1.load(rt)).outcome);
+    try Prefs1.save(rt, .{ .volume = 0.5 });
+    _ = try tmp.dir.statFile(std.testing.io, "device/settings.json.bak.newer-1", .{});
+    try Prefs1.save(rt, .{ .volume = 0.6 });
+    try std.testing.expectEqual(@as(f32, 0.6), (try Prefs1.load(rt)).value.volume);
+    // Saving twice more never fails and never touches the kept file.
+    try Prefs1.save(rt, .{ .volume = 0.7 });
+    _ = try tmp.dir.statFile(std.testing.io, "device/settings.json.bak.newer-1", .{});
 }
 
 test "damaged files give the defaults, and unknown or missing fields are tolerated" {

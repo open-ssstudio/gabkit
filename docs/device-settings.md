@@ -35,7 +35,7 @@ try Prefs.save(rt, value);
   their settings away. Only a failing file system is an error. `engine.settings` reads and writes nothing in a driven run
   (`Context.driven`: script, recording, given seed), and in a headless run without a saves root, so a script
   gives the same result on every machine. `save` also does nothing while the history replays an event or the World is in the past.
-  A file whose module version this build cannot read is set aside by the next `save` as `.newer-<n>` (`Store.setAsideNewer`).
+  A file whose module version this build cannot read is set aside by the next `save` as `.newer-<n>` (`.older-<n>` when it is older than `min_version`; a `.bak` that holds such a version becomes `.bak.newer-<n>`, `Store.setAside`). Nothing deletes these files: they are kept so a person can recover them by hand.
   The first language launch is C5's job, not this module's: use `.fresh` to pick it.
 - A setting that changes the simulation does not belong here. These are applied to the host (audio, swapchain) or to
   presentation, so replays are unaffected.
