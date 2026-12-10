@@ -3301,9 +3301,10 @@ test "threaded callback pans voices while the producer changes pan through setVo
             std.atomic.spinLoopHint();
         };
         while (!(try mixer.setVoice(handle, .{ .pan = 1 }))) std.atomic.spinLoopHint();
-        // The panned final voice is audible once the callback has applied its commands.
-        var spins: usize = 0;
-        while (!stress.saw_final.load(.acquire) and spins < 200_000_000) : (spins += 1) std.atomic.spinLoopHint();
+        // The panned final voice is audible once the callback has applied its commands. A deadline, not a spin count:
+        // under load the consumer thread can wait a long time for a core.
+        const deadline = sdl.SDL_GetTicks() + 20_000;
+        while (!stress.saw_final.load(.acquire) and sdl.SDL_GetTicks() < deadline) std.Thread.yield() catch {};
     }
     try std.testing.expect(stress.saw_final.load(.acquire));
 }
@@ -3344,7 +3345,11 @@ test "threaded callback swaps clips while the producer reloads and reclaims them
             const len: usize = if (i % 3 == 0) 10 else 100 + (i * 37) % 6000;
             const frames = try allocator.alloc(Frame, len);
             @memset(frames, .{ @as(f32, @floatFromInt(i % 10)) / 10, 0 });
-            while (!(try mixer.replaceClip(clip, frames))) std.atomic.spinLoopHint();
+            // A full ring makes `replaceClip` free the frames and return false, so wait for room first instead of
+            // retrying with freed frames: under load the consumer can fall behind until the ring fills. Only this
+            // thread pushes, so the room stays.
+            while (!mixer.commandsHaveRoom()) std.atomic.spinLoopHint();
+            try std.testing.expect(try mixer.replaceClip(clip, frames));
             queued += 1;
             _ = mixer.reclaimClips();
             if (i % 50 == 0) _ = try mixer.play(clip, .{});
