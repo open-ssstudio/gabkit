@@ -37,9 +37,12 @@ Three readers use it:
 matrix or struct: it keeps its bytes, cannot be set from a screen and gets a byte array in `Params`). A shader without the
 block has `size = 0` and no members.
 
-Rules (`Layout.problem`): the block is at most 64 bytes; every member is 4-byte aligned, inside the block, named, and
-overlaps no other; a member named `node_size` is a `vec2` and one named `time` a `float` (the runtime fills both: the node's
-size in device pixels and the screen's clock in seconds).
+Rules (`Layout.problem`): the block is at most 64 bytes and a multiple of 4; every member is 4-byte aligned, inside the
+block, named, and overlaps no other; no two members share a name, and no member is named like `_0` (the padding names
+`Params` generates); a member named `node_size` is a `vec2` and one named `time` a `float` (the runtime fills both: the
+node's size in device pixels and the screen's clock in seconds). `material_layout.read` parses a file and applies these
+rules plus the two about `name` (not a built-in's, not another layout's); the bake tool, UI hot reload, the UI editor and
+the shader reloader all read layout files through it, so a bad file is a diagnostic, never a panic.
 
 The layout hash (`material_layout.hash`) is Wyhash seeded with the version over the size and, for each member in file
 order, the name's length (u32), the name, the kind's ordinal (u8), the offset (u16) and the byte size (u16), all

@@ -1089,17 +1089,26 @@ value against the shader's parameter layout:
   `#RRGGBBAA` or a palette token, RGBA 0 to 1), `int` and `uint` whole numbers. `node_size` (a `vec2`) and `time` (a
   float) are filled by the runtime, the node's size in device pixels and the screen's clock, and cannot be set. Arrays,
   matrices and structs keep their bytes and cannot be set from a screen.
-- **Each node has its own copy.** A node that names a preset copies its 64-byte block when the screen is created.
+- **Each node has its own copy.** A node that names a preset copies its 64-byte block when the screen is created (into the
+  tree's `material_blocks`, so a node without a material carries no block; a pooled item keeps its block while recycled
+  and starts again from the preset's values).
   Changing or animating a value on one node never changes another (the uGUI mistake, where `image.material` edits the
   asset every user shares, cannot happen). Nodes whose blocks hold the same bytes draw in one batch; a node with its own
   values starts a batch of its own.
 - **Clip tracks.** `.@"material.NAME"` animates a float, `vec2`, `vec3` or `vec4` member with tweens and oscillations like
   any other track. Several tracks on one node animate different members; two on overlapping bytes are refused.
 - **From code.** `Tree.setMaterialParam(node, offset, value)` writes a value at a byte offset of the node's block
-  (`@offsetOf(sheen.Params, "width")`); only that node paints again. `node_material.writeTrack(tree, index, param, value)`
+  (`@offsetOf(sheen.Params, "width")`, or `material_layout.BuiltinParams("glow")` for a built-in); only that node paints
+  again. `value` is an `f32`, `i32` or `u32`, or an array or `@Vector` of 2 to 4 of one, checked at compile time.
+  `bindMotion` has no material target yet (deferred to M6): bind a motion to a value and write it with `setMaterialParam`. `node_material.writeTrack(tree, index, param, value)`
   is what a clip player calls for a `.material` track (`Track.param` packs the offset and lane count).
 - **Rules the bake checks.** The node needs a plain `.sprite` (no fill or tile); a component instance takes its material on
-  the component's root; a preset must exist in the same document; every value must fit its member.
+  the component's root; a preset must exist in the same document; every value must fit its member. A layout file must
+  pass the same checks everywhere it is read (`material_layout.read`: the bake tool, hot reload, which also watches the
+  files, and the editor's inspector): a block of at most 64 bytes and a multiple of 4, members inside it that do not
+  overlap, no duplicate names, no built-in's name.
+- **At run time.** A fill or tile set from code on a material node draws the plain sprite (the material shaders take one
+  whole quad); the reader refuses a `.uib` that bakes one.
 
 The baked `.uib` stores the presets (`Model.materials`, each with its shader's layout hash), the blocks of nodes with
 values of their own and each node's preset ([formats/ui-bin.md](formats/ui-bin.md)). The emitted sprite command carries

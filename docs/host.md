@@ -2400,9 +2400,16 @@ const painted = try screen.collectPaint(true);
 ```
 
 `engine.ui` does this itself: it resolves a screen's presets in the render plugin's drawer at the first paint that has a
-material (and again after a reload changes them) and fills `UiLayer.materials` every frame. A shader the drawer has not
-registered fails with `error.MissingMaterialShader`, and one whose parameter block differs from the layout the screen was
-baked against (`MaterialDesc.layout_hash`) with `error.MaterialLayoutMismatch`; both log the material and shader names.
+material (and again after a hot reload swaps the screen's tree) and fills `UiLayer.materials` every frame. Headless, with
+no drawer, the layer gets no materials, since nothing draws. A shader the drawer has not registered fails with
+`error.MissingMaterialShader`, and one whose parameter block differs from the layout the screen was baked against
+(`MaterialDesc.layout_hash`) with `error.MaterialLayoutMismatch`; both log the material and shader names.
+`UiMaterials.initPlain` is the viewer's form (the UI editor uses it): such a preset is logged and draws as the plain sprite.
+
+A live shader reload reads the `NAME.layout.zon` that `shaders.sh --material` writes beside the shader and passes its hash
+to `Drawer.reloadMaterial`; without a usable file the registered hash stays. Every registration or reload moves
+`Registry.generation`, and the next `UiMaterials.fill` resolves the presets again: a preset whose shader now has another
+block draws plain, logged, until the screens are baked again (a UI hot reload with the layout files watched does that).
 
 `CommandList.material_table` has one entry per sprite that draws with a material: the preset and the node's own 64-byte
 block with `node_size` filled. `UiMaterials.fill` writes `time` (a float member of that name), picks the preset's second
@@ -2435,16 +2442,21 @@ material needs its straight variants. What the node's sprite does, the material 
   (like a layer with particles), because material runs index the frame's own table. Materials break runs as they do for
   world sprites (`Stats.material_switches`): neighbouring sprites whose material, parameters, padding and texture are the
   same bytes draw in one run, so nodes that share a preset batch, and a node with its own value starts a run of its own.
-  `zig build material-bench` (512 sprites, user instructions per frame, ReleaseFast, this machine): no material 399,679
-  to prepare in 1 draw; one shared preset 33,308 to fill and 704,972 to prepare, still 1 draw; 64 nodes with values of
-  their own 713,506 and 128 draws (each override splits the run around it); every node animated in eight interleaved
-  phase groups 714,869 to write and paint, 746,730 to prepare and 512 draws. None allocates once warm. A frame holds at
-  most 255 distinct materials (`max_frame_materials`): 256 or more nodes with different values each fail the frame
-  with `error.TooManyMaterials`. Values per instance (one run for any values) are not done.
+  A shader with a `node_size` member gets each node's own size in its block, so nodes of different sizes split runs too.
+  `zig build material-bench` (512 sprites, user instructions per frame, ReleaseFast, this machine): no material 399,695
+  to prepare in 1 draw; one shared preset 34,339 to fill and 505,194 to prepare, still 1 draw; 64 nodes with values of
+  their own 568,971 and 128 draws (each override splits the run around it); every node animated in eight interleaved
+  phase groups 718,462 to write and paint, 767,379 to prepare and 512 draws. None allocates once warm. The drawer compares
+  a sprite's material with the previous one before hashing it, which took the shared case from 704,972 and the overrides
+  case from 713,506; when every neighbour differs (the animated case) the compare costs about 3 % more than hashing alone. A frame holds at
+  most 255 distinct materials (`gpu.max_frame_materials` less the default): a UI quad past them draws with the plain
+  sprite shader, logged once per frame, and the frame goes on. Values per instance (one run for any values) are not done
+  in 0.3.0 (owner, GKIT-D289): the material ABI stays as it is, so a screen that animates many nodes to different values
+  pays one run per node and keeps them under 255 distinct blocks.
 - **Limits.** Only sprite nodes (`draw.Quad`) take a material: a nine-slice, glyphs, rect lists and 3D views draw without
-  one. A tiled or filled sprite with a material fails with `error.InvalidSpriteTile`, as a tiled world sprite does. A slot
-  past the table fails with `error.BadMaterialRef`. The bake already refuses a material on a node without a sprite, or on a
-  tiled or filled one. A material draws with the point or linear filter, never `sharp`.
+  one. A material node given a fill or tile from code draws its plain sprite (the emit gives it no material entry and the
+  drawer draws such a quad plain). A slot past the table fails with `error.BadMaterialRef`. The bake refuses a material on
+  a node without a sprite, or on a tiled or filled one, and the reader refuses a `.uib` that has one. A material draws with the point or linear filter, never `sharp`.
   The second sampler (`Material.texture`) is nearest and unmipped, as for world sprites.
 
 Tests: `host/tests/drawer.zig` draws a glow and the custom checker shader under rectangle, hard and texture masks (2D and
