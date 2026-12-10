@@ -10,6 +10,7 @@ const set_name = "tune.set";
 const reset_name = "tune.reset";
 const save_name = "tune.save";
 const mark_name = "playtest.mark";
+const bookmark_name = "playtest.bookmark";
 const query_name = "tune";
 const log_name = "log";
 /// The query has its own name: an action and a query sharing one name are ambiguous in `help`.
@@ -47,7 +48,7 @@ pub fn addCommand(item: *Binding, agent: *Agent) !void {
 
 pub fn attach(dev: *Dev, agent: *Agent) !void {
     if (2 + dev.commands.command_count > Agent.max_commands - agent.command_count or
-        agent.action_count + 3 > Agent.max_commands or
+        agent.action_count + 4 > Agent.max_commands or
         agent.query_count + 2 > Agent.max_queries) return error.TooManyCommands;
     try checkName(agent, set_name);
     try checkName(agent, log_name);
@@ -55,6 +56,7 @@ pub fn attach(dev: *Dev, agent: *Agent) !void {
     try checkName(agent, reset_name);
     try checkName(agent, save_name);
     try checkName(agent, mark_name);
+    try checkName(agent, bookmark_name);
     for (agent.queries[0..agent.query_count]) |entry| {
         if (std.mem.eql(u8, entry.name, query_name) or std.mem.eql(u8, entry.name, log_query_name)) return error.DuplicateCommand;
     }
@@ -73,6 +75,14 @@ pub fn attach(dev: *Dev, agent: *Agent) !void {
         .args = &.{.{ .name = "note", .type = "string", .required = false, .doc = "What felt wrong or right here. Its words name the folder." }},
         .example = "gk-ctl mark too fast on wave 3",
     }, markAction);
+    try agent.registerAction(bookmark_name, dev, .{
+        .description = "Named states in the dev tools: list them (bookmarks from history save and the play-test marks), save the run as one, jump to one (paused in history, Play branches) or delete one. A file from another build says so and does not load.",
+        .args = &.{
+            .{ .name = "op", .type = "string", .required = false, .doc = "list (default), save, jump or delete." },
+            .{ .name = "name", .type = "string", .required = false, .doc = "The bookmark. save without a name picks bm-DATE-TIME." },
+        },
+        .example = "gk-ctl bookmark jump before-boss",
+    }, bookmarkAction);
     try agent.registerAction(log_name, dev, .{
         .description = "Read the dev tools log (the console drawer's entries) with filters. Entries are oldest first; pass the last seq back as after to read only newer ones.",
         .args = &.{
@@ -120,7 +130,7 @@ pub fn detach(dev: *Dev, agent: *Agent) void {
 
     var actions: u16 = 0;
     for (agent.actions[0..agent.action_count]) |entry| {
-        if ((entry.run == set or entry.run == logAction or entry.run == markAction) and entry.userdata == userdata) continue;
+        if ((entry.run == set or entry.run == logAction or entry.run == markAction or entry.run == bookmarkAction) and entry.userdata == userdata) continue;
         agent.actions[actions] = entry;
         actions += 1;
     }
@@ -221,6 +231,48 @@ fn markAction(ctx: ?*anyopaque, raw: []const u8, writer: *std.Io.Writer) !void {
     try writer.writeAll("{\"ok\":true,\"dir\":");
     try std.json.Stringify.value(saved.dir, .{}, writer);
     try writer.print(",\"state\":{s}}}", .{if (saved.state) "true" else "false"});
+}
+
+const BookmarkArgs = struct { op: []const u8 = "list", name: []const u8 = "" };
+
+fn bookmarkAction(ctx: ?*anyopaque, raw: []const u8, writer: *std.Io.Writer) !void {
+    const args = std.mem.trim(u8, raw, whitespace);
+    var scratch: [2048]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
+    const parsed: BookmarkArgs = if (args.len == 0) .{} else try std.json.parseFromSliceLeaky(BookmarkArgs, fixed.allocator(), args, .{ .ignore_unknown_fields = true });
+    const dev = owner(ctx);
+    const Op = enum { list, save, jump, delete };
+    const op = std.meta.stringToEnum(Op, parsed.op) orelse return Agent.writeFailure(writer, "invalid_arg", "op is list, save, jump or delete", "Send {\"op\":\"list\"}.");
+    var text: [320]u8 = undefined;
+    if (op != .list and op != .save and parsed.name.len == 0) return Agent.writeFailure(writer, "invalid_arg", "that op needs a name", "Send {\"op\":\"jump\",\"name\":\"before-boss\"}.");
+    var auto: [40]u8 = undefined;
+    switch (op) {
+        .list => {
+            dev.bookmarkRefresh();
+            const state = dev.bookmark_state orelse return error.DevtoolsNotInitialized;
+            try writer.writeAll("{\"ok\":true,\"bookmarks\":[");
+            for (state.list(), 0..) |*e, i| {
+                if (i != 0) try writer.writeByte(',');
+                try std.json.Stringify.value(.{ .name = e.name(), .kind = @tagName(e.kind), .tick = e.tick, .compat = @tagName(e.compat), .loadable = e.compat.loadable(), .note = e.compat.describe(), .file = e.file() }, .{}, writer);
+            }
+            try writer.print("],\"more\":{d}}}", .{state.more});
+        },
+        .save => {
+            const chosen = if (parsed.name.len != 0) parsed.name else dev.bookmarkAutoName(&auto) catch |err| return Agent.writeFailure(writer, "rejected", Dev.bookmarkMessage(&text, err, parsed.name), "See the dev tools log.");
+            const tick = dev.bookmarkSave(chosen) catch |err| return Agent.writeFailure(writer, "rejected", Dev.bookmarkMessage(&text, err, chosen), "See the dev tools log.");
+            try writer.writeAll("{\"ok\":true,\"name\":");
+            try std.json.Stringify.value(chosen, .{}, writer);
+            try writer.print(",\"tick\":{d}}}", .{tick});
+        },
+        .jump => {
+            const tick = dev.bookmarkJump(parsed.name) catch |err| return Agent.writeFailure(writer, "rejected", Dev.bookmarkMessage(&text, err, parsed.name), "gk-ctl bookmark list says which files load.");
+            try writer.print("{{\"ok\":true,\"tick\":{d}}}", .{tick});
+        },
+        .delete => {
+            dev.bookmarkDelete(parsed.name) catch |err| return Agent.writeFailure(writer, "rejected", Dev.bookmarkMessage(&text, err, parsed.name), "gk-ctl bookmark list shows the names.");
+            try writer.writeAll("{\"ok\":true}");
+        },
+    }
 }
 
 fn logAction(ctx: ?*anyopaque, raw: []const u8, writer: *std.Io.Writer) !void {
