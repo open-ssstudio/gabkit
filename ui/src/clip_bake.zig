@@ -31,6 +31,7 @@ const Output = struct {
 pub fn run(gpa: Allocator, diag: *zon.Diagnostics, inputs: []const bake.Input, docs: []uib.Document, model: *uib.Model, palette: bake.Palette) !void {
     var out: Output = .{};
     const a = diag.arena;
+    var instances: usize = 0;
     for (inputs, docs, 0..) |input, *doc, i| {
         doc.first_clip = @intCast(out.clips.items.len);
         const source = input.document;
@@ -45,6 +46,17 @@ pub fn run(gpa: Allocator, diag: *zon.Diagnostics, inputs: []const bake.Input, d
         for (source.clips) |clip| try d.checkClip(clip);
         try d.checkUses();
         if (diag.messages.items.len != before) continue;
+        if (source.clips.len != 0) {
+            instances += uib.countInstances(gpa, model.*, @intCast(i), null) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                try d.problem(".clips", "cannot instantiate the document to resolve clip node paths: {s}", .{@errorName(err)});
+                continue;
+            };
+            if (instances > uib.clipInstanceBudget(model.*)) {
+                try d.problem(".clips", "the documents with clips instantiate {d} nodes in all, more than the {d} a loader accepts", .{ instances, uib.clipInstanceBudget(model.*) });
+                continue;
+            }
+        }
         var t = Tree.initDocument(gpa, model.*, @intCast(i), null, null) catch |err| {
             if (err == error.OutOfMemory) return err;
             try d.problem(".clips", "cannot instantiate the document to resolve clip node paths: {s}", .{@errorName(err)});
@@ -582,7 +594,7 @@ const Doc = struct {
                 if (baked.start + baked.duration > top.length) baked.duration = @max(0, @min(baked.duration, top.length - baked.start));
                 while (baked.start + baked.duration > top.length and baked.duration > 0)
                     baked.duration = std.math.nextAfter(f32, baked.duration, 0);
-                if (baked.kind != .tween and baked.duration == 0)
+                if (block.dur != null and baked.duration == 0)
                     try d.problem(block_field, "{s}: starts at the clip's end, so it has no time to run", .{block_label});
                 if (!(baked.start >= 0 and baked.start + baked.duration <= top.length))
                     try d.problem(block_field, "{s}: ends after the clip's {d} s", .{ block_label, top.length });

@@ -196,6 +196,7 @@ test "every clip rule reports the clip, track and block it breaks" {
         .{ ".events = .{ \"boom\" }, .clips = .{ .a = .{ .length = 1, .keys = .{.{ .event = \"boom\", .burst = \"Row\" }} } }", "needs .particles with .play = false" },
         .{ ".events = .{ \"boom\", \"boom\" }", "duplicate event 'boom'" },
         .{ ".curves = .{ .c = .{ .{ .time = 1, .value = 0 }, .{ .time = 0, .value = 1 } } }", "strictly increasing times" },
+        .{ ".clips = .{ .u = .{ .length = 0.5, .tracks = .{.{ \"\", .alpha, .{.{ .at = 0.499969482421875, .dur = 3.0517578125e-05, .to = 1 }} }} }, .t = .{ .length = 1, .uses = .{.{ .clip = \"u\", .on = \"Row\", .at = 0.50004 }} } }", "has no time to run" },
         .{ ".clips = .{ .a = .{ .length = 1, .marks = .{ .x = 3e38, .y = .{ \"x\", 3e38 } } } }", "mark 'y' is not a finite number of seconds" },
         .{ ".clips = .{ .a = .{ .length = 1, .tracks = .{ .{ \"Box\", .w, .{.{ .to = 1 }} }, .{ \"Box\", .offset_x, .{.{ .to = 1 }} }, .{ \"Box\", .offset, .{.{ .to = .{ 1, 1 } }} } } } }", "write the same value of one node" },
         .{ ".clips = .{ .a = .{ .length = 1, .tracks = .{.{ \"\", .alpha, .{.{ .dur = 1, .to = 1, .ring = .{ .amount = 1, .hz = 2, .decay = 1 } }} }} } }", "a block is one of a tween" },

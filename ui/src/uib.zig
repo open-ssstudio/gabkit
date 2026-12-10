@@ -1048,6 +1048,7 @@ fn validateClips(arena: Allocator, graph_allocator: Allocator, model: Model) Rea
     defer names.deinit(arena);
     var next: Cursors = .{};
     var first_clip: u64 = 0;
+    var instances: usize = 0;
     for (model.documents, 0..) |d, i| {
         for ([_][]const []const u8{ d.clip_names, d.events }) |list| {
             names.clearRetainingCapacity();
@@ -1059,6 +1060,8 @@ fn validateClips(arena: Allocator, graph_allocator: Allocator, model: Model) Rea
         const end = first_clip + d.clip_names.len;
         if (end > model.clips.len) return error.BadUiBinary;
         if (d.clip_names.len != 0) {
+            instances += try countInstances(graph_allocator, model, @intCast(i), null);
+            if (instances > clipInstanceBudget(model)) return error.BadUiBinary;
             // Node-dependent rules are checked here, on an instance of the document, so a player checks nothing per frame.
             var t = tree.Tree.initDocument(graph_allocator, model, @intCast(i), null, null) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -2400,6 +2403,12 @@ pub fn countInstances(a: Allocator, model: Model, requested: ?u32, sink: ?IssueS
     return countInstancesWithLimit(a, model, requested, sink, null);
 }
 
+/// How many nodes the documents with clips may instantiate in all when a blob is checked, so a small blob cannot make the
+/// load build trees without end. The baker refuses a project over it.
+pub fn clipInstanceBudget(model: Model) usize {
+    return 16 * instanceLimit(model, null);
+}
+
 pub fn instanceLimit(model: Model, maximum: ?u32) usize {
     return @min(65_536, maximum orelse @max(1024, model.nodes.len *| 64));
 }
@@ -3118,4 +3127,57 @@ test "v13 carries flip_x and flip_y; a model without them keeps its v12 bytes, a
 
     // A flip needs something to mirror.
     try std.testing.expectError(error.BadUiBinary, validateNode(.{ .name = "T", .text = .{ .style = "ui" }, .flip_x = true }, false, null, null, 0, null));
+}
+
+/// Components C0 to C10, where C0 is one node and each later one is a root with two instances of the one before (2047
+/// nodes for C10), and `screens` screens whose root is an instance of C10, each with one empty clip.
+fn clipBudgetModel(a: Allocator, screens: usize) !Model {
+    var nodes: std.ArrayList(Node) = .empty;
+    var docs: std.ArrayList(Document) = .empty;
+    var clips: std.ArrayList(Clip) = .empty;
+    const empty: Document = .{ .name = "", .kind = .component, .canvas = null, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{} };
+    for (0..11) |k| {
+        var doc = empty;
+        doc.name = try std.fmt.allocPrint(a, "C{d:0>2}", .{k});
+        doc.root = @intCast(nodes.items.len);
+        try docs.append(a, doc);
+        const root: u32 = @intCast(nodes.items.len);
+        if (k == 0) {
+            try nodes.append(a, .{ .end = root + 1, .component = null, .local = .{ .name = "R" } });
+        } else {
+            try nodes.append(a, .{ .end = root + 3, .component = null, .local = .{ .name = "R" } });
+            try nodes.append(a, .{ .end = root + 2, .component = @intCast(k - 1), .local = .{ .name = "A" } });
+            try nodes.append(a, .{ .end = root + 3, .component = @intCast(k - 1), .local = .{ .name = "B" } });
+        }
+    }
+    for (0..screens) |j| {
+        var doc = empty;
+        doc.name = try std.fmt.allocPrint(a, "S{d:0>2}", .{j});
+        doc.kind = .screen;
+        doc.root = @intCast(nodes.items.len);
+        doc.clip_names = &.{"c"};
+        doc.first_clip = @intCast(j);
+        try docs.append(a, doc);
+        try nodes.append(a, .{ .end = @intCast(nodes.items.len + 1), .component = 10, .local = .{ .name = "R" } });
+        try clips.append(a, .{ .length = 1, .loop = false, .then = no_index, .reduced = no_index, .tracks = .{}, .keys = .{}, .pivots = .{} });
+    }
+    return .{ .textures = &.{}, .documents = docs.items, .nodes = nodes.items, .clips = clips.items };
+}
+
+test "a blob whose documents with clips instantiate too many nodes in all is rejected" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 31 screens of 2047 nodes stay under 16 times the instance limit of 62 stored nodes; a 32nd passes it.
+    const under = try clipBudgetModel(a, 31);
+    try std.testing.expect(31 * 2047 <= clipInstanceBudget(under));
+    const fits = try write(gpa, under);
+    defer gpa.free(fits);
+    _ = try read(gpa, a, fits);
+    const over = try clipBudgetModel(a, 32);
+    try std.testing.expect(32 * 2047 > clipInstanceBudget(over));
+    const bytes = try write(gpa, over);
+    defer gpa.free(bytes);
+    try std.testing.expectError(error.BadUiBinary, read(gpa, a, bytes));
 }
