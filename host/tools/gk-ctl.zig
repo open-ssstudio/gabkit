@@ -34,6 +34,7 @@ const usage =
     \\  profile gpu-passes-on|gpu-passes-off|gpu-passes-split-on|gpu-passes-split-off   per-pass GPU timing (read it with `gpu`)
     \\  gpu                 the GPU passes of the last 120 frames, slowest first, and the pipeline cache (same as `get gpu`)
     \\  zones | spikes | capture N [--out FILE] | capture spike --ms T [--before K] [--out FILE]
+    \\  ui clip list [--on PATH] | ui clip play NAME [--at S] [--speed X] [--on PATH] | ui clip seek NAME S [--on PATH]   a UI clip: seek poses it and holds it paused; --on is the root of a component instance
     \\  query PATH | tree [PATH] [--depth N] | get NAME | set PATH VALUE | call NAME [ARGS...] | call NAME --json '{...}' | log WORDS... | logs [N]
     \\  step N | speed X | record start PATH | record stop | run FLOW.zon
     \\  fresh               under `zig build dev`: the game starts again with a fresh World (live restart)
@@ -518,6 +519,40 @@ fn joinWords(arena: std.mem.Allocator, words: []const []const u8) ![]const u8 {
 /// What a command may take beyond an ordinary reply's wait: frames or seconds of the game's own time, or no known bound.
 const Wait = struct { frames: u64 = 0, seconds: f64 = 0, unbounded: bool = false };
 
+/// `ui clip list | play NAME | seek NAME SECONDS` as the live `clip` command.
+fn uiRequest(arena: std.mem.Allocator, argv: []const []const u8, w: *Io.Writer) !void {
+    const eql = std.mem.eql;
+    if (argv.len < 2 or !eql(u8, argv[0], "clip")) return error.Usage;
+    const action = argv[1];
+    const play = eql(u8, action, "play");
+    var a = try Args.init(arena, argv[2..]);
+    const on = try a.option("--on");
+    var at: ?[]const u8 = if (play) try a.option("--at") else null;
+    const speed: ?[]const u8 = if (play) try a.option("--speed") else null;
+    const rest = a.rest();
+    if (eql(u8, action, "list")) {
+        if (rest.len != 0) return error.Usage;
+    } else if (play) {
+        if (rest.len != 1) return error.Usage;
+    } else if (eql(u8, action, "seek")) {
+        if (rest.len != 2) return error.Usage;
+        at = rest[1];
+    } else return error.Usage;
+    try w.writeAll("{\"cmd\":\"clip\",\"action\":");
+    try jsonString(w, action);
+    if (rest.len > 0) {
+        try w.writeAll(",\"name\":");
+        try jsonString(w, rest[0]);
+    }
+    if (at) |text| try w.print(",\"seconds\":{d}", .{try number(text)});
+    if (speed) |text| try w.print(",\"speed\":{d}", .{try number(text)});
+    if (on) |path| {
+        try w.writeAll(",\"path\":");
+        try jsonString(w, path);
+    }
+    try w.writeByte('}');
+}
+
 fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []const []const u8, w: *Io.Writer, save_to: *?[]const u8, wait: *Wait) !void {
     if (std.mem.eql(u8, name, "set")) {
         if (argv.len < 2 or argv[0].len == 0 or std.mem.indexOfAny(u8, argv[0], " \t\r\n") != null)
@@ -576,6 +611,7 @@ fn buildRequest(arena: std.mem.Allocator, io: Io, name: []const u8, argv: []cons
         const sub: []const u8 = if (eql(u8, argv[0], "down")) "finger-down" else if (eql(u8, argv[0], "move")) "finger-move" else if (eql(u8, argv[0], "up")) "finger-up" else if (eql(u8, argv[0], "cancel")) "finger-cancel" else return error.Usage;
         return buildRequest(arena, io, sub, argv[1..], w, save_to, wait);
     }
+    if (eql(u8, name, "ui")) return uiRequest(arena, argv, w);
     var a = try Args.init(arena, argv);
     if (eql(u8, name, "raw")) {
         if (argv.len != 1) return error.Usage;
@@ -1777,4 +1813,37 @@ test "world commands become world.* calls and World conditions" {
     var bad: Io.Writer.Allocating = .init(allocator);
     try std.testing.expectError(error.Usage, buildRequest(allocator, io, "world", &.{ "set", "units#1.hp" }, &bad.writer, &save_to, &wait));
     try std.testing.expectError(error.Usage, buildRequest(allocator, io, "world", &.{ "spawn", "units", "[1]" }, &bad.writer, &save_to, &wait));
+}
+
+test "ui clip becomes the live clip command" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var buffer: [256]u8 = undefined;
+    var destination: ?[]const u8 = null;
+    const cases = [_]struct { []const []const u8, []const u8 }{
+        .{ &.{ "ui", "clip", "list" }, "{\"cmd\":\"clip\",\"action\":\"list\"}" },
+        .{ &.{ "ui", "clip", "list", "--on", "Card" }, "{\"cmd\":\"clip\",\"action\":\"list\",\"path\":\"Card\"}" },
+        .{ &.{ "ui", "clip", "play", "intro" }, "{\"cmd\":\"clip\",\"action\":\"play\",\"name\":\"intro\"}" },
+        .{ &.{ "ui", "clip", "play", "intro", "--at", "0.5", "--speed", "2", "--on", "Hud/Card" }, "{\"cmd\":\"clip\",\"action\":\"play\",\"name\":\"intro\",\"seconds\":0.5,\"speed\":2,\"path\":\"Hud/Card\"}" },
+        .{ &.{ "ui", "clip", "seek", "intro", "0.25" }, "{\"cmd\":\"clip\",\"action\":\"seek\",\"name\":\"intro\",\"seconds\":0.25}" },
+    };
+    for (cases) |case| {
+        var request: Io.Writer = .fixed(&buffer);
+        var wait: Wait = .{};
+        try buildRequest(arena.allocator(), std.testing.io, case[0][0], case[0][1..], &request, &destination, &wait);
+        try std.testing.expectEqualStrings(case[1], request.buffered());
+    }
+    for ([_][]const []const u8{
+        &.{ "ui", "clip" },
+        &.{ "ui", "clip", "seek", "intro" },
+        &.{ "ui", "clip", "play" },
+        &.{ "ui", "clip", "list", "intro" },
+        &.{ "ui", "clip", "rewind", "intro" },
+        &.{ "ui", "clip", "seek", "intro", "x" },
+    }) |argv| {
+        var request: Io.Writer = .fixed(&buffer);
+        var wait: Wait = .{};
+        const err = buildRequest(arena.allocator(), std.testing.io, argv[0], argv[1..], &request, &destination, &wait);
+        try std.testing.expect(std.meta.isError(err));
+    }
 }

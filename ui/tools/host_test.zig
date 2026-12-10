@@ -1234,3 +1234,81 @@ test "ui-shot --rects lists each named node with its path and rectangle in shot 
     try std.testing.expect(number(title[1]) >= number(rows[1]) and number(title[0]) >= number(rows[0]));
     try std.testing.expect(listed.get("Rows/Row") != null);
 }
+
+test "ui-shot clip options: --at, the NAME@SECONDS alias and a contact sheet" {
+    var o: shot_view.ClipOptions = .{};
+    try o.setClip("intro");
+    try o.setAt("0.5");
+    try o.validate(false);
+    try std.testing.expectEqualStrings("intro", o.name.?);
+    try std.testing.expectEqual(@as(f32, 0.5), o.at.?);
+
+    var alias: shot_view.ClipOptions = .{};
+    try alias.setClip("intro@0.25");
+    try alias.validate(false);
+    try std.testing.expectEqualStrings("intro", alias.name.?);
+    try std.testing.expectEqual(@as(f32, 0.25), alias.at.?);
+    try std.testing.expectError(error.ClipOptionsConflict, alias.setAt("1"));
+
+    var sheet: shot_view.ClipOptions = .{};
+    try sheet.setClip("intro");
+    try sheet.setFrames("6");
+    try sheet.validate(false);
+    try std.testing.expectError(error.ClipOptionsConflict, sheet.validate(true));
+    try sheet.setAt("1");
+    try std.testing.expectError(error.ClipOptionsConflict, sheet.validate(false));
+
+    var lone: shot_view.ClipOptions = .{};
+    try lone.setAt("1");
+    try std.testing.expectError(error.ClipOptionsNeedClip, lone.validate(false));
+    var bad: shot_view.ClipOptions = .{};
+    try std.testing.expectError(error.InvalidAt, bad.setClip("x@-1"));
+    try std.testing.expectError(error.InvalidAt, bad.setAt("nan"));
+    try std.testing.expectError(error.InvalidFrames, bad.setFrames("0"));
+    try std.testing.expectError(error.InvalidFrames, bad.setFrames("65"));
+    try std.testing.expectError(error.InvalidClip, bad.setClip(""));
+}
+
+test "a contact sheet spaces its frames evenly and labels each cell" {
+    try std.testing.expectEqual(@as(f32, 0), shot_view.sheetTime(2, 0, 1));
+    try std.testing.expectEqual(@as(f32, 0), shot_view.sheetTime(2, 0, 5));
+    try std.testing.expectEqual(@as(f32, 1), shot_view.sheetTime(2, 2, 5));
+    try std.testing.expectEqual(@as(f32, 2), shot_view.sheetTime(2, 4, 5));
+
+    const sheet = try shot_view.ContactSheet.init(6, 120, 90);
+    try std.testing.expect(sheet.cols * sheet.rows >= 6);
+    const pixels = try sheet.alloc(a);
+    defer a.free(pixels);
+    try std.testing.expectEqual(@as(usize, sheet.width * sheet.height * 4), pixels.len);
+    const frame = try a.alloc(u8, 120 * 90 * 4);
+    defer a.free(frame);
+    @memset(frame, 200);
+    var before: usize = 0;
+    for (pixels) |byte| before += @intFromBool(byte == 235);
+    try std.testing.expectEqual(@as(usize, 0), before);
+    for (0..6) |i| sheet.put(pixels, i, frame, shot_view.sheetTime(1, i, 6));
+    // A frame is copied whole, and the time under it draws some ink.
+    var copied: usize = 0;
+    var ink: usize = 0;
+    var i: usize = 0;
+    while (i < pixels.len) : (i += 4) {
+        copied += @intFromBool(pixels[i] == 200 and pixels[i + 1] == 200);
+        ink += @intFromBool(pixels[i] == 235);
+    }
+    try std.testing.expectEqual(@as(usize, 6 * 120 * 90), copied);
+    try std.testing.expect(ink > 6 * 20);
+
+    // A frame narrower than its label clips the label instead of writing outside the cell.
+    const narrow = try shot_view.ContactSheet.init(2, 20, 20);
+    const small = try narrow.alloc(a);
+    defer a.free(small);
+    const cell = try a.alloc(u8, 20 * 20 * 4);
+    defer a.free(cell);
+    @memset(cell, 0);
+    narrow.put(small, 1, cell, 12.34);
+
+    // A sheet past the PNG export's limit is refused, and the multiplication cannot wrap.
+    try std.testing.expectError(error.SheetTooLarge, shot_view.ContactSheet.init(64, 4096, 4096));
+    try std.testing.expectError(error.SheetTooLarge, shot_view.ContactSheet.init(2, 4294967295, 4294967295));
+    _ = try shot_view.ContactSheet.init(1, 16000, 16000);
+}

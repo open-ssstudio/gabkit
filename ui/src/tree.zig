@@ -9,6 +9,7 @@ const transition = @import("transition.zig");
 const motion_bind = @import("motion_bind.zig");
 const clip = @import("clip.zig");
 const text_fx = @import("text_fx.zig");
+const node_material = @import("node_material.zig");
 const Allocator = std.mem.Allocator;
 /// The high 32 bits store a generation. Authored nodes use generation zero.
 pub const Id = u64;
@@ -80,8 +81,15 @@ pub const Node = struct {
     texture: ?draw.TextureId = null,
     /// The rect list `Tree.setRects` gave the node, borrowed from the caller.
     rects: []const draw.RectFill = &.{},
-    /// The material slot `Tree.setMaterial` gave the node's sprite (`draw.Quad.material`); zero for none.
+    // ---- materials (M5; `node_material.zig` owns these three fields and `Tree.material_blocks`) ----
+    /// The node's material: a one-based index in `Model.materials`, zero for none.
     material: u16 = 0,
+    /// The node's own copy of its material's parameter block: an index in `Tree.material_blocks`, `node_material.no_slot`
+    /// for none. Out of line, so a node without a material does not carry 64 bytes.
+    material_slot: u16 = node_material.no_slot,
+    /// One-based index of this node's entry in the emit cache's material table; zero unless its sprite drew with one.
+    material_entry: u16 = 0,
+    // ---- end materials ----
     rect: draw.Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
     own_ink: paint.Ink = .{},
     subtree_ink: paint.Ink = .{},
@@ -237,6 +245,8 @@ pub const Tree = struct {
     model: uib.Model,
     document: uib.Document,
     runtime_textures: std.ArrayList(?RuntimeTexture) = .empty,
+    /// The parameter blocks of the nodes with a material (`Node.material_slot`); grows only when an item pool grows.
+    material_blocks: std.ArrayList([16]u32) = .empty,
     document_index: u32,
     nodes: []Node,
     engine: ?text.Engine,
@@ -354,8 +364,10 @@ pub const Tree = struct {
         errdefer a.free(nodes);
         var base_values: BaseValues = .empty;
         errdefer base_values.deinit(a);
+        var blocks: std.ArrayList([16]u32) = .empty;
+        errdefer blocks.deinit(a);
         {
-            var build: Builder = .{ .a = a, .model = model, .nodes = nodes, .base_values = &base_values, .keep_base = hasStateDefaults(model) };
+            var build: Builder = .{ .a = a, .model = model, .nodes = nodes, .base_values = &base_values, .keep_base = hasStateDefaults(model), .blocks = &blocks };
             defer build.writes.deinit(a);
             _ = try build.instantiate(model.documents[doc].root, doc, null, null, 0);
             if (build.len != nodes.len) return error.ExpansionLimit;
@@ -405,6 +417,7 @@ pub const Tree = struct {
             .tweens = tweens,
             .clips = clips,
             .base_values = base_values,
+            .material_blocks = blocks,
             .node_capacity = nodes.len,
             .pending_capacity = nodes.len,
             .static_count = @intCast(nodes.len),
@@ -427,6 +440,7 @@ pub const Tree = struct {
         }
         for (t.runtime_textures.items) |entry| if (entry) |texture| t.a.free(texture.name);
         t.runtime_textures.deinit(t.a);
+        t.material_blocks.deinit(t.a);
         t.fx_scratch.deinit(t.a);
         t.rich_wire_scratch.deinit(t.a);
         t.rich_decode.deinit(t.a);
@@ -533,6 +547,7 @@ pub const Tree = struct {
         try t.layout_dirty.ensureTotalCapacity(t.a, total);
         try t.paint_dirty.ensureTotalCapacity(t.a, total);
         if (t.tweens.len != 0) try t.reserveTransitions(transition.capacity(total));
+        try node_material.reserve(t, pool.template, additional);
         if (total > t.pending_capacity) {
             const pending = try t.a.realloc(t.pending_index.ptr[0..t.pending_capacity], total);
             t.pending_index = pending[0..t.nodes.len];
@@ -549,6 +564,7 @@ pub const Tree = struct {
             const root: Index = @intCast(t.nodes.len);
             t.nodes = t.nodes.ptr[0 .. root + width];
             for (t.nodes[root..]) |*node| node.* = .{ .p = .{ .name = "" }, .parent = null };
+            node_material.assign(t, pool.template, root);
             t.enqueueFree(pool, root);
         }
     }
@@ -584,10 +600,12 @@ pub const Tree = struct {
             const strings = node.owned_strings;
             const args = node.text_args;
             const reserved_text = node.reserved_text;
+            const material_slot = node.material_slot;
             node.* = base;
             node.owned_strings = strings;
             node.text_args = args;
             node.reserved_text = reserved_text;
+            node_material.copy(t, template, node, material_slot);
             if (args) |storage| {
                 storage.table = @splat(null);
                 storage.form = default_text_form;
@@ -2116,17 +2134,18 @@ pub const Tree = struct {
         t.markPaint(id);
     }
 
-    /// Draws the node's sprite with the material at one-based `material` of the host's material table (`UiLayer.materials`), or
-    /// with the plain sprite shader for 0. The material follows the node's paint pose and soft masks like the sprite
-    /// does. It applies to a sprite node: a nine-slice or a tiled or filled sprite draws without it, or fails the frame
-    /// (docs/ui-stack.md, "Materials"). Only this node is emitted again. Not part of the screen's format, and not carried
-    /// over a hot reload.
-    pub fn setMaterial(t: *Tree, node_id: Id, material: u16) Error!void {
+    /// Sets one parameter of the node's material (docs/ui-stack.md, "Materials"): `value` at byte `offset` of the shader's
+    /// block, usually `@offsetOf(shader.Params, "name")` of the module `addMaterialShader` made. `value` is an `f32`, `i32`
+    /// or `u32`, or an array or `@Vector` of 2 to 4 of one (checked at compile time); `offset` is a multiple of 4 and, for a
+    /// built-in material, the start of a member of that type (asserted). Only this node changes; the screen's other nodes
+    /// keep the preset's values. A clip animating the same bytes stops writing them, as for any property write. Fails with
+    /// `error.InvalidProperty` for a node without a material and `error.InvalidValue` past the block. Not carried over a
+    /// hot reload.
+    pub fn setMaterialParam(t: *Tree, node_id: Id, offset: usize, value: anytype) Error!void {
         const id = t.slot(node_id) orelse return error.UnknownNode;
-        if (t.nodes[id].material == material) return;
-        t.nodes[id].material = material;
-        t.revision +%= 1;
-        t.markPaint(id);
+        try node_material.writeValue(t, id, offset, value);
+        const lanes = comptime node_material.kindOf(@TypeOf(value)).lanes();
+        clip.releaseParam(t, node_id, clip.claimBits(.material), uib.materialParam(@intCast(offset), lanes), null);
     }
 
     pub fn markSubtreePaint(t: *Tree, id: Index) void {
@@ -2700,6 +2719,7 @@ const Builder = struct {
     budget: usize = work_limit,
     base_values: *BaseValues,
     keep_base: bool,
+    blocks: *std.ArrayList([16]u32),
 
     fn instantiate(b: *Builder, index: u32, doc: ?u32, parent: ?Index, reuse: ?Index, depth: usize) Error!Index {
         if (depth >= depth_limit or b.budget == 0) return error.ExpansionLimit;
@@ -2727,6 +2747,7 @@ const Builder = struct {
         } else {
             b.nodes[id].p = local;
             b.nodes[id].base_record = index;
+            try node_material.init(&b.nodes[id], b.model, index, b.a, b.blocks);
         }
         b.nodes[id].p.name = local.name;
         if (local.dynamic.enabled()) b.nodes[id].p.dynamic = local.dynamic;

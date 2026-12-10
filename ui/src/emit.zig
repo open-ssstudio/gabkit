@@ -361,7 +361,7 @@ fn decorate(t: *const Tree, n: *const Node, command: draw.Command, filters: bool
         .quad => |*q| {
             q.filter = filter;
             q.fill = fill;
-            q.material = n.material;
+            q.material = n.material_entry;
             if (n.p.tile) |tile| {
                 q.tiled = true;
                 // The window onto the texture is the node's size in texels, moved by the wrapped offset in repeats.
@@ -446,6 +446,24 @@ fn maskChain(t: *const Tree, n: *const Node) draw.MaskRefs {
     return refs;
 }
 
+/// Whether the node's sprite draws with its material: it has one and a texture, and no fill or tile set at run time (those
+/// draw plain, as the bake refuses them).
+fn drawsMaterial(n: *const Node) bool {
+    return n.material != 0 and n.texture != null and n.p.fill == null and n.p.tile == null;
+}
+
+/// A sprite's material entry: the node's own block with `node_size` set to the node's size in device pixels.
+fn materialEntry(t: *const Tree, n: *const Node, map: Paint) draw.MaterialEntry {
+    const material = t.model.materials[n.material - 1];
+    var entry: draw.MaterialEntry = .{ .material = n.material - 1, .block = t.material_blocks.items[n.material_slot] };
+    if (material.node_size != @import("uib.zig").no_index) {
+        const dst = map.destination(t, n.rect);
+        const size: [2]f32 = .{ @abs(dst.w), @abs(dst.h) };
+        @memcpy(std.mem.asBytes(&entry.block)[material.node_size..][0..8], std.mem.asBytes(&size));
+    }
+    return entry;
+}
+
 fn anyMask(t: *const Tree) bool {
     for (t.nodes) |n| if (n.p.mask) return true;
     return false;
@@ -474,6 +492,8 @@ pub const Cache = struct {
     /// Soft masks of the cached list, in walk order, and whether the tree had any at the last rebuild.
     masks: std.ArrayList(draw.MaskEntry) = .empty,
     mask_active: bool = false,
+    /// Materials of the cached list's sprites, in walk order (`Node.material_entry`).
+    materials: std.ArrayList(draw.MaterialEntry) = .empty,
     /// Some node has a `filter`, so a command resolves it through its ancestors.
     filter_active: bool = false,
     mask_warned: bool = false,
@@ -510,6 +530,7 @@ pub const Cache = struct {
         c.slots.deinit(c.a);
         c.entries.deinit(c.a);
         c.masks.deinit(c.a);
+        c.materials.deinit(c.a);
     }
 
     pub fn invalidate(c: *Cache) void {
@@ -550,6 +571,7 @@ pub const Cache = struct {
         c.slots.clearRetainingCapacity();
         c.entries.clearRetainingCapacity();
         c.masks.clearRetainingCapacity();
+        c.materials.clearRetainingCapacity();
         c.mask_active = anyMask(t);
         c.filter_active = anyFilter(t);
         c.table_active = false;
@@ -574,7 +596,7 @@ pub const Cache = struct {
 
     fn frame(c: Cache, t: *const Tree, changed: bool, span: ?Span) Frame {
         return .{
-            .list = .{ .textures = t.model.textures, .commands = c.commands.items, .paint_table = c.entries.items, .mask_table = c.masks.items, .has_view3d = c.has_view3d },
+            .list = .{ .textures = t.model.textures, .commands = c.commands.items, .paint_table = c.entries.items, .mask_table = c.masks.items, .material_table = c.materials.items, .has_view3d = c.has_view3d },
             .changed = changed,
             .patched = span,
         };
@@ -635,6 +657,7 @@ pub const Cache = struct {
         n.cmd_begin = begin;
         n.enclosing_slot = inherited_slot;
         n.mask_entry = 0;
+        n.material_entry = 0;
         var cull = scope;
         if (c.table_active) {
             if (inherited_slot != 0) cull.clip = inherited_cull;
@@ -687,6 +710,10 @@ pub const Cache = struct {
                 try c.masks.append(c.a, maskEntry(t, n, painted.map, slot));
                 n.mask_entry = @intCast(c.masks.items.len);
             }
+        }
+        if (drawsMaterial(n) and c.materials.items.len < std.math.maxInt(u16)) {
+            try c.materials.append(c.a, materialEntry(t, n, painted.map));
+            n.material_entry = @intCast(c.materials.items.len);
         }
         try own(t, n, painted.map, slot, masks, c.filter_active, c.a, &c.commands);
         n.cmd_self_end = @intCast(c.commands.items.len);
@@ -846,6 +873,9 @@ pub const Cache = struct {
         c.scratch.clearRetainingCapacity();
         const masks = if (c.mask_active) maskChain(t, n) else draw.no_masks;
         if (n.mask_entry != 0) c.masks.items[n.mask_entry - 1] = maskEntry(t, n, p.map, slot);
+        if (n.material_entry != 0) {
+            c.materials.items[n.material_entry - 1] = materialEntry(t, n, p.map);
+        } else if (drawsMaterial(n)) return false; // a sprite that gained a texture needs an entry: rebuild
         const stats = t.fx_stats;
         try own(t, n, p.map, slot, masks, c.filter_active, c.a, &c.scratch);
         const count = n.cmd_self_end - n.cmd_begin;

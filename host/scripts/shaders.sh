@@ -3,7 +3,7 @@
 #   shaders.sh GLSLANG_SRC SPIRV_CROSS_SRC                       every GabKit shader, in host/shaders
 #   shaders.sh GLSLANG_SRC SPIRV_CROSS_SRC --material SRC.frag --out DIR
 #                                                                one game's sprite-material shader: the six variants,
-#                                                                NAME.abi and SHA256SUMS in DIR
+#                                                                NAME.abi, NAME.layout.zon (its parameter block) and SHA256SUMS in DIR
 #   shaders.sh --list                                            every GabKit shader as ARTIFACT, SOURCE and DEFINES, tab-separated
 #                                                                (needs no tools; the live reload reads it)
 #   shaders.sh [TOOLS] --artifact NAME [--artifact NAME]... --out DIR
@@ -291,7 +291,13 @@ if [ -n "$list" ]; then
 fi
 if [ -n "$material" ]; then
   build_material "$material" "$out"
-  (cd "$out" && sha256sum -- *.frag.spv *.frag.msl *.abi > SHA256SUMS)
+  # The layout file (docs/formats/material-layout.md): the parameter block's members, from reflection of the plain variant.
+  name=$(basename "$material" .frag)
+  mkdir -p "$work"
+  "$cross_bin" "$out/$name.frag.spv" --reflect --output "$work/$name.reflect.json"
+  python3 "$here/scripts/material-layout.py" "$work/$name.reflect.json" "$name" "$out/$name.layout.zon"
+  rm -f "$work/$name.reflect.json"
+  (cd "$out" && sha256sum -- *.frag.spv *.frag.msl *.abi *.layout.zon > SHA256SUMS)
   exit 0
 fi
 if [ -n "$fragment" ]; then
