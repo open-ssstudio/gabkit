@@ -103,8 +103,41 @@ fn exceeds(measured: f64, baseline: f64) bool {
     return measured > baseline * tolerance + slack_ms;
 }
 
+/// On a hybrid CPU (performance and efficiency cores), keeps the bench and every thread it starts later (SDL's, the
+/// driver's) on the cores with the highest top clock. A pass the scheduler moves to an efficiency core runs about 1.5
+/// times slower, so an unpinned run mixes both speeds into its tail. Linux only; on a CPU whose cores are all alike, or
+/// where the clocks cannot be read, nothing changes.
+fn pinToFastCores(io: std.Io) void {
+    if (@import("builtin").os.tag != .linux) return;
+    const linux = std.os.linux;
+    var allowed = std.posix.sched_getaffinity(0) catch return;
+    const word_bits = @bitSizeOf(usize);
+    var top: [linux.CPU_SETSIZE * 8]u32 = @splat(0);
+    var fastest: u32 = 0;
+    var slowest: u32 = std.math.maxInt(u32);
+    for (&top, 0..) |*khz, cpu| {
+        if (allowed[cpu / word_bits] & (@as(usize, 1) << @intCast(cpu % word_bits)) == 0) continue;
+        var path: [64]u8 = undefined;
+        var text: [32]u8 = undefined;
+        const name = std.fmt.bufPrint(&path, "/sys/devices/system/cpu/cpu{d}/cpufreq/cpuinfo_max_freq", .{cpu}) catch return;
+        const read = std.Io.Dir.cwd().readFile(io, name, &text) catch return;
+        khz.* = std.fmt.parseUnsigned(u32, std.mem.trim(u8, read, " \n"), 10) catch return;
+        fastest = @max(fastest, khz.*);
+        slowest = @min(slowest, khz.*);
+    }
+    if (fastest == slowest) return;
+    var count: usize = 0;
+    for (top, 0..) |khz, cpu| {
+        if (khz == fastest) count += 1 else allowed[cpu / word_bits] &= ~(@as(usize, 1) << @intCast(cpu % word_bits));
+    }
+    linux.sched_setaffinity(0, &allowed) catch return;
+    std.debug.print("pinned to the {d} logical CPUs with the top clock, {d} MHz (hybrid CPU)\n", .{ count, fastest / 1000 });
+}
+
 pub fn main(init: std.process.Init, args: []const [:0]const u8) !void {
     const options = try parse(args);
+    // Before SDL and the driver start their threads, so they inherit the mask.
+    pinToFastCores(init.io);
     try sdl_memory.install();
     var counter: counting.Counting = .{ .child = init.gpa };
     const a = counter.allocator();
