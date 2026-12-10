@@ -30,6 +30,8 @@ pub const material_layout = @import("material_layout.zig");
 pub const node_material = @import("node_material.zig");
 /// Clip playback: handles, options, events; see docs/ui-stack.md, "Playing clips".
 pub const clip = @import("clip.zig");
+/// The source of a clip library GabKit ships (`"GkMotion"`), or null; see docs/ui-stack.md, "Clips".
+pub const builtinClipLibrary = @import("clip_bake.zig").builtinLibrary;
 
 test {
     _ = zon;

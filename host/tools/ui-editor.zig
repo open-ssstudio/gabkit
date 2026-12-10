@@ -1570,15 +1570,17 @@ const Editor = struct {
         if (e.recPatched(prop)) {
             q.overridden = true;
             q.desc = "patched by the state being recorded; reset removes the patch";
-        } else if (e.tlDrives(prop) != null) {
-            // The timeline's clip has a track for it: the canvas shows the clip's value at the playhead.
-            q.overridden = true;
-            q.desc = "animated by the clip in the timeline; with Rec on, an edit keys it at the playhead";
         } else if (e.props_inherits and e.recTarget() == null) if (e.overridesHere(prop)) {
             // An instance's own override of the property: the reset affordance removes it.
             q.overridden = true;
             q.desc = "overridden on this instance; reset removes the override and the component's value shows again";
         };
+        if (e.tlDrives(prop) != null) {
+            // The timeline's clip has a track for it: the canvas shows the clip's value at the playhead, the row the authored
+            // one (Rec off) or the pose (Rec on).
+            q.driven = true;
+            if (!q.overridden) q.desc = if (e.tlRecording()) "animated by the clip in the timeline: an edit keys it at the playhead" else "animated by the clip in the timeline: the row shows the authored value, which an edit changes; turn Rec on to key it";
+        }
         try e.props.append(e.a, q);
         try e.binds.append(e.a, prop);
     }
@@ -1736,6 +1738,18 @@ const Editor = struct {
 
     /// A failure while listing leaves the grid empty, never half a list.
     fn rebuildProps(e: *Editor) !void {
+        // With Rec off the rows show and edit the authored values, not the timeline's pose: the clip lets go of the node
+        // while the rows read it (a property track writes the node itself), and takes the playhead again after.
+        if (e.tl.handle != null and !e.tlRecording()) {
+            if (e.doc_live) _ = e.doc.stop(e.tl.handle.?, true);
+            e.tl.handle = null;
+            defer e.tlEngage() catch |err| e.say("cannot preview clip {s}: {s}", .{ e.tl.clip_name.items, @errorName(err) });
+            return e.rebuildPropsNow();
+        }
+        return e.rebuildPropsNow();
+    }
+
+    fn rebuildPropsNow(e: *Editor) !void {
         _ = e.prop_arena.reset(.retain_capacity);
         e.props.clearRetainingCapacity();
         e.binds.clearRetainingCapacity();
@@ -4807,7 +4821,8 @@ const Editor = struct {
         };
         if (d.model.problem.len != 0) e.logf("timeline: {s}", .{d.model.problem});
         d.markSelection();
-        d.playhead = std.math.clamp(d.playhead, 0, d.model.length);
+        d.playhead = tlm.clampTo(d.playhead, 0, d.model.length);
+        d.rows.first = @min(d.rows.first, d.model.rows.items.len -| 1);
         try e.controls.setDropdown(d.ids.clip_dd, d.ids.clip_pop, d.model.clip_names.items);
         try e.controls.setDropdownSelected(d.ids.clip_dd, if (d.model.clip) |i| @intCast(i) else null);
         const has = d.model.clip != null;
@@ -4850,7 +4865,7 @@ const Editor = struct {
     /// Moves the playhead and shows the clip's pose there (events off). Allocation-free: the per-frame path of Play.
     fn tlSeek(e: *Editor, t: f32) !void {
         const d = &e.tl;
-        d.playhead = std.math.clamp(t, 0, d.model.length);
+        d.playhead = tlm.clampTo(t, 0, d.model.length);
         if (d.handle) |h| e.doc.seek(h, d.playhead, .{}) catch {
             d.handle = null;
         };
@@ -4961,15 +4976,24 @@ const Editor = struct {
         }
         d.focused = (try e.tlLocal(d.ids.root, x, y)) != null;
         if (d.model.clip == null) return false;
+        // A press the dock takes never reaches the controls, so the value editor would keep its focus and its row, and
+        // Enter would then write into whatever block the grid shows by then. Leaving it cancels it, as a press elsewhere does.
+        if ((try e.tlLocal(d.ids.ruler, x, y)) != null or (try e.tlLocal(d.ids.names, x, y)) != null or (try e.tlLocal(d.ids.lanes, x, y)) != null) {
+            if (e.renaming != null) try e.endRename(false) else if (e.st_renaming != null) try e.endStateRename(false) else if (e.editing != null) try e.endPropEdit(false);
+        }
         const shift = e.controls.mods.shift;
         if (try e.tlLocal(d.ids.ruler, x, y)) |p| {
             if (d.ruler.markAt(p[0])) |mi| {
                 var g: tlm.Drag = .{ .kind = .mark, .x0 = p[0], .y0 = p[1], .mark = mi, .mark_t0 = d.model.marks.items[mi].t };
+                var wanted: usize = 0;
                 for (d.model.srcs.items, d.model.bars.items, 0..) |s, b, i| {
-                    if (g.len == tlm.max_drag or !std.mem.eql(u8, s.mark, d.model.marks.items[mi].name)) continue;
+                    if (!std.mem.eql(u8, s.mark, d.model.marks.items[mi].name)) continue;
+                    wanted += 1;
+                    if (g.len == tlm.max_drag) continue;
                     g.origs[g.len] = .{ .item = s.item, .bar = @intCast(i), .start = b.start, .dur = b.dur };
                     g.len += 1;
                 }
+                if (wanted > g.len) e.say("only {d} of the {d} items on mark {s} follow it on screen", .{ g.len, wanted, d.model.marks.items[mi].name });
                 d.drag = g;
                 try e.tlDraw();
             } else {
@@ -5006,12 +5030,16 @@ const Editor = struct {
             }
             d.markSelection();
             // A trim changes only the bar it grabbed; a move takes the whole selection.
+            var wanted: usize = 0;
             for (d.model.bars.items, d.model.srcs.items, 0..) |b, s, i| {
                 const take = if (h.part == .body) b.selected else i == bar;
-                if (!take or g.len == tlm.max_drag) continue;
+                if (!take) continue;
+                wanted += 1;
+                if (g.len == tlm.max_drag) continue;
                 g.origs[g.len] = .{ .item = s.item, .bar = @intCast(i), .start = b.start, .dur = b.dur };
                 g.len += 1;
             }
+            if (wanted > g.len) e.say("a drag moves at most {d} items: {d} of the {d} selected stay", .{ tlm.max_drag, wanted - g.len, wanted });
         }
         d.drag = g;
         try e.tlSelChanged();
@@ -5037,7 +5065,7 @@ const Editor = struct {
                 const lx = x - r.x;
                 if (!g.moved and @abs(lx - g.x0) < 3) return true;
                 g.moved = true;
-                const raw = std.math.clamp(d.rows.ruler.time(lx), 0, d.model.length) - g.mark_t0;
+                const raw = tlm.clampTo(d.rows.ruler.time(lx), 0, d.model.length) - g.mark_t0;
                 // Snaps to the playhead, the ends, the other marks and the bars that do not ride on this mark.
                 var buf: [256]f32 = undefined;
                 var n: usize = 0;
@@ -5057,7 +5085,7 @@ const Editor = struct {
                     n += 2;
                 }
                 const s = if (e.controls.mods.alt) kit.timeline.Snapped{ .delta = raw, .at = null } else kit.timeline.snapDelta(raw, &.{g.mark_t0}, buf[0..n], tlm.snap_px / d.rows.ruler.scale);
-                g.delta = std.math.clamp(s.delta, -g.mark_t0, d.model.length - g.mark_t0);
+                g.delta = tlm.clampTo(s.delta, -g.mark_t0, d.model.length - g.mark_t0);
                 g.snap = s.at;
                 d.model.marks.items[g.mark].t = g.mark_t0 + g.delta;
                 d.model.mark_times.items[g.mark] = g.mark_t0 + g.delta;
@@ -5088,7 +5116,7 @@ const Editor = struct {
                 }
                 var buf: [256]f32 = undefined;
                 const s = if (e.controls.mods.alt) kit.timeline.Snapped{ .delta = raw, .at = null } else kit.timeline.snapDelta(raw, edges[0..ne], d.candidates(&buf), tlm.snap_px / d.rows.ruler.scale);
-                g.delta = if (g.part == .body) std.math.clamp(s.delta, -lo, d.model.length - hi) else s.delta;
+                g.delta = if (g.part == .body) tlm.clampTo(s.delta, -lo, d.model.length - hi) else s.delta;
                 g.snap = s.at;
                 for (g.origs[0..g.len]) |o| {
                     const m = kit.timeline.dragBar(g.part, o.start, o.dur, g.delta, d.model.length, tlm.min_dur);
@@ -5155,8 +5183,9 @@ const Editor = struct {
                 for (g.origs[0..g.len], list) |o, *te| {
                     const b = d.model.bars.items[o.bar];
                     const src = d.model.srcs.items[o.bar];
+                    // A move keeps `.dur` as written; a trim writes it.
                     const has_dur = if (src.block) |bl| bl.dur != null else false;
-                    te.* = .{ .item = o.item, .at = try timeAt(a, src, b.start), .dur = if (has_dur) tlm.round(b.dur) else null };
+                    te.* = .{ .item = o.item, .at = try timeAt(a, src, b.start), .dur = if (g.part != .body and has_dur) .{ .seconds = tlm.round(b.dur) } else .keep };
                 }
                 d.pending = .{ .times = list };
                 var lb: [160]u8 = undefined;
@@ -5262,13 +5291,13 @@ const Editor = struct {
         const any = d.sel.items.len != 0;
         for (d.model.srcs.items, d.model.bars.items, 0..) |s, b, i| {
             if (s.item != .block or (any and !b.selected)) continue;
-            const buf = try a.create([10]u8);
+            const buf = try a.create(tlm.ValueBuf);
             const halves = tlm.split(&d.model, @intCast(i), d.playhead, buf) orelse continue;
             const blk = s.item.block;
             try reps.append(a, .{ .track = blk.track, .block = blk.block, .with = halves[0] });
             try ins.append(a, .{ .track = blk.track, .block = halves[1] });
         }
-        if (reps.items.len == 0) return e.say("nothing to split: put the playhead inside a tween (oscillations are not cut)", .{});
+        if (reps.items.len == 0) return e.say("nothing to split: put the playhead inside a tween (oscillations and blocks on a named curve are not cut)", .{});
         d.pending = .{ .edits = .{ .replaces = reps.items, .inserts = ins.items } };
         var lb: [160]u8 = undefined;
         try e.tlCommit(fitLabel(&lb, "Split {d} at {d:.3}s in {s}", .{ reps.items.len, d.playhead, d.clip_name.items }));
@@ -5298,7 +5327,11 @@ const Editor = struct {
     fn dupeShape(a: Allocator, shape: @FieldType(schema.ClipBlock, "shape")) !@FieldType(schema.ClipBlock, "shape") {
         const dupeV = struct {
             fn f(al: Allocator, v: schema.ClipValue) !schema.ClipValue {
-                return if (v == .color) .{ .color = try al.dupe(u8, v.color) } else v;
+                return switch (v) {
+                    .color => |c| .{ .color = try al.dupe(u8, c) },
+                    .numbers => |n| .{ .numbers = try al.dupe(f32, n) },
+                    else => v,
+                };
             }
         }.f;
         var out = shape;
@@ -5336,8 +5369,25 @@ const Editor = struct {
     }
 
     /// Record: the edit `ops` of source node `s` becomes keys of the shown clip at the playhead (see `tlm.planKey`). A
-    /// position or a turn is keyed as the change from the authored value, added to what the clip shows there.
+    /// position or a turn is keyed as the change from the authored value, added to what the clip shows there. The edit's
+    /// preview ends whatever happens: written as keys, refused or failed, the node shows its authored values again.
     fn tlRecord(e: *Editor, s: u32, ops: []const Op, label: []const u8) !bool {
+        const planned = e.tlPlanRecord(s, ops) catch |err| {
+            e.endPreview(true);
+            return err;
+        };
+        e.endPreview(true);
+        if (!planned) return false;
+        const d = &e.tl;
+        defer d.pending = .none;
+        var lb: [200]u8 = undefined;
+        const key_label = fitLabel(&lb, "{s} (key at {d:.3}s in {s})", .{ label, d.playhead, d.clip_name.items });
+        return e.commitChange(s, .{ .custom = .{ .ctx = d, .apply = tlm.Dock.applyPending } }, key_label);
+    }
+
+    /// Plans the keys of `tlRecord` into `e.tl.pending`; false (and a console line) when the edit cannot be keyed. Reads
+    /// the preview, so it runs before the preview ends.
+    fn tlPlanRecord(e: *Editor, s: u32, ops: []const Op) !bool {
         const d = &e.tl;
         const rt_i = e.src.items[s].rt;
         if (rt_i == none) return error.NodeNotFound;
@@ -5375,6 +5425,10 @@ const Editor = struct {
                     break :blk .{ .number = k };
                 },
                 .visible => .{ .boolean = v == .boolean and v.boolean },
+                .tile_offset => switch (v) {
+                    .pair => |p| .{ .pair = .{ tlm.round(p[0]), tlm.round(p[1]) } },
+                    else => return error.InvalidValue,
+                },
                 else => .{ .number = numberOf(v) orelse return error.InvalidValue },
             };
             try keys.append(a, .{ .target = target, .value = value });
@@ -5395,12 +5449,8 @@ const Editor = struct {
             if (plan.replace) |r| try reps.append(a, .{ .track = track, .block = r.block, .with = r.with });
             if (plan.insert) |b| try ins.append(a, .{ .track = track, .block = b });
         }
-        e.endPreview(true);
         d.pending = .{ .edits = .{ .replaces = reps.items, .inserts = ins.items, .fresh = fresh.items } };
-        defer d.pending = .none;
-        var lb: [200]u8 = undefined;
-        const key_label = fitLabel(&lb, "{s} (key at {d:.3}s in {s})", .{ label, d.playhead, d.clip_name.items });
-        return e.commitChange(s, .{ .custom = .{ .ctx = d, .apply = tlm.Dock.applyPending } }, key_label);
+        return true;
     }
 
     /// The value of `prop` on runtime node `rt_i` before the edit being previewed.
@@ -5461,6 +5511,7 @@ const Editor = struct {
             .pair => |p| try e.tlRow(f, .{ .name = name, .kind = .vec2, .value = .{ .vec2 = p }, .step = 0.1, .decimals = 2, .desc = desc }),
             .boolean => |b| try e.tlRow(f, .{ .name = name, .kind = .bool, .value = .{ .bool = b }, .desc = desc }),
             .color => |c| try e.tlRow(.none, .{ .name = name, .kind = .string, .value = .{ .string = try a.dupe(u8, c) }, .read_only = true, .desc = "a colour: record it from the inspector, or edit the .ui.zon" }),
+            .numbers => |n| try e.tlRow(.none, .{ .name = name, .kind = .string, .value = .{ .string = try std.fmt.allocPrint(a, "{any}", .{n}) }, .read_only = true, .desc = "a material vector: edit the .ui.zon" }),
         }
     }
 
@@ -5569,7 +5620,7 @@ const Editor = struct {
             switch (f) {
                 .at, .dur => {
                     const start: f32 = if (f == .at) @floatCast(v.float) else b.start;
-                    const dur: ?f32 = if (f == .dur) tlm.round(@floatCast(v.float)) else if (s.block) |bl| bl.dur else null;
+                    const dur: zon_edit.Source.ClipDur = if (f == .dur) .{ .seconds = tlm.round(@floatCast(v.float)) } else .keep;
                     const one = try a.alloc(tlm.TimeEdit, 1);
                     one[0] = .{ .item = s.item, .at = try timeAt(a, s, start), .dur = dur };
                     d.pending = .{ .times = one };
@@ -5613,7 +5664,7 @@ const Editor = struct {
             .open => {
                 const bar = d.model.barOf(d.sel.items[0]) orelse return;
                 const name = d.model.srcs.items[bar].use_clip;
-                if (d.model.clipNamed(name) == null) return e.say("{s} is not a clip of this document", .{name});
+                if (d.model.clipNamed(name) == null) return e.say("{s} is not a clip of this document: a library or another document's clip does not open here", .{name});
                 try e.tlOpenClip(name);
             },
             else => {},
@@ -5654,6 +5705,14 @@ const Editor = struct {
     fn tlEvent(e: *Editor, ev: kit.controls.Event) !bool {
         const d = &e.tl;
         switch (ev.kind) {
+            // Keyboard focus that moves out of the dock (Tab, a field) takes the dock's keys with it.
+            .focus_changed => {
+                if (ev.focused and d.focused) {
+                    const r = (try e.screen.read(ev.node)).rect;
+                    if ((try e.tlLocal(d.ids.root, r.x + r.w / 2, r.y + r.h / 2)) == null) d.focused = false;
+                }
+                return false;
+            },
             .clicked => {
                 if (ev.node == d.ids.play) try e.tlTogglePlay() else if (ev.node == d.ids.start) {
                     d.playing = false;
@@ -5666,6 +5725,8 @@ const Editor = struct {
                 if (ev.node == d.ids.loop) d.loop = ev.checked orelse false else if (ev.node == d.ids.rec) {
                     d.rec = ev.checked orelse false;
                     if (d.rec) e.say("recording keys into {s}: inspector and canvas edits key the playhead", .{d.clip_name.items});
+                    // The rows switch between the authored values (Rec off) and the pose at the playhead (Rec on).
+                    if (e.doc_live) try e.rebuildProps();
                 } else return false;
             },
             .selected => {
@@ -6792,6 +6853,133 @@ const Check = struct {
             c.expect(ed.doc.runtime.nodes[chest].paint.dy < -50, "scrubbing a state plays its clip ({d})", .{ed.doc.runtime.nodes[chest].paint.dy});
             try ed.scrubEnd();
             c.nearf(0, ed.doc.runtime.nodes[chest].paint.dy, "the end of the scrub shows the clip's end");
+        }
+
+        // A row the clip drives is marked, not overridden, and shows the authored value while Rec is off.
+        {
+            try ed.controls.selectTab(d.ids.tabs, 1);
+            try c.frame(0.016);
+            _ = try ed.selectPath("Glow");
+            try ed.tlSeek(1.2);
+            try ed.rebuildProps();
+            const glow = ed.doc.runtime.slot(ed.doc.runtime.find("Glow").?).?;
+            c.expect(ed.doc.runtime.nodes[glow].p.alpha > 100, "the canvas shows the clip's alpha ({d})", .{ed.doc.runtime.nodes[glow].p.alpha});
+            const row = for (ed.props.items) |p| {
+                if (std.mem.eql(u8, p.name, "Alpha")) break p;
+            } else null;
+            c.expect(row != null and row.?.driven and !row.?.overridden and row.?.value.int == 0, "the Alpha row is driven, not overridden, and shows the authored 0", .{});
+        }
+
+        // Clip glint: material parameters, a sub-millisecond split, a named curve, a press while a grid field is open.
+        {
+            try ed.tlOpenClip("glint");
+            try c.frame(0.016);
+            c.expect(d.model.rows.items.len == 3 and std.mem.eql(u8, d.model.labels.items[0], "Glow material.amount") and
+                d.model.trackRow("Glow", "material.core") != null, "each material parameter is a row of its own, spelled material.NAME ({d} rows)", .{d.model.rows.items.len});
+            const sc = d.rows.ruler.scale;
+            // A move keeps `.dur` as written.
+            try c.tlDrag(try c.barPoint(try c.blockBar(0, 0), 0.5, 0), 0.1 * sc, true);
+            text = try c.fileNow(file);
+            c.expect(std.mem.indexOf(u8, text, ".{ .dur = 0.50, .from = 0, .to = 1, .at = 0.1 }") != null, "a move leaves .dur as written", .{});
+            c.a.free(text);
+            try ed.stepHistory(true);
+            try c.frame(0.016);
+            // Copy and paste stay on the parameter's own track.
+            const amount = try c.barPoint(try c.blockBar(0, 0), 0.5, 0);
+            try ed.click(amount[0], amount[1]);
+            try c.frame(0.016);
+            c.expect(try ed.shortcut(.{ .char = 'c' }, .{ .ctrl = true }), "Ctrl+C copies a material block", .{});
+            try ed.tlSeek(0.5);
+            c.expect(try ed.shortcut(.{ .char = 'v' }, .{ .ctrl = true }), "Ctrl+V pastes it", .{});
+            try c.frame(0.016);
+            c.expect(d.model.trackRow("Glow", "material.amount").?.count == 2 and d.model.trackRow("Glow", "material.core").?.count == 1, "the paste lands on material.amount only", .{});
+            text = try c.fileNow(file);
+            c.expect(std.mem.indexOf(u8, text, ".{ .at = 0.5, .dur = 0.5, .from = 0, .to = 1 }") != null, "the pasted material block is written", .{});
+            c.a.free(text);
+            try ed.stepHistory(true);
+            try c.frame(0.016);
+            // A block at a sub-millisecond time splits into halves that meet, which the bake takes.
+            const core = try c.barPoint(try c.blockBar(1, 0), 0.5, 0);
+            try ed.click(core[0], core[1]);
+            try ed.tlSeek(0.25);
+            c.expect(try ed.shortcut(.{ .char = 'k' }, .{ .ctrl = true }), "Ctrl+K splits the sub-millisecond block", .{});
+            try c.frame(0.016);
+            const core_row = d.model.trackRow("Glow", "material.core").?;
+            c.expect(core_row.count == 2, "the split is written and bakes ({d} blocks)", .{core_row.count});
+            if (core_row.count == 2) {
+                const b0 = d.model.bars.items[core_row.first];
+                const b1 = d.model.bars.items[core_row.first + 1];
+                c.expect(b0.end() <= b1.start and b1.start == 0.25, "the halves meet at the rounded cut ({d} to {d})", .{ b0.end(), b1.start });
+            }
+            try ed.stepHistory(true);
+            try c.frame(0.016);
+            // A block on a named curve is not cut.
+            const before = try c.fileNow(file);
+            defer c.a.free(before);
+            const soft = try c.barPoint(try c.blockBar(2, 0), 0.5, 0);
+            try ed.click(soft[0], soft[1]);
+            try ed.tlSeek(0.5);
+            _ = try ed.shortcut(.{ .char = 'k' }, .{ .ctrl = true });
+            text = try c.fileNow(file);
+            c.expect(std.mem.eql(u8, text, before) and c.logHas("nothing to split"), "a block on a named curve is not split", .{});
+            c.a.free(text);
+            // A press in the lanes cancels an open value editor of the block grid: Enter then writes nothing.
+            const amount2 = try c.barPoint(try c.blockBar(0, 0), 0.5, 0);
+            try ed.click(amount2[0], amount2[1]);
+            try c.frame(0.016);
+            const to_row: ?u32 = for (d.props.items, 0..) |p, i| {
+                if (std.mem.eql(u8, p.name, "To")) break @intCast(i);
+            } else null;
+            c.expect(to_row != null, "the grid has a To row", .{});
+            if (to_row) |ti| {
+                try ed.beginPropEdit(d.ids.grid, ti, 0);
+                c.expect(ed.editing != null, "the To field opens its editor", .{});
+                ed.prop_input.setValue("7");
+                const other = try c.barPoint(try c.blockBar(1, 0), 0.5, 0);
+                try ed.click(other[0], other[1]);
+                try c.frame(0.016);
+                c.expect(ed.editing == null, "a press in the lanes closes the editor", .{});
+                try ed.key(.enter, .{});
+                try c.frame(0.016);
+                text = try c.fileNow(file);
+                c.expect(std.mem.eql(u8, text, before), "Enter after the press writes nothing", .{});
+                c.a.free(text);
+            }
+        }
+
+        // Record a flag and a tile offset: a flag is always a step, a tile offset a pair.
+        {
+            const before = try c.fileNow(file);
+            defer c.a.free(before);
+            d.rec = true;
+            _ = try ed.selectPath("Floor");
+            try ed.tlSeek(0.5);
+            const tile = [_]Op{.{ .prop = .tile_offset, .value = .{ .pair = .{ 0.25, 0 } } }};
+            _ = try ed.commit(ed.sel.?, &tile, "Set Offset");
+            try c.frame(0.016);
+            var row = d.model.trackRow("Floor", "tile_offset");
+            c.expect(row != null and row.?.count == 1 and d.model.srcs.items[row.?.first].block.?.shape.tween.to.pair[0] == 0.25, "a tile offset is keyed as a pair", .{});
+            _ = try ed.selectPath("Item");
+            try ed.tlSeek(0.25);
+            const hide = [_]Op{.{ .prop = .visible, .value = .{ .boolean = false } }};
+            _ = try ed.commit(ed.sel.?, &hide, "Set Visible");
+            try c.frame(0.016);
+            const show = [_]Op{.{ .prop = .visible, .value = .{ .boolean = true } }};
+            _ = try ed.commit(ed.sel.?, &show, "Set Visible");
+            try c.frame(0.016);
+            row = d.model.trackRow("Item", "visible");
+            c.expect(row != null and row.?.count == 1 and d.model.bars.items[row.?.first].kind == .step and d.model.srcs.items[row.?.first].block.?.shape.tween.to.boolean, "a flag keyed twice at one time is one step with the last value", .{});
+            try ed.tlSeek(0.75);
+            _ = try ed.commit(ed.sel.?, &hide, "Set Visible");
+            try c.frame(0.016);
+            row = d.model.trackRow("Item", "visible");
+            c.expect(row != null and row.?.count == 2 and d.model.bars.items[row.?.first + 1].kind == .step and d.model.bars.items[row.?.first + 1].start == 0.75, "a later flag key is a step at the playhead", .{});
+            for (0..4) |_| try ed.stepHistory(true);
+            text = try c.fileNow(file);
+            c.expect(std.mem.eql(u8, text, before), "undo takes the flag and tile keys back", .{});
+            c.a.free(text);
+            d.rec = false;
+            try c.frame(0.016);
         }
     }
 

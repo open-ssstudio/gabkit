@@ -1892,14 +1892,14 @@ test "clip edits: move, trim, fields, add, remove, marks; comments kept, every r
     var src = try Source.init(gpa, clip_doc);
     defer src.deinit();
     // A move keeps the mark and changes the offset; a block back at 0 loses `.at`.
-    try src.setClipTime("open", .{ .block = .{ .track = 0, .block = 1 } }, .{ .mark = "land", .offset = 0.1 }, 0.4);
+    try src.setClipTime("open", .{ .block = .{ .track = 0, .block = 1 } }, .{ .mark = "land", .offset = 0.1 }, .{ .seconds = 0.4 });
     try testing.expect(std.mem.indexOf(u8, src.text(), ".{ .at = .{ \"land\", 0.1 }, .dur = 0.4, .to = 8 }") != null);
-    try src.setClipTime("open", .{ .block = .{ .track = 1, .block = 0 } }, .{}, 0.5);
+    try src.setClipTime("open", .{ .block = .{ .track = 1, .block = 0 } }, .{}, .{ .seconds = 0.5 });
     try testing.expect(std.mem.indexOf(u8, src.text(), ".{ .dur = 0.5, .wobble") != null);
-    try src.setClipTime("open", .{ .block = .{ .track = 1, .block = 0 } }, .{ .offset = 1.25 }, 0.5);
+    try src.setClipTime("open", .{ .block = .{ .track = 1, .block = 0 } }, .{ .offset = 1.25 }, .keep);
     try testing.expect(std.mem.indexOf(u8, src.text(), ".{ .dur = 0.5, .wobble = .{ .amount = 4, .hz = 6 }, .at = 1.25 }") != null);
     // A key moves; a step block has no duration.
-    try src.setClipTime("open", .{ .key = 0 }, .{ .mark = "after" }, null);
+    try src.setClipTime("open", .{ .key = 0 }, .{ .mark = "after" }, .keep);
     try testing.expectEqualStrings("after", (try clipOf(a, src.text())).keys[0].at.mark);
     // Fields: ease replaced in place, from removed, a shape field set.
     try src.setClipBlockField("open", 0, 0, &.{"ease"}, ".out_back");
@@ -1918,6 +1918,13 @@ test "clip edits: move, trim, fields, add, remove, marks; comments kept, every r
     try testing.expectEqual(@as(usize, 3), c.tracks.len);
     try testing.expectEqual(schema.ClipTarget.alpha, c.tracks[2].target);
     try testing.expectEqualStrings("land", c.tracks[2].blocks[0].at.mark);
+    // A material parameter's track is spelled `.@"material.NAME"`, as the reader takes it.
+    _ = try src.addClipTrack("open", "Box", "material.width", .{ .dur = 0.5, .shape = .{ .tween = .{ .to = .{ .number = 1 } } } });
+    try testing.expect(std.mem.indexOf(u8, src.text(), ".{ \"Box\", .@\"material.width\", .{ .{ .dur = 0.5, .to = 1 } } }") != null);
+    c = try clipOf(a, src.text());
+    try testing.expectEqual(schema.ClipTarget.material, c.tracks[3].target);
+    try testing.expectEqualStrings("width", c.tracks[3].param);
+    try src.removeClipItem("open", .{ .block = .{ .track = 3, .block = 0 } });
     try testing.expectEqual(@as(f32, 1.5), c.tracks[0].blocks[2].at.offset);
     // A whole block written again keeps its place in the list.
     try src.replaceClipBlock("open", 0, 2, .{ .at = .{ .offset = 1.25 }, .dur = 0.5, .shape = .{ .tween = .{ .to = .{ .number = 3 }, .ease = .in_out_sine } } });
@@ -1942,10 +1949,10 @@ test "clip edits: move, trim, fields, add, remove, marks; comments kept, every r
     // Refusals leave the text as it was.
     const before = try gpa.dupe(u8, src.text());
     defer gpa.free(before);
-    try testing.expectError(error.NodeNotFound, src.setClipTime("nope", .{ .key = 0 }, .{}, null));
-    try testing.expectError(error.BadIndex, src.setClipTime("open", .{ .block = .{ .track = 0, .block = 9 } }, .{}, null));
+    try testing.expectError(error.NodeNotFound, src.setClipTime("nope", .{ .key = 0 }, .{}, .keep));
+    try testing.expectError(error.BadIndex, src.setClipTime("open", .{ .block = .{ .track = 0, .block = 9 } }, .{}, .keep));
     try testing.expectError(error.NodeNotFound, src.setClipMark("open", "nope", .{}));
-    try testing.expectError(error.InvalidValue, src.setClipTime("open", .{ .block = .{ .track = 0, .block = 0 } }, .{}, -1));
+    try testing.expectError(error.InvalidValue, src.setClipTime("open", .{ .block = .{ .track = 0, .block = 0 } }, .{}, .{ .seconds = -1 }));
     try testing.expectError(error.ParseZon, src.setClipBlockField("open", 0, 0, &.{"ease"}, ".not_an_ease"));
     try testing.expectEqualStrings(before, src.text());
 }

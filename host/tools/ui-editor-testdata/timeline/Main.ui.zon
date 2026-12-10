@@ -7,7 +7,7 @@
         .name = "Root",
         .state = .{ .look = "closed" },
         .children = .{
-            .{ .name = "Glow", .size = .{ .w = 160, .h = 160 }, .offset = .{ 120, 30 }, .sprite = .{ .tex = "white.png", .tint = "#F5C84C" }, .alpha = 0 },
+            .{ .name = "Glow", .size = .{ .w = 160, .h = 160 }, .offset = .{ 120, 30 }, .sprite = .{ .tex = "white.png", .tint = "#F5C84C" }, .alpha = 0, .material = "shine" },
             .{
                 .name = "Chest",
                 .size = .{ .w = 120, .h = 80 },
@@ -18,12 +18,15 @@
                 },
             },
             .{ .name = "Item", .size = .{ .w = 40, .h = 40 }, .offset = .{ 180, 110 }, .sprite = .{ .tex = "white.png", .tint = "#7CE0A3" }, .alpha = 0 },
+            .{ .name = "Floor", .size = .{ .w = 400, .h = 16 }, .offset = .{ 0, 284 }, .sprite = .{ .tex = "white.png", .tint = "#3A3F4B" }, .tile = .{} },
         },
     },
     .states = .{ .look = .{ .closed = .{.{ "Item", .alpha, 0 }}, .opened = .{.{ "Item", .alpha, 255 }} } },
     // Opening plays the clip (the States tab's scrub plays it too).
     .transitions = .{ .look = .{ .states = .{ .opened = .{ .clip = "open" } } } },
     .events = .{ "land", "reveal" },
+    .materials = .{ .shine = .{ .shader = "glow" } },
+    .curves = .{ .bump = .{ .{ .time = 0, .value = 0 }, .{ .time = 0.5, .value = 1 }, .{ .time = 1, .value = 0 } } },
     .clips = .{
         .open = .{
             .length = 2,
@@ -36,6 +39,15 @@
             },
             .uses = .{.{ .clip = "pop", .on = "Item", .at = "burst" }},
             .keys = .{ .{ .at = "land", .event = "land" }, .{ .at = "burst", .event = "reveal" } },
+        },
+        // Material parameters, a hand-written sub-millisecond time and a block on a named curve.
+        .glint = .{
+            .length = 1,
+            .tracks = .{
+                .{ "Glow", .@"material.amount", .{.{ .dur = 0.50, .from = 0, .to = 1 }} },
+                .{ "Glow", .@"material.core", .{.{ .at = 0.0004, .dur = 0.5, .from = 0, .to = 0.5 }} },
+                .{ "Glow", .@"material.soft", .{.{ .dur = 1, .from = 0, .to = 1, .curve = "bump" }} },
+            },
         },
         .pop = .{
             .length = 0.5,

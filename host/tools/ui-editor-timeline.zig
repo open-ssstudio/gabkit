@@ -4,7 +4,7 @@
 //!
 //! What it shows is the source, not the bake: a block's time is its `.at` resolved through the clip's marks, a `uses`
 //! entry is one grouped bar (the bake expands it), and the keys share one row. Track targets are shown by their source
-//! spelling, so a target the dock does not know (a material parameter) still lists and edits.
+//! spelling: a material parameter is `material.NAME`, one row per parameter, as the reader takes it back.
 const std = @import("std");
 const host = @import("gk_host");
 const kit = @import("gk_ui_controls");
@@ -24,9 +24,16 @@ pub const row_h: f32 = 18;
 pub const min_dur: f32 = 0.01;
 /// How close, in pixels, a dragged edge snaps.
 pub const snap_px: f32 = 8;
-/// Times are written to the millisecond.
+/// Times are written to the millisecond, and never as `-0`.
 pub fn round(t: f32) f32 {
-    return @round(t * 1000) / 1000;
+    const r = @round(t * 1000) / 1000;
+    return if (r == 0) 0 else r;
+}
+
+/// `v` clamped to `lo..hi`, or `v` itself when the bounds are out of order (a hand-edited clip whose length or times do
+/// not bake): the dock shows such a source and must not trip `std.math.clamp`'s assertion.
+pub fn clampTo(v: f32, lo: f32, hi: f32) f32 {
+    return if (lo <= hi) std.math.clamp(v, lo, hi) else v;
 }
 
 pub const speeds = [_]f32{ 0.1, 0.25, 0.5, 1, 2 };
@@ -159,6 +166,19 @@ pub const Model = struct {
         return total + t.offset;
     }
 
+    /// The length of library clip `name` (`"GkMotion/pop_in"`), read from the library GabKit ships; null for another name.
+    fn libraryLength(a: Allocator, name: []const u8) !?f32 {
+        const slash = std.mem.indexOfScalar(u8, name, '/') orelse return null;
+        const source = ui.builtinClipLibrary(name[0..slash]) orelse return null;
+        var diag: ui.zon.Diagnostics = .{ .arena = a };
+        const lib = ui.zon.parse(a, "library.ui.zon", source, &diag) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        for (lib.clips) |c| if (std.mem.eql(u8, c.name, name[slash + 1 ..])) return c.length;
+        return null;
+    }
+
     fn build(m: *Model, a: Allocator) !void {
         const doc = m.doc.?;
         const clip = doc.clips[m.clip.?];
@@ -187,12 +207,13 @@ pub const Model = struct {
                     .block = b,
                 });
             }
-            const label = try std.fmt.allocPrint(a, "{s} {s}", .{ if (track.node.len == 0) "root" else track.node, @tagName(track.target) });
-            try m.rows.append(a, .{ .kind = .track, .label = label, .track = @intCast(ti), .node = track.node, .target = @tagName(track.target), .first = first, .count = @intCast(m.bars.items.len - first) });
+            const target: []const u8 = if (track.target == .material) try std.fmt.allocPrint(a, "material.{s}", .{track.param}) else @tagName(track.target);
+            const label = try std.fmt.allocPrint(a, "{s} {s}", .{ if (track.node.len == 0) "root" else track.node, target });
+            try m.rows.append(a, .{ .kind = .track, .label = label, .track = @intCast(ti), .node = track.node, .target = target, .first = first, .count = @intCast(m.bars.items.len - first) });
         }
         for (clip.uses, 0..) |u, ui_| {
             const first: u32 = @intCast(m.bars.items.len);
-            const used_len: f32 = if (m.clipNamed(u.clip)) |ci| doc.clips[ci].length else 0.1;
+            const used_len: f32 = if (m.clipNamed(u.clip)) |ci| doc.clips[ci].length else try libraryLength(a, u.clip) orelse 0.1;
             const rows_n: f32 = @floatFromInt(@max(u.on.len, 1));
             try m.push(a, .{ .start = resolve(clip, u.at), .dur = used_len + u.stagger * (rows_n - 1), .kind = .use }, .{
                 .item = .{ .use = @intCast(ui_) },
@@ -250,8 +271,14 @@ pub const Model = struct {
 
 // ── values ──
 
+/// Storage for a value `lerp` makes: a colour's text, a material vector's numbers.
+pub const ValueBuf = struct {
+    hex: [10]u8 = undefined,
+    nums: [4]f32 = undefined,
+};
+
 /// A value of a block between `from` and `to` at `u` (0 to 1, already eased). Colours must be hex; a flag steps.
-pub fn lerp(from: schema.ClipValue, to: schema.ClipValue, u: f32, buf: *[10]u8) ?schema.ClipValue {
+pub fn lerp(from: schema.ClipValue, to: schema.ClipValue, u: f32, buf: *ValueBuf) ?schema.ClipValue {
     return switch (to) {
         .number => |b| switch (from) {
             .number => |f| .{ .number = f + (b - f) * u },
@@ -267,11 +294,19 @@ pub fn lerp(from: schema.ClipValue, to: schema.ClipValue, u: f32, buf: *[10]u8) 
                 const cb = parseHex(b) orelse break :blk null;
                 var c: [4]u8 = undefined;
                 for (0..4) |i| c[i] = @intFromFloat(std.math.clamp(@round(@as(f32, @floatFromInt(cf[i])) + (@as(f32, @floatFromInt(cb[i])) - @as(f32, @floatFromInt(cf[i]))) * u), 0, 255));
-                break :blk .{ .color = std.fmt.bufPrint(buf, "#{X:0>2}{X:0>2}{X:0>2}{X:0>2}", .{ c[0], c[1], c[2], c[3] }) catch unreachable };
+                break :blk .{ .color = std.fmt.bufPrint(&buf.hex, "#{X:0>2}{X:0>2}{X:0>2}{X:0>2}", .{ c[0], c[1], c[2], c[3] }) catch unreachable };
             },
             else => null,
         },
         .boolean => if (u >= 1) to else from,
+        .numbers => |b| switch (from) {
+            .numbers => |f| blk: {
+                if (f.len != b.len or b.len > buf.nums.len) break :blk null;
+                for (f, b, buf.nums[0..b.len]) |x, y, *o| o.* = x + (y - x) * u;
+                break :blk .{ .numbers = buf.nums[0..b.len] };
+            },
+            else => null,
+        },
     };
 }
 
@@ -316,32 +351,55 @@ pub fn startValue(m: *const Model, row: RowInfo, bar: u32) ?schema.ClipValue {
     return best orelse restValue(row.target);
 }
 
-/// The two halves of tween bar `bar` cut at `t` (strictly inside it): the first ends at `t` on the value there, the second
-/// goes on from it to the old end. Both keep the ease, so an eased block changes shape at the cut, not its ends. Null
-/// when `t` is not inside, or the value at `t` is not known (a block that starts from the node's own value).
-pub fn split(m: *const Model, bar: u32, t: f32, buf: *[10]u8) ?[2]schema.ClipBlock {
-    const b = m.srcs.items[bar].block orelse return null;
-    const shown = m.bars.items[bar];
+/// A duration as written: the millisecond it is meant to be, unless it is not a whole millisecond (a hand-written
+/// sub-millisecond time), when it stays exact so the halves of a cut still meet.
+fn tidy(d: f32) f32 {
+    const r = round(d);
+    return if (@abs(r - d) < 1e-5) r else d;
+}
+
+/// Block `b` of bar `bar` cut at `t` into two halves that meet exactly: the cut is rounded once, as the second half's
+/// offset from the block's mark, and both durations come from it. The halves keep every other field. Null when the cut
+/// is not strictly inside the block.
+fn cutAt(m: *const Model, bar: u32, b: schema.ClipBlock, t: f32) ?[2]schema.ClipBlock {
     const dur = b.dur orelse return null;
-    if (!(t > shown.start + min_dur / 2 and t < shown.end() - min_dur / 2)) return null;
-    const cut = round(t - shown.start);
+    const start = m.bars.items[bar].start;
+    const offset = round(b.at.offset + (t - start));
+    var first_dur = tidy(offset - b.at.offset);
+    const second_dur = tidy(b.at.offset + dur - offset);
+    if (first_dur < min_dur / 2 or second_dur < min_dur / 2) return null;
+    // A duration kept exact (a sub-millisecond start) must not end a float step past where the second half starts. Whole
+    // milliseconds are written as a person would write touching blocks, which the bake takes as they are.
+    if (first_dur != round(first_dur)) {
+        const second_start = m.srcs.items[bar].mark_t + offset;
+        while (start + first_dur > second_start) first_dur = std.math.nextAfter(f32, first_dur, 0);
+    }
     var first = b;
     var second = b;
-    first.dur = cut;
-    second.at = .{ .mark = b.at.mark, .offset = round(b.at.offset + cut) };
-    second.dur = round(dur - cut);
-    switch (b.shape) {
-        .tween => |tw| {
-            const row = m.rows.items[m.srcs.items[bar].row];
-            const from = startValue(m, row, bar) orelse return null;
-            const mid = lerp(from, tw.to, if (tw.curve.len != 0) cut / dur else ui.motion_bind.motion_module.evaluate(tw.ease, cut / dur), buf) orelse return null;
-            first.shape.tween.to = mid;
-            second.shape.tween.from = mid;
-        },
-        // An oscillation cut in two would start ringing again at the cut.
-        else => return null,
-    }
+    first.dur = first_dur;
+    second.at = .{ .mark = b.at.mark, .offset = offset };
+    second.dur = second_dur;
     return .{ first, second };
+}
+
+/// The two halves of tween bar `bar` cut at `t` (strictly inside it): the first ends at the cut on the value there, the
+/// second goes on from it to the old end. Both keep the ease, so an eased block changes shape at the cut, not its ends.
+/// Null when `t` is not inside, the block follows a named curve (`.curve`: its halves would not), or the value at `t` is
+/// not known (a block that starts from the node's own value).
+pub fn split(m: *const Model, bar: u32, t: f32, buf: *ValueBuf) ?[2]schema.ClipBlock {
+    const b = m.srcs.items[bar].block orelse return null;
+    const dur = b.dur orelse return null;
+    // An oscillation cut in two would start ringing again at the cut.
+    if (b.shape != .tween) return null;
+    const tw = b.shape.tween;
+    if (tw.curve.len != 0) return null;
+    var halves = cutAt(m, bar, b, t) orelse return null;
+    const row = m.rows.items[m.srcs.items[bar].row];
+    const from = startValue(m, row, bar) orelse return null;
+    const mid = lerp(from, tw.to, ui.motion_bind.motion_module.evaluate(tw.ease, halves[0].dur.? / dur), buf) orelse return null;
+    halves[0].shape.tween.to = mid;
+    halves[1].shape.tween.from = mid;
+    return halves;
 }
 
 /// What a recorded value does to a track at the playhead `t` (see `planKey`).
@@ -357,8 +415,10 @@ pub const KeyPlan = struct {
 /// - a tween that `t` lies inside is cut there, and the first half ends on the value;
 /// - else a new tween runs from the end of the tween before it (or 0) to `t`, a step when that is no time at all;
 /// - a track the clip does not have yet is added with that block.
+/// A flag (`visible`) does not blend, so it is always a step at `t` (see `planFlag`).
 pub fn planKey(m: *const Model, node: []const u8, target: []const u8, t: f32, value: schema.ClipValue) KeyPlan {
     const eps: f32 = 0.0005;
+    if (value == .boolean) return planFlag(m, node, target, t, value);
     const row = m.trackRow(node, target) orelse return .{ .track = null, .insert = newKey(0, t, value) };
     var prev_end: f32 = 0;
     var i: u32 = row.first;
@@ -387,20 +447,45 @@ pub fn planKey(m: *const Model, node: []const u8, target: []const u8, t: f32, va
             w.shape.tween.to = value;
             return .{ .track = row.track, .replace = .{ .block = block, .with = w } };
         }
-        if (t > bar.start and t < bar.end()) {
-            const cut = round(t - bar.start);
-            var first = b;
-            first.dur = cut;
+        if (t > bar.start and t < bar.end()) if (cutAt(m, i, b, t)) |halves| {
+            var first = halves[0];
             first.shape.tween.to = value;
-            var second = b;
-            second.at = .{ .mark = b.at.mark, .offset = round(b.at.offset + cut) };
-            second.dur = round(bar.dur - cut);
+            var second = halves[1];
             second.shape.tween.from = null;
             return .{ .track = row.track, .replace = .{ .block = block, .with = first }, .insert = second };
-        }
+        };
         if (bar.end() <= t + eps) prev_end = @max(prev_end, bar.end());
     }
     return .{ .track = row.track, .insert = newKey(prev_end, t, value) };
+}
+
+/// A flag keyed at `t`: the runtime shows a flag as on while its blended value is not zero, so a flag never blends. A
+/// block that starts at `t` (a step or a tween) becomes a step to `value`; a tween that `t` lies inside ends at `t`, and
+/// the step follows it; else a step is added.
+fn planFlag(m: *const Model, node: []const u8, target: []const u8, t: f32, value: schema.ClipValue) KeyPlan {
+    const eps: f32 = 0.0005;
+    const step: schema.ClipBlock = .{ .at = .{ .offset = round(t) }, .shape = .{ .tween = .{ .to = value } } };
+    const row = m.trackRow(node, target) orelse return .{ .track = null, .insert = step };
+    var i: u32 = row.first;
+    while (i < row.first + row.count) : (i += 1) {
+        const bar = m.bars.items[i];
+        const b = m.srcs.items[i].block orelse continue;
+        if (b.shape != .tween) continue;
+        const block = m.srcs.items[i].item.block.block;
+        if (@abs(bar.start - t) < eps) {
+            var w = b;
+            w.dur = null;
+            w.shape.tween.from = null;
+            w.shape.tween.to = value;
+            return .{ .track = row.track, .replace = .{ .block = block, .with = w } };
+        }
+        if (bar.kind == .tween and t > bar.start and t < bar.end()) if (cutAt(m, i, b, t)) |halves| {
+            var at = step;
+            at.at = halves[1].at;
+            return .{ .track = row.track, .replace = .{ .block = block, .with = halves[0] }, .insert = at };
+        };
+    }
+    return .{ .track = row.track, .insert = step };
 }
 
 fn newKey(from: f32, t: f32, value: schema.ClipValue) schema.ClipBlock {
@@ -412,7 +497,7 @@ fn newKey(from: f32, t: f32, value: schema.ClipValue) schema.ClipBlock {
 // ── edits ──
 
 /// A move or a trim of one item.
-pub const TimeEdit = struct { item: Item, at: schema.ClipTime, dur: ?f32 };
+pub const TimeEdit = struct { item: Item, at: schema.ClipTime, dur: zon_edit.Source.ClipDur = .keep };
 
 /// One copied block: its track (node and target) and the block, its time relative to the first copied block.
 pub const Copied = struct { node: []const u8, target: []const u8, block: schema.ClipBlock };
@@ -449,30 +534,23 @@ pub fn apply(clip: []const u8, p: Pending, src: *zon_edit.Source) !void {
         .edits => |ed| {
             for (ed.replaces) |r| try src.replaceClipBlock(clip, r.track, r.block, r.with);
             for (ed.inserts) |in| _ = try src.insertClipBlock(clip, in.track, in.block);
+            // The first block of a node and target makes its track; the later ones join the track it made.
+            const made = try src.gpa.alloc(u32, ed.fresh.len);
+            defer src.gpa.free(made);
             for (ed.fresh, 0..) |c, i| {
-                const made: ?u32 = for (ed.fresh[0..i]) |prev| {
-                    if (std.mem.eql(u8, prev.node, c.node) and std.mem.eql(u8, prev.target, c.target)) break 0;
+                const same: ?usize = for (ed.fresh[0..i], 0..) |prev, j| {
+                    if (std.mem.eql(u8, prev.node, c.node) and std.mem.eql(u8, prev.target, c.target)) break j;
                 } else null;
-                if (made == null) {
-                    _ = try src.addClipTrack(clip, c.node, c.target, c.block);
-                } else {
-                    // The track the first block of this pair made is the last one so far that has this node and target.
-                    _ = try src.insertClipBlock(clip, try lastTrack(src, clip, c.node, c.target), c.block);
-                }
+                if (same) |j| {
+                    made[i] = made[j];
+                    _ = try src.insertClipBlock(clip, made[i], c.block);
+                } else made[i] = try src.addClipTrack(clip, c.node, c.target, c.block);
             }
         },
         .delete => |items| for (items) |it| try src.removeClipItem(clip, it),
         .mark => |mk| try src.setClipMark(clip, mk.name, mk.at),
         .clip_field => |f| try src.setClipField(clip, f.name, f.value),
     }
-}
-
-fn lastTrack(src: *zon_edit.Source, clip: []const u8, node: []const u8, target: []const u8) !u32 {
-    var m = Model.init(src.gpa);
-    defer m.deinit();
-    try m.load(src.text(), clip);
-    const row = m.trackRow(node, target) orelse return error.NodeNotFound;
-    return row.track;
 }
 
 /// Orders items for removal so every place stays right while the others go: blocks from the last track and the last block
@@ -524,7 +602,7 @@ pub fn selfCheck(gpa: Allocator) !void {
     , "open");
     try std.testing.expectEqual(@as(usize, 1), m.rows.items.len);
     try std.testing.expectEqual(@as(f32, 0.75), m.bars.items[1].start);
-    var buf: [10]u8 = undefined;
+    var buf: ValueBuf = .{};
     const halves = split(&m, 0, 0.25, &buf).?;
     try std.testing.expectEqual(@as(f32, -20), halves[0].shape.tween.to.number);
     try std.testing.expectEqual(@as(f32, 0.25), halves[1].at.offset);
@@ -546,7 +624,59 @@ pub fn selfCheck(gpa: Allocator) !void {
     try std.testing.expectEqual(@as(f32, 0.25), after.insert.?.dur.?);
     const fresh = planKey(&m, "Box", "alpha", 0, .{ .number = 5 });
     try std.testing.expect(fresh.track == null and fresh.insert.?.dur == null);
+    try std.testing.expect(!std.math.signbit(round(-0.0001)));
+    try std.testing.expectEqual(@as(f32, 5), clampTo(5, 2, 1));
+
+    try m.load(more_check, "b");
+    // A material parameter is a row of its own, spelled as the reader takes it.
+    try std.testing.expectEqual(@as(usize, 5), m.rows.items.len);
+    try std.testing.expectEqualStrings("Box material.amount", m.rows.items[3].label);
+    try std.testing.expect(m.trackRow("Box", "material.amount").?.track == 3 and m.trackRow("Box", "material.color").?.track == 4);
+    // A cut is rounded once: a block at a sub-millisecond time splits into halves that meet and do not overlap.
+    const sub = split(&m, 0, 0.25, &buf).?;
+    try std.testing.expectEqual(@as(f32, 0.25), sub[1].at.offset);
+    try std.testing.expect(sub[0].at.offset + sub[0].dur.? <= sub[1].at.offset);
+    try std.testing.expect(@abs(sub[0].dur.? + sub[1].dur.? - 0.5) < 1e-5);
+    const sub_key = planKey(&m, "Box", "alpha", 0.25, .{ .number = 50 });
+    try std.testing.expect(sub_key.replace.?.with.at.offset + sub_key.replace.?.with.dur.? <= sub_key.insert.?.at.offset);
+    // A block on a named curve is not cut; a material vector is.
+    try std.testing.expect(split(&m, 1, 0.5, &buf) == null);
+    const vec = split(&m, m.trackRow("Box", "material.color").?.first, 0.5, &buf).?;
+    try std.testing.expectEqual(@as(f32, 0.5), vec[0].shape.tween.to.numbers[1]);
+    // A flag is always a step: on a step it sets it, inside a tween it ends the tween there, else it adds one.
+    const on_step = planKey(&m, "Box", "visible", 0.5, .{ .boolean = true });
+    try std.testing.expect(on_step.insert == null and on_step.replace.?.block == 0 and on_step.replace.?.with.dur == null and on_step.replace.?.with.shape.tween.to.boolean);
+    const in_tween = planKey(&m, "Box", "visible", 1.25, .{ .boolean = false });
+    try std.testing.expect(in_tween.replace.?.block == 1 and in_tween.replace.?.with.dur.? == 0.25);
+    try std.testing.expect(in_tween.insert.?.dur == null and in_tween.insert.?.at.offset == 1.25 and !in_tween.insert.?.shape.tween.to.boolean);
+    const between = planKey(&m, "Box", "visible", 0.75, .{ .boolean = false });
+    try std.testing.expect(between.replace == null and between.insert.?.dur == null and between.insert.?.at.offset == 0.75);
+    const new_flag = planKey(&m, "", "visible", 0.3, .{ .boolean = false });
+    try std.testing.expect(new_flag.track == null and new_flag.insert.?.dur == null and new_flag.insert.?.at.offset == 0.3);
+    // Fresh tracks: the first block of a material parameter makes its track, the second joins it.
+    var src = try zon_edit.Source.init(gpa, more_check);
+    defer src.deinit();
+    const step: schema.ClipBlock = .{ .at = .{ .offset = 0.5 }, .shape = .{ .tween = .{ .to = .{ .number = 1 } } } };
+    var later = step;
+    later.at.offset = 1;
+    try apply("b", .{ .edits = .{ .fresh = &.{ .{ .node = "Box", .target = "material.soft", .block = step }, .{ .node = "Box", .target = "material.soft", .block = later } } } }, &src);
+    try m.load(src.text(), "b");
+    try std.testing.expectEqual(@as(u32, 2), m.trackRow("Box", "material.soft").?.count);
 }
+
+const more_check =
+    \\.{ .name = "A", .kind = .screen, .root = .{ .name = "Root", .children = .{ .{ .name = "Box", .sprite = .{ .tex = "w.png" }, .material = "shine" } } },
+    \\  .materials = .{ .shine = .{ .shader = "glow" } },
+    \\  .curves = .{ .bump = .{ .{ .time = 0, .value = 0 }, .{ .time = 1, .value = 1 } } },
+    \\  .clips = .{ .b = .{ .length = 2, .tracks = .{
+    \\    .{ "Box", .alpha, .{.{ .at = 0.0004, .dur = 0.5, .from = 0, .to = 100 }} },
+    \\    .{ "Box", .fill_amount, .{.{ .dur = 1, .from = 0, .to = 1, .curve = "bump" }} },
+    \\    .{ "Box", .visible, .{ .{ .at = 0.5, .to = false }, .{ .at = 1, .dur = 0.5, .to = true } } },
+    \\    .{ "Box", .@"material.amount", .{.{ .dur = 1, .to = 1 }} },
+    \\    .{ "Box", .@"material.color", .{.{ .dur = 1, .from = .{ 0, 0, 0, 0 }, .to = .{ 1, 1, 1, 1 } }} },
+    \\  } } },
+    \\}
+;
 
 // ── the dock's state ──
 

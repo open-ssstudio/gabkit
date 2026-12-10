@@ -1205,9 +1205,19 @@ pub const Source = struct {
         key: u32,
     };
 
+    /// What `setClipTime` does to a block's `.dur`.
+    pub const ClipDur = union(enum) {
+        /// The field stays as written (a move).
+        keep,
+        /// The field goes: the block becomes a step.
+        step,
+        /// The field is written with this many seconds (a trim).
+        seconds: f32,
+    };
+
     /// Moves an item: `.at` is written as a number, a mark name or `.{ "mark", offset }`, and left out at 0. For a block,
-    /// `dur` is written too, and null makes it a step (no `.dur`); it is ignored for a use or a key.
-    pub fn setClipTime(s: *Source, clip: []const u8, it: ClipItem, at: schema.ClipTime, dur: ?f32) Error!void {
+    /// `dur` says what happens to its `.dur`; it is ignored for a use or a key.
+    pub fn setClipTime(s: *Source, clip: []const u8, it: ClipItem, at: schema.ClipTime, dur: ClipDur) Error!void {
         defer s.commit();
         errdefer s.rollback();
         if (!std.math.isFinite(at.offset)) return error.InvalidValue;
@@ -1219,12 +1229,16 @@ pub const Source = struct {
             try s.putRecordField(try s.clipItemNode(clip, it), "at", text_);
         }
         if (it != .block) return;
-        if (dur) |d| {
-            if (!std.math.isFinite(d) or d < 0) return error.InvalidValue;
-            var buf: [64]u8 = undefined;
-            const text_ = std.fmt.bufPrint(&buf, "{d}", .{d}) catch unreachable;
-            try s.putRecordField(try s.clipItemNode(clip, it), "dur", text_);
-        } else try s.removeRecordField(try s.clipItemNode(clip, it), "dur");
+        switch (dur) {
+            .keep => {},
+            .step => try s.removeRecordField(try s.clipItemNode(clip, it), "dur"),
+            .seconds => |d| {
+                if (!std.math.isFinite(d) or d < 0) return error.InvalidValue;
+                var buf: [64]u8 = undefined;
+                const text_ = std.fmt.bufPrint(&buf, "{d}", .{d}) catch unreachable;
+                try s.putRecordField(try s.clipItemNode(clip, it), "dur", text_);
+            },
+        }
     }
 
     /// Sets a field of a block to ZON text, or removes it (null): `path` is one name (`from`, `to`, `ease`, `curve`) or a

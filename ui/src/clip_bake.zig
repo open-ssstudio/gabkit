@@ -21,6 +21,13 @@ const builtin_libraries = [_]struct { name: []const u8, file: []const u8, source
     .{ .name = "GkMotion", .file = "GkMotion.ui.zon (built in)", .source = @embedFile("lib/GkMotion.ui.zon") },
 };
 
+/// The source of the clip library GabKit ships under `name` (`"GkMotion"`), or null: the document a `uses` entry such as
+/// `"GkMotion/pop_in"` reads when the project has no document of that name.
+pub fn builtinLibrary(name: []const u8) ?[:0]const u8 {
+    for (builtin_libraries) |lib| if (eql(lib.name, name)) return lib.source;
+    return null;
+}
+
 /// The clips, marks and curves a `uses` entry reads: the document's own, or those of a library document.
 const Origin = struct {
     source: schema.Document,
