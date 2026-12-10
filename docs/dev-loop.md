@@ -846,7 +846,8 @@ A play-test mark (F8, console `mark NOTE`, `gk-ctl mark NOTE`) saves the same re
 
 **Bookmarks** open a repro file in the running game instead of at start: the toolbar's Bookmarks window, the console's
 `bookmark jump NAME` and `gk-ctl bookmark jump NAME` restore its World, tick and seed, start the history again from it, and
-land paused in history at the saved moment. A file whose World layout differs from the running game's is refused before
+land at the saved moment: paused in history when it was saved in history, live and paused (the `restored` hook has run) when it was
+saved live. A file whose World layout differs from the running game's is refused before
 anything changes; a restart with `--gk-restore FILE` migrates it instead (docs/devtools.md "Bookmarks").
 
 **Plugin state.** There is no `rewound` hook: state a plugin or the game derives from the World (an index of units, UI

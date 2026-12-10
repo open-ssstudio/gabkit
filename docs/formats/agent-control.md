@@ -215,10 +215,10 @@ shot already waiting for the frame kept its place. `tick` in `mark.json` is the 
 
 A game with dev tools attached registers the action `playtest.bookmark` (`gk-ctl bookmark [list | save [NAME] | jump NAME | delete NAME]`):
 the named states of the Bookmarks window (docs/devtools.md "Bookmarks"). JSON `args`: `op` (`list`, the default, `save`, `jump` or
-`delete`) and `name`. `list` replies `{"ok":true,"bookmarks":[{"name":"before-boss","kind":"bookmark","tick":3410,"compat":"ok","loadable":true,"note":"","file":"artifacts/world/before-boss.gkimg"}],"more":0}`:
-`kind` is `bookmark` or `mark`, `tick` is null when the file does not say, `compat` is `ok`, `other_build`, `other_layout`, `unreadable` or `unknown`
+`delete`) and `name`. `list` replies `{"ok":true,"bookmarks":[{"name":"before-boss","kind":"bookmark","tick":3410,"offset":91234,"compat":"ok","loadable":true,"note":"","file":"artifacts/world/before-boss.gkimg"}],"more":0}`:
+`kind` is `bookmark` or `mark`, `tick` and `offset` (the cursor's position in the history's log) are null when the file does not say, `compat` is `ok`, `other_build`, `other_layout`, `unreadable`, `unchecked` (its layout signature is longer than the part read, so opening decides) or `unknown`
 (the rewind history is off), and `note` is the sentence the window shows. `save` replies `{"ok":true,"name":"...","tick":N}` (no name picks
-`bm-DATE-TIME`), `jump` `{"ok":true,"tick":N}` (the game is then paused in history), `delete` `{"ok":true}`. A file that cannot load, an unknown name,
+`bm-DATE-TIME`), `jump` `{"ok":true,"tick":N,"in_history":B}` (paused in history when the state was saved in history; saved live it is the head, live and paused, with the `restored` hook run), `delete` `{"ok":true}`. A file that cannot load, an unknown name,
 a play-test mark to delete or history off is `{"ok":false,"code":"rejected","error":"<one sentence>"}` and changes nothing.
 
 ### Live commands
