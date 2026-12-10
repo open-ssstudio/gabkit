@@ -703,6 +703,8 @@ pub fn build(b: *std.Build) void {
                 b.step("live-restart-bench", "Time build finished -> first restored frame with 10k migrated entities (ReleaseFast host with live control)").dependOn(&bench.step);
                 const history_bench = executable(b, fast_live, "history-bench", "tools/history_bench.zig");
                 b.step("history-bench", "Measure the rewind history: per-tick capture at 1k and 10k entities, per-frame log, rewind latency (ReleaseFast host with live control)").dependOn(&b.addRunArtifact(history_bench).step);
+                const material_bench = executable(b, fast_live, "material-bench", "tools/material-bench.zig");
+                b.step("material-bench", "Measure UI materials per frame: paint, fill and batching of 512 sprites sharing a preset, with overrides and animated values (ReleaseFast)").dependOn(&b.addRunArtifact(material_bench).step);
                 const history_bench_debug = executable(b, debug, "history-bench-debug", "tools/history_bench.zig");
                 b.step("history-bench-debug", "history-bench on the Debug host (the dev profile): the restart-in-history cost with lazy image hashes").dependOn(&b.addRunArtifact(history_bench_debug).step);
             }
@@ -1917,6 +1919,13 @@ pub const MaterialShaderOptions = struct {
     regenerate: bool = false,
 };
 
+/// The layout file of a material module from `addMaterialShader` (`NAME.layout.zon` from its compiled directory), for
+/// `UiBakeOptions.material_layouts`: a screen may then name the shader in its `.materials`. The file exists once the shader was
+/// compiled with a GabKit that writes layout files.
+pub fn materialLayout(material: *std.Build.Module) std.Build.LazyPath {
+    return material.root_source_file.?.dirname().path(material.owner, "layout.zon");
+}
+
 /// Path of `material.glsl`, the prelude a custom material shader includes (`#include "material.glsl"`): pass its
 /// directory to your own glslang runs with `-I`.
 pub fn materialPreludePath(dep: *std.Build.Dependency) std.Build.LazyPath {
@@ -1925,6 +1934,8 @@ pub fn materialPreludePath(dep: *std.Build.Dependency) std.Build.LazyPath {
 
 /// An importable module for a custom sprite-material shader: `abi`, `name` and `desc(host.gpu.MaterialDesc)`,
 /// the registration descriptor (`drawer.registerMaterial(mod.desc(host.gpu.MaterialDesc))`). The compiled files come from `options.compiled`.
+/// With a layout file there (`NAME.layout.zon`, written by `shaders.sh --material`) the module also has `layout`, `layout_hash`
+/// and `Params`, the extern struct of the shader's own parameter block, so a game never writes that struct by hand.
 pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, options: MaterialShaderOptions) *std.Build.Module {
     const files = b.addWriteFiles();
     if (options.regenerate) {
@@ -1965,6 +1976,34 @@ pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, optio
         _ = files.addCopyFile(b.path(b.fmt("{s}/{s}", .{ options.compiled, file })), file);
     };
     const n = options.name;
+    // The layout file (`NAME.layout.zon`, docs/formats/material-layout.md) gives `Params` and the layout hash. A `compiled`
+    // directory built before layout files existed still embeds: the material works from code and cannot be named in a screen
+    // until `-Dregenerate-materials` writes the file.
+    const has_layout = options.regenerate or blk: {
+        b.root.access(b.graph.io, b.fmt("{s}/{s}.layout.zon", .{ options.compiled, n }), .{}) catch break :blk false;
+        break :blk true;
+    };
+    if (has_layout) {
+        _ = files.addCopyFile(b.path(b.fmt("{s}/{s}.layout.zon", .{ options.compiled, n })), "layout.zon");
+        // The layout reader is the UI package's (`gk_ui.material_layout`), copied in: it needs only std, so the module needs no
+        // target of its own.
+        const ui_dep = gabkit_dep.builder.dependency("gabkit_ui", .{ .renderer = false });
+        _ = files.addCopyFile(ui_dep.path("src/material_layout.zig"), "material_layout.zig");
+    }
+    const layout_decls = if (has_layout)
+        \\const material_layout = @import("material_layout.zig");
+        \\/// The shader's parameter block, from its own reflection (`layout.zon`; `host.materialLayout` gives the file to `addUiBake`).
+        \\pub const layout: material_layout.Layout = @import("layout.zon");
+        \\/// The extern struct of the parameter block: pass it to `Material.custom`. Members keep the shader's names and offsets.
+        \\pub const Params = material_layout.Params(layout);
+        \\/// The hash a screen that names this shader was baked against (`MaterialDesc.layout_hash`).
+        \\pub const layout_hash: ?u64 = material_layout.hash(layout);
+        \\
+    else
+        \\/// No layout file: compile the shader again (`-Dregenerate-materials`) to name it in a screen and get `Params`.
+        \\pub const layout_hash: ?u64 = null;
+        \\
+    ;
     // Live builds watch `NAME.frag` beside the compiled folder without game code (`MaterialDesc.source`, `host.shader_reload`). Absolute,
     // as the host directory is: the game runs from any directory. Empty when the file is not there.
     const source_path: []const u8 = blk: {
@@ -1996,12 +2035,13 @@ pub fn addMaterialShader(b: *std.Build, gabkit_dep: *std.Build.Dependency, optio
         \\    .fragment_array = .{{ @embedFile("{[n]s}-array.frag.spv"), @embedFile("{[n]s}-array.frag.msl") }},
         \\    .fragment_straight = .{{ @embedFile("{[n]s}-straight.frag.spv"), @embedFile("{[n]s}-straight.frag.msl") }},
         \\    .fragment_straight_array = .{{ @embedFile("{[n]s}-straight-array.frag.spv"), @embedFile("{[n]s}-straight-array.frag.msl") }},
-        \\{[masked]s}    }};
+        \\{[masked]s}    .layout_hash = layout_hash,
+        \\    }};
         \\    if (@FieldType(Desc, "source") != void) d.source = source_path;
         \\    return d;
         \\}}
-        \\
-    , .{ .n = n, .samplers = options.samplers, .masked = masked_fields, .path = std.zig.fmtString(source_path) });
+        \\{[layout]s}
+    , .{ .n = n, .samplers = options.samplers, .masked = masked_fields, .path = std.zig.fmtString(source_path), .layout = layout_decls });
     return b.createModule(.{ .root_source_file = files.add(b.fmt("{s}_material.zig", .{n}), source) });
 }
 

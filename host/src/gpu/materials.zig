@@ -183,6 +183,31 @@ pub const Material = struct {
     }
 };
 
+/// The layouts of the built-in materials, which a screen names in its `.materials` (`gk_ui.material_layout.builtins`).
+pub const layouts = host.ui.material_layout;
+
+/// The material a UI node draws with: `id` with the parameter block `block` (64 bytes, as a screen bakes it) and texture
+/// `texture`. A custom material takes `pad` as given; a built-in's padding, clamps and id word follow its constructor, so an
+/// outline or glow whose width a clip animates keeps room around the sprite.
+pub fn fromBlock(id: MaterialId, block: *const [16]u32, pad: u8, texture: ?Texture) Material {
+    var m: Material = .{ .id = id, .pad = pad, .texture = texture };
+    m.params = @bitCast(block.*);
+    switch (id) {
+        .outline => {
+            m.params[1] = std.math.clamp(m.params[1], 0, max_outline);
+            m.pad = @intFromFloat(@ceil(m.params[1]));
+        },
+        .glow => {
+            m.params[1] = std.math.clamp(m.params[1], 0, max_pad);
+            m.params[2] = std.math.clamp(m.params[2], 0, max_pad - m.params[1]);
+            m.pad = @intFromFloat(@ceil(m.params[1] + m.params[2]));
+        },
+        else => {},
+    }
+    if (shaderSlot(id) == 0) m.params[3] = @floatFromInt(@intFromEnum(id));
+    return m;
+}
+
 /// Hash of what `Material.eql` compares, for the frame's intern table.
 pub fn hash(m: *const Material) u64 {
     var h = std.hash.Wyhash.init(0);
@@ -217,6 +242,10 @@ pub const Desc = struct {
     fragment_masked_straight_array: ?Code = null,
     /// Samplers the shader reads: 1 (the sprite) or 2 (plus `Material.texture`).
     samplers: u8 = 2,
+    /// `gk_ui.material_layout.hash` of the shader's parameter block, which `addMaterialShader` fills from the layout file.
+    /// A screen that names this shader was baked against a layout hash, and `UiMaterials` refuses a mismatch. Null: a shader
+    /// compiled without a layout file, which works from code but cannot be named in a screen.
+    layout_hash: ?u64 = null,
     /// Live builds only: the `.frag` this material was compiled from, when the build knows it (`addMaterialShader` fills it for a
     /// `NAME.frag` beside the compiled files). `host.shader_reload` watches it without any game code. Empty when unknown.
     source: if (live) []const u8 else void = if (live) "" else {},
@@ -252,6 +281,28 @@ pub const Registry = struct {
         return (if (array) desc.fragment_straight_array else desc.fragment_straight) != null;
     }
 
+    /// The material registered under `name` (`Desc.name`), or a built-in by its layout name (`flash`, `glow`, ...; the
+    /// built-ins need `enableMaterials`). Null when there is none.
+    pub fn find(r: *const Registry, name: []const u8) ?MaterialId {
+        if (layouts.builtin(name)) |b| return if (r.builtin) @enumFromInt(b.id) else null;
+        for (r.custom, 0..) |entry, slot| {
+            const desc = entry orelse continue;
+            if (std.mem.eql(u8, desc.name, name)) return @enumFromInt(first_custom + slot);
+        }
+        return null;
+    }
+
+    /// The layout hash `id` was registered with (a built-in's from its hand-written layout), or null when it has none.
+    pub fn layoutHash(r: *const Registry, id: MaterialId) ?u64 {
+        const slot = shaderSlot(id) orelse return null;
+        if (slot == 0) {
+            for (layouts.builtins) |b| if (b.id == @intFromEnum(id)) return layouts.hash(b.layout);
+            return null;
+        }
+        const desc = r.custom[slot - 1] orelse return null;
+        return desc.layout_hash;
+    }
+
     /// Whether `id` can draw under a soft mask: a UI node's material (straight-alpha blend, `array` for atlas pages). The
     /// built-ins always can; a custom shader needs its masked variants.
     pub fn supportsMasked(r: *const Registry, id: MaterialId, array: bool) bool {
@@ -275,6 +326,17 @@ test "material equality and constructors" {
     try std.testing.expectEqual(@as(?usize, null), shaderSlot(@enumFromInt(9)));
     try std.testing.expectEqual(@as(u8, 9), Material.glow(white, 2, 7, 1).pad);
     try std.testing.expectEqual(@as(u8, max_pad), Material.glow(white, 2, 100, 1).pad);
+    // A built-in's hand-written layout agrees with its constructor: same block from the same values.
+    var block: [16]f32 = layouts.builtin("glow").?.block;
+    block[0] = 1;
+    block[1] = 2;
+    block[2] = 7;
+    block[4..8].* = .{ 1, 1, 1, 1 };
+    try std.testing.expect(fromBlock(.glow, @ptrCast(&block), 0, null).eql(&Material.glow(white, 2, 7, 1)));
+    block = layouts.builtin("outline").?.block;
+    block[1] = 9;
+    block[4..8].* = .{ 1, 1, 1, 1 };
+    try std.testing.expect(fromBlock(.outline, @ptrCast(&block), 0, null).eql(&Material.outline(white, 9)));
     const C = extern struct { a: [4]f32, b: [4]f32 };
     const m = Material.custom(@enumFromInt(first_custom), C{ .a = .{ 1, 2, 3, 4 }, .b = .{ 5, 6, 7, 8 } }, 1, null);
     try std.testing.expectEqual(@as(f32, 6), m.params[5]);
