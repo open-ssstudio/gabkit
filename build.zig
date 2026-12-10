@@ -41,6 +41,8 @@ const mods = [_]Mod{
     .{ .name = "gk_analytics", .path = "src/analytics/root.zig", .deps = &.{} },
     .{ .name = "gk_world", .path = "src/world/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_rng" } },
     .{ .name = "gk_save", .path = "src/save/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_io", "gk_world" } },
+    // Baked scenes and prefabs (GKSC, docs/scene.md): the headless reader and the types the asset bake shares with it.
+    .{ .name = "gk_scene", .path = "src/scene/root.zig", .deps = &.{ "gk_hash", "gk_assets", "gk_scene3d", "gk_world" } },
     .{ .name = "gk_particles", .path = "src/particles/root.zig", .deps = &.{ "gk_anim", "gk_collections", "gk_rng", "gk_motion" } },
 };
 
