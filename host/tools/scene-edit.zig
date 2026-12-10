@@ -15,6 +15,8 @@ const Journal = @import("scene-edit/journal.zig").Journal;
 const stage = @import("scene-edit/stage.zig");
 const picking = @import("scene-edit/picking.zig");
 const Panels = @import("scene-edit/panels.zig").Panels;
+const document = @import("scene-edit/document.zig");
+const gk_assets = @import("gk_assets");
 const ui = host.ui;
 const sdl = host.sdl;
 const gpu = host.gpu;
@@ -26,13 +28,17 @@ const a = std.heap.c_allocator;
 const default_hz = 60;
 
 const usage =
-    "scene-edit -- [--root DIR]... [--cache DIR] [--check SCRIPT] [--shot FILE] [--mode 2d|3d] [--record FILE]\n";
+    "scene-edit -- [--root DIR]... [--cache DIR] [--check SCRIPT] [--shot FILE] [--mode 2d|3d] [--record FILE] [--scene FILE.scene.zon] [--scene-baker EXE]\n";
 const Options = struct {
     roots: []const []const u8,
     cache: []const u8,
     mode: model.Mode = .@"3d",
     script: ?[]const u8 = null,
     record: ?[]const u8 = null,
+    /// A `*.scene.zon` to open at startup.
+    scene: ?[]const u8 = null,
+    /// The game's `gk-asset-bake` (built with its scene components); null bakes scenes in the editor (built-in components).
+    scene_baker: ?[]const u8 = null,
     cli_job: ?cli.Job = null,
     out_path: [:0]const u8 = undefined,
     out_dir: Dir = undefined,
@@ -67,6 +73,10 @@ const Window = struct {
     command_exit: u8 = 0,
     command_error: std.Io.Writer.Allocating = .init(a),
     palette_index: usize = 0,
+    /// The open scene file; null edits an in-memory scene.
+    doc: ?document.Document = null,
+    /// The catalog root that holds the open scene file.
+    doc_root: usize = 0,
 
     const Capture = struct { button: u8, pan: bool, point: [2]f32 };
 
@@ -100,6 +110,7 @@ const Window = struct {
         errdefer ctx.agent.removeScreen(&w.panels.screen);
         try w.registerAgent(ctx);
         try w.journal.recordInitial(w.model.mode, w.catalog.roots);
+        if (options.scene) |path| try w.openScene(path, null);
         if (options.script) |script| try ctx.agent.setScript("scene-edit", script);
         if (options.cli_job) |job| {
             if (job == .commands) {
@@ -119,6 +130,7 @@ const Window = struct {
             exit_code = 3;
         };
         w.command_error.deinit();
+        if (w.doc) |*d| d.deinit();
         w.journal.deinit();
         ctx.agent.removeScreen(&w.panels.screen);
         w.stage.deinit(&w.drawer);
@@ -383,6 +395,14 @@ const Window = struct {
 
     pub fn undo(w: *Window, redo: bool) !bool {
         try w.finishInteraction();
+        if (w.doc) |*d| {
+            const stepped = try d.undo(redo);
+            if (stepped) {
+                try w.loadDocument();
+                try w.panels.say("{s} {s}", .{ if (redo) "Redid edit of" else "Undid edit of", d.path });
+            }
+            return stepped;
+        }
         const changed = if (redo) w.model.redo() else w.model.undo();
         if (changed) {
             try w.closePreview();
@@ -390,6 +410,93 @@ const Window = struct {
             try w.panels.say("{s}", .{if (redo) "Redid edit" else "Undid edit"});
         }
         return changed;
+    }
+
+    /// Opens a `*.scene.zon` (docs/scene-edit.md "Scene files"). `root` is its asset root; null takes the catalog root
+    /// that holds the file.
+    pub fn openScene(w: *Window, path: []const u8, root: ?[]const u8) !void {
+        try w.finishInteraction();
+        try w.closePreview();
+        const file = Dir.cwd().realPathFileAlloc(io, path, a) catch return CommandError.NoSuchFile;
+        defer a.free(file);
+        if (!std.mem.endsWith(u8, file, ".scene.zon")) return CommandError.InvalidArg;
+        const root_index = if (root) |r| try w.openRoot(r) else blk: {
+            var best: ?usize = null;
+            for (w.catalog.roots, 0..) |r, i| if (under(file, r) and (best == null or r.len > w.catalog.roots[best.?].len)) {
+                best = i;
+            };
+            break :blk best orelse return CommandError.NoSuchRoot;
+        };
+        const root_path = w.catalog.roots[root_index];
+        if (!under(file, root_path)) return CommandError.InvalidRoot;
+        const rel = try a.dupe(u8, file[root_path.len + 1 ..]);
+        defer a.free(rel);
+        std.mem.replaceScalar(u8, rel, std.fs.path.sep, '/');
+        const doc = try document.Document.open(a, io, root_path, rel, options.scene_baker);
+        w.model.selection = null;
+        if (w.doc) |*old| old.deinit();
+        w.doc = doc;
+        w.doc_root = root_index;
+        try w.loadDocument();
+        w.stage.frameSelected(&w.model);
+        try w.panels.say("Opened {s}: {d} objects", .{ rel, w.doc.?.objects().len });
+    }
+
+    fn under(file: []const u8, dir: []const u8) bool {
+        return file.len > dir.len + 1 and std.mem.startsWith(u8, file, dir) and file[dir.len] == std.fs.path.sep;
+    }
+
+    /// Rebuilds the scene from the open file's last bake: objects, meshes and the panels.
+    pub fn loadDocument(w: *Window) !void {
+        const d = &w.doc.?;
+        defer w.showDiagnostics();
+        for (d.diagnostics.items) |line| try w.panels.say("{s}", .{line});
+        const list = d.objects();
+        const objects = try a.alloc(model.Object, list.len);
+        defer a.free(objects);
+        const files = try a.alloc(?usize, list.len);
+        defer a.free(files);
+        for (list, objects, files, 1..) |o, *obj, *file, id| {
+            file.* = if (o.mesh) |m| w.meshFile(m.asset) else null;
+            if (o.mesh != null and file.* == null) try w.panels.say("{s}: its mesh is not a glTF file of {s}", .{ o.path, w.catalog.roots[w.doc_root] });
+            obj.* = .{
+                .id = @intCast(id),
+                .name = o.name,
+                .parent = if (o.parent) |p| p + 1 else null,
+                .transform = o.local,
+                .rotation_hint = o.euler,
+                .components = .{ .mesh = if (file.*) |f| .{
+                    .asset_path = .{ .root = w.doc_root, .relative = w.catalog.files.items[f].relative },
+                    .metallic = o.mesh.?.metallic,
+                    .roughness = o.mesh.?.roughness,
+                } else null },
+            };
+        }
+        var visuals = w.stage.visuals.valueIterator();
+        while (visuals.next()) |v| v.deinit(a);
+        w.stage.visuals.clearRetainingCapacity();
+        try w.model.replace(objects);
+        defer w.stage.discardUnusedVersions(&w.catalog, &w.drawer);
+        for (files, 1..) |file, id| {
+            const index = file orelse continue;
+            const loaded = w.stage.load(&w.catalog, &w.drawer, index) catch |err| {
+                try w.panels.say("{s}: {s}", .{ w.catalog.files.items[index].relative, @errorName(err) });
+                continue;
+            };
+            loaded.asset.placed = true;
+            var visual = try w.stage.makeVisual(loaded, index);
+            errdefer visual.deinit(a);
+            try w.stage.visuals.put(a, @intCast(id), visual);
+        }
+        try w.refresh();
+    }
+
+    /// The catalog file of the open scene's root whose asset id is `id`.
+    fn meshFile(w: *const Window, id: u64) ?usize {
+        for (w.catalog.files.items, 0..) |file, i| {
+            if (file.root == w.doc_root and gk_assets.idOfPath(file.relative) == id) return i;
+        }
+        return null;
     }
 
     pub fn play(w: *Window, clip: ?[]const u8, playing: bool, time: ?f32) !void {
@@ -997,6 +1104,8 @@ fn run(init: std.process.Init) !u8 {
     var check: ?[]const u8 = null;
     var shot: ?[]const u8 = null;
     var record: ?[]const u8 = null;
+    var scene: ?[]const u8 = null;
+    var scene_baker: ?[]const u8 = null;
     var mode: model.Mode = .@"3d";
     const exe = std.fs.path.stem(std.fs.path.basename(args[0]));
     const is_cli = std.mem.eql(u8, exe, "gk-scene");
@@ -1036,6 +1145,10 @@ fn run(init: std.process.Init) !u8 {
             shot = value;
         } else if (std.mem.eql(u8, key, "--record")) {
             record = value;
+        } else if (std.mem.eql(u8, key, "--scene")) {
+            scene = value;
+        } else if (std.mem.eql(u8, key, "--scene-baker")) {
+            scene_baker = value;
         } else if (std.mem.eql(u8, key, "--mode")) {
             mode = std.meta.stringToEnum(model.Mode, value) orelse return error.Usage;
         } else return error.Usage;
@@ -1053,6 +1166,8 @@ fn run(init: std.process.Init) !u8 {
         .cache = cache orelse try std.fs.path.join(arena, &.{ data, "gabkit", "scene-edit" }),
         .mode = mode,
         .record = record,
+        .scene = scene,
+        .scene_baker = scene_baker,
         .cli_job = job,
     };
     if (check != null or shot != null) {

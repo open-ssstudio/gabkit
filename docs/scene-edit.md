@@ -13,6 +13,36 @@ You can also run the same step from `host/` with paths relative to that director
 The asset browser indexes the roots at launch. Opening a mesh runs the baker in-process for that file and its referenced textures, with folder defaults and file-specific `<file>.import.zon` settings. The next open checks the source, its settings, and its dependencies for edits. A failed bake reports its diagnostic in the console and retries when the source, a referenced texture, or their import settings change, or when you click **Reload**. Each root shares one on-disk cache of baked objects, and loaded meshes share GPU textures with matching IDs and payloads. Bake settings and baker changes can leave old cache objects on disk. The cache identity hashes a Debug executable
 that links the same single-mesh bake and embedded-image paths as the editor. A changed asset is used for new previews and placements. Existing scene objects keep the version they were placed with. Use `--cache DIR` to choose the bake cache directory. It defaults to `$XDG_CACHE_HOME/gabkit/scene-edit` or `$HOME/.cache/gabkit/scene-edit`.
 
+## Scene files
+
+`--scene FILE.scene.zon` (or the `open_scene` command) opens a scene file of an asset root ([scene.md](scene.md)). The
+editor bakes it, shows every object of the expanded scene with its meshes, and edits the file itself:
+
+```sh
+zig build scene-edit -- --root tests/fixtures/scene-project/assets --scene tests/fixtures/scene-project/assets/landmarks/beacon_gate.scene.zon
+gk-scene --root assets exec --cmd 'open_scene {"path":"assets/levels/room.scene.zon"}' --cmd 'set_field {"ref":"Marker","field":"light.range","value":"4"}'
+```
+
+- **Editable:** the transform, `active`, `exported` and the component fields of the file's own objects, including an
+  instance's own transform and fields. `set_transform` (and the gizmo) writes `.position`, `.rotation` (Euler degrees)
+  and `.scale` and drops a field that is back at its default. `set_field` takes the value as ZON text
+  (`"field":"light.color","value":".{ 255, 90, 24 }"`); `clear_field` removes a field or, with a bare component name,
+  the component.
+- **Read-only:** what an instance or a variant's base brings in (`read_only`); edit it in its own file. Prefab mode,
+  which edits an instance's prefab in place, is 0.4.0. Adding, renaming, reparenting and deleting objects in a file is
+  not built yet (`not_in_scene_file`).
+- **Save:** every edit is one splice of the file text through the same ZON editor as the UI editor, so comments and
+  formatting stay. The file is written atomically and baked again; a value the bake rejects puts the old text back
+  (`bake_rejected`) and `document` lists the diagnostics. A game running with asset hot reload picks the new bake up.
+- **Undo:** `undo` and `redo` step through the file's own edits as text. A file changed by another program is never
+  overwritten (`changed_on_disk`): `reload` reads it again and clears the undo history.
+- **Game components:** the editor bakes with the built-in components only. Pass `--scene-baker EXE`, the game's
+  `gk-asset-bake` built with its scene components, so scenes with game components open; the editor runs its
+  `scene outline` for each bake.
+
+`document` returns the open file: its objects (`id`, `path`, `origin`, `editable`, transform, components), the undo and
+redo depth and the bake's diagnostics. A mesh draws when its asset is a glTF file of the scene's root.
+
 ## Controls
 
 | Action | Input |
