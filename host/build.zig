@@ -229,6 +229,21 @@ pub fn build(b: *std.Build) void {
     android_build_tests.dependOn(&run_gradle_tests.step);
     android_build_tests.dependOn(&run_apk_tests.step);
 
+    // The iOS notification opt-in links with and without the game's export. Zig's Mach-O linker is the same for macOS, which
+    // links on Linux without an SDK, so a weak reference that stays undefined (the C4 bug) fails here. Link only, nothing runs.
+    const ios_optin = b.step("test-ios-optin", "Link the iOS notification opt-in (ios_optin.c) with and without the game's export, as macOS");
+    for ([_][]const u8{ "without", "with" }) |name| {
+        const exe = b.addExecutable(.{ .name = name, .root_module = b.createModule(.{
+            .root_source_file = b.path(b.fmt("tests/ios_optin/{s}.zig", .{name})),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .macos }),
+            .optimize = .ReleaseSmall,
+            .link_libc = true,
+        }) });
+        exe.root_module.addCSourceFile(.{ .file = b.path("src/ios_optin.c") });
+        ios_optin.dependOn(&b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = .{ .custom = "test-ios-optin" } } }).step);
+    }
+    test_step.dependOn(ios_optin);
+
     // The Android Gradle packaging tool's manifest merge needs only a JDK. The signing check runs Gradle, so it is
     // the separate `android-gradle-signing` step.
     if (b.findProgram(.{ .names = &.{"java"} })) |_| {
@@ -3044,6 +3059,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         sdl_lib.root_module.addCSourceFile(.{ .file = b.path("src/sdl_allocator_check.c") });
         // The keyboard height, share sheet and haptics (keyboard.zig, share.zig, haptics_ios.zig): UIKit calls SDL does not offer.
         sdl_lib.root_module.addCSourceFile(.{ .file = b.path("src/ios_bridge.m"), .flags = &.{ "-fno-strict-aliasing", "-fobjc-arc" } });
+        sdl_lib.root_module.addCSourceFile(.{ .file = b.path("src/ios_optin.c") });
         host.linkLibrary(sdl_lib);
     }
     return .{ .host = host, .gabkit = gabkit, .ui = ui, .rng = gabkit.module("gk_rng"), .sdl_include = source.path("include") };

@@ -399,9 +399,9 @@ fn androidAnswer(_: ?*anyopaque, _: [*c]const u8, _: bool) callconv(.c) void {
     android_answered.store(true, .release);
 }
 
-// The game opts in to the iOS notification delegate by using this file: the bridge looks for this symbol at launch, before any Zig runs,
-// and takes over the notification center's delegate only when it is linked (host/src/ios_bridge.m). A game that never touches
-// `host.notifications` does not analyze the file, so the symbol is absent and its delegate (or an SDK's) is left alone.
+// The game opts in to the iOS notification delegate by using this file: the bridge reads this symbol at launch, before any Zig runs,
+// and takes over the notification center's delegate only when it is 1 (host/src/ios_bridge.m). A game that never touches
+// `host.notifications` does not analyze the file, so the bridge's weak default of 0 stays and its delegate (or an SDK's) is left alone.
 comptime {
     if (is_ios) @export(&opt_in, .{ .name = "gk_ios_notifications_enabled" });
 }
