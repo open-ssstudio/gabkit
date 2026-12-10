@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Shadow strength.** `Sun.shadow_strength` and `Light3d.shadow_strength` (0 to 1, default 1) lighten the sun's and a shadowed light's shadow toward the lit pixel, so a game no longer has to raise the ambient light to fake it. The default renders the same pixels as before. `crowd-demo --night --shadow-strength S` shows it (`docs/3d.md` "Shadow strength").
+
 ### Fixed
 
 - iOS: an app links without referencing `host.notifications`. The bridge no longer holds a weak reference to `gk_ios_notifications_enabled`, which Zig's Mach-O linker reports as undefined. It now reads a weak default of 0 (`host/src/ios_optin.c`) that a game's `host.notifications` replaces with 1, so a game no longer needs `_ = host.notifications` in a `comptime` block. New step `zig build test-ios-optin` links both cases on Linux. The iOS fix is unverified on a Mac (GKIT-D226).

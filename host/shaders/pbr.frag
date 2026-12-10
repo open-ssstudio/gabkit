@@ -56,7 +56,7 @@ layout(set=3,binding=0,std140) uniform Scene {
     vec4 depth_map;  // x: near, y: far, z: slice scale (perspective: nz / ln(far / near), orthographic: nz / (far - near)), w: light count
     vec4 view_z;     // the view depth of a world point is dot(view_z.xyz, p) + view_z.w
     vec4 screen;     // xy: the viewport origin in target pixels, zw: clusters per pixel
-    vec4 sun_shadow; // x: cascade count (0: none), y: fade start depth, z: fade end depth
+    vec4 sun_shadow; // x: cascade count (0: none), y: fade start depth, z: fade end depth, w: shadow lift (1 - the sun's shadow strength)
     vec4 splits;     // the far view depth of each cascade
     vec4 shadow_bias; // x: normal offset in texels, y: offset toward the light in texels, zw: 1 / atlas size
     vec4 wet;        // x: wetness 0 to 1 (0: the wet path is off and the shading is untouched), y: puddle cover, z: puddle noise scale (1 / m), w: ripple strength
@@ -322,7 +322,7 @@ float sunShadow(vec3 world, vec3 n, vec3 l, float n_dot_l, float depth) {
     float lit_amount = shadowSlice(uint(c), shadowReceiver(uint(c), world, n, l, n_dot_l, 0.0), true);
     // Beyond the last cascade's distance the map fades out to lit.
     float fade = clamp((depth - sun_shadow.y) / max(sun_shadow.z - sun_shadow.y, 1e-4), 0.0, 1.0);
-    return mix(lit_amount, 1.0, fade);
+    return mix(mix(lit_amount, 1.0, fade), 1.0, sun_shadow.w);
 }
 
 #endif
@@ -378,7 +378,7 @@ vec3 clusterLights(vec3 sum, vec3 world, vec3 n, vec3 v, mediump vec3 f0, medium
                 uint face = am.x >= am.y && am.x >= am.z ? (m.x >= 0.0 ? 0u : 1u) : (am.y >= am.z ? (m.y >= 0.0 ? 2u : 3u) : (m.z >= 0.0 ? 4u : 5u));
                 slice_id += face;
             }
-            atten *= shadowSlice(slice_id, shadowReceiver(slice_id, world, n, l, n_dot_l, dist), false);
+            atten *= mix(shadowSlice(slice_id, shadowReceiver(slice_id, world, n, l, n_dot_l, dist), false), 1.0, uintBitsToFloat(lit[rec + 3u].z));
         }
 #endif
         // A mirror-like puddle: a light is a lantern of some size, not a point, so the lobe widens with the light's angular radius.

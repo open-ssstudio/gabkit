@@ -168,6 +168,63 @@ test "a shadowed point light and a shadowed spot light cast; an unshadowed one d
     try testing.expect(lumAt(rig, cam, Vec3.init(1.1, 0, 0)) < spot_open * 0.3);
 }
 
+test "shadow strength lifts the sun's and a light's shadow toward the lit pixel, and 1 is the full shadow" {
+    const a = testing.allocator;
+    const rig = try Rig.init(a);
+    defer rig.deinit(a);
+    const cam = lookCamera(Vec3.init(0, 14, 12), Vec3.init(1, 0, 0));
+    const list = [_]gpu.Instance3d{ ground(rig), boxAt(rig, 0, 1, 0, 2) };
+    const behind = Vec3.init(2.2, 0, 0);
+    const shadows: gpu.Shadows3d = .{ .cascades = 2, .sun_resolution = 1024, .light_resolution = 256, .max_distance = 40 };
+    var sun: gpu.Lighting3d = .{ .sun = .{ .direction = .{ 1, -1, 0 }, .intensity = 1 }, .ambient = .{ .flat = .{ 0.05, 0.05, 0.05 } } };
+    var scene: gpu.Scene3d = .{ .camera = cam, .clear = .{ .color_depth = grey }, .lighting = sun, .instances = &list };
+    try shoot(rig, scene);
+    const open = lumAt(rig, cam, behind);
+    scene.shadows = shadows;
+    try shoot(rig, scene);
+    const full = lumAt(rig, cam, behind);
+    try testing.expect(full < open * 0.35);
+    // The default is the same as an explicit 1; 0 is the unshadowed pixel; 0.5 sits between; a value outside 0..1 is clamped.
+    sun.sun.?.shadow_strength = 1;
+    scene.lighting = sun;
+    try shoot(rig, scene);
+    try testing.expectEqual(full, lumAt(rig, cam, behind));
+    sun.sun.?.shadow_strength = 0.5;
+    scene.lighting = sun;
+    try shoot(rig, scene);
+    const half = lumAt(rig, cam, behind);
+    try testing.expect(half > full + 20 and half < open - 20);
+    sun.sun.?.shadow_strength = 0;
+    scene.lighting = sun;
+    try shoot(rig, scene);
+    try testing.expectApproxEqAbs(open, lumAt(rig, cam, behind), 2);
+    sun.sun.?.shadow_strength = 7;
+    scene.lighting = sun;
+    try shoot(rig, scene);
+    try testing.expectEqual(full, lumAt(rig, cam, behind));
+    sun.sun.?.shadow_strength = -3;
+    scene.lighting = sun;
+    try shoot(rig, scene);
+    try testing.expectApproxEqAbs(open, lumAt(rig, cam, behind), 2);
+
+    // A shadowed point light: the same law, and an unshadowed light ignores the field.
+    var point = [_]gpu.Light3d{.{ .position = .{ 0, 3, 0 }, .range = 12, .intensity = 18, .shadow = true }};
+    const light_scene: gpu.Scene3d = .{ .camera = cam, .clear = .{ .color_depth = grey }, .lighting = dark, .instances = &list, .lights = &point, .shadows = .{ .sun_resolution = 256, .light_resolution = 512, .spots = 1, .points = 1 } };
+    try shoot(rig, light_scene);
+    const point_full = lumAt(rig, cam, behind);
+    point[0].shadow_strength = 0.5;
+    try shoot(rig, light_scene);
+    const point_half = lumAt(rig, cam, behind);
+    point[0].shadow_strength = 0;
+    try shoot(rig, light_scene);
+    const point_none = lumAt(rig, cam, behind);
+    try testing.expect(point_full < point_half and point_half < point_none);
+    point[0].shadow = false;
+    point[0].shadow_strength = 1;
+    try shoot(rig, light_scene);
+    try testing.expectApproxEqAbs(point_none, lumAt(rig, cam, behind), 2);
+}
+
 const strip_color = [4]f32{ 0.9, 0.6, 0.3, 1 };
 
 fn stripCaster(rig: *Rig, comptime variant: @TypeOf(.static)) !f32 {
