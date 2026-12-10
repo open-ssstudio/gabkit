@@ -249,3 +249,31 @@ test "nav: a text input owns the keyboard's directions and Enter, and a pad can 
     try t.expect(try c.navKey(.back)); // back ends the field's focus
     try expectFocus(&rig, null);
 }
+
+test "nav: a non-modal popup above a modal keeps its focus, and a lazily filled tree node stays focused while it expands" {
+    var rig: Rig = undefined;
+    try gridRig(&rig, .{});
+    defer rig.deinit();
+    const c = &rig.c;
+    try c.openPopup(rig.id("Modal"), .{ .at = .{ 20, 800 }, .dismiss_outside = true });
+    try c.openPopup(rig.id("Pop"), .{ .at = .{ 90, 850 }, .dismiss_outside = false });
+    try expectFocus(&rig, "Pop/P1");
+    // The focus inside the popup above the modal is not "outside": the move starts from it, up to the modal button over it.
+    try t.expect(try c.nav(.up));
+    try expectFocus(&rig, "Modal/M2");
+
+    var nodes = [_]kit.tree.Node{
+        .{ .depth = 0, .has_children = true, .label = "Lazy" },
+        .{ .depth = 0, .has_children = false, .label = "Other" },
+    };
+    const tree = rig.id("Tree");
+    try c.setRows(tree, "TreeRow", .{});
+    try c.setNodes(tree, &nodes);
+    try c.closePopup(rig.id("Pop"));
+    try c.closePopup(rig.id("Modal"));
+    _ = try c.focus(tree);
+    try t.expect(try c.nav(.down)); // the first row, "Lazy"
+    try t.expect(try c.nav(.right)); // expands it; its children are not there yet, so the row count does not change
+    try t.expect(nodes[0].expanded);
+    try expectFocus(&rig, "Tree");
+}

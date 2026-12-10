@@ -360,6 +360,14 @@ pub fn insideScope(c: *const Controls, handler: ?Id) bool {
     return c.gt.inShownCard(c, h);
 }
 
+/// Whether keyboard focus on `id` is allowed while a modal popup is open: no modal, or `id` is inside a popup from the modal
+/// up (a non-modal popup above it counts) or is the control a popup focused.
+pub fn focusInside(c: *const Controls, id: Id) bool {
+    if (insideScope(c, id)) return true;
+    for (c.popups[modalIndex(c) orelse return true .. c.popup_len]) |p| if (p.focus_to == id) return true;
+    return false;
+}
+
 /// A press outside the modal scope: closes it.
 pub fn dismissModal(c: *Controls) Error!void {
     if (modalIndex(c)) |m| try closeFrom(c, m);

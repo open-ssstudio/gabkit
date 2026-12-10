@@ -1675,10 +1675,13 @@ pub const Controls = struct {
         });
     }
 
-    /// What a key can change in a list or tree view: the cursor or active row and the number of visible rows.
-    fn rowState(c: *const Controls, f: u32) struct { cursor: ?u32, active: ?u32, count: u32 } {
+    /// What a key can change in a list or tree view: the cursor or active row, whether it is expanded and the number of visible rows.
+    fn rowState(c: *const Controls, f: u32) struct { cursor: ?u32, active: ?u32, expanded: bool, count: u32 } {
         const ctl = &c.list.items[f];
-        return .{ .cursor = ctl.list.cursor, .active = if (ctl.tree) |t| t.active else null, .count = ctl.list.count };
+        const t = ctl.tree orelse return .{ .cursor = ctl.list.cursor, .active = null, .expanded = false, .count = ctl.list.count };
+        // A lazily filled node expands before it has rows, so its `expanded` flag is part of the state.
+        const expanded = if (t.active) |a| t.nodes[a].expanded else false;
+        return .{ .cursor = ctl.list.cursor, .active = t.active, .expanded = expanded, .count = ctl.list.count };
     }
 
     fn navBack(c: *Controls) Error!bool {
@@ -1788,8 +1791,7 @@ pub const Controls = struct {
     /// of the popup.
     fn validateFocus(c: *Controls) Error!void {
         const f = c.focus_ctl orelse return;
-        const outside = if (widgets.modalNode(c)) |m| !isWithin(&c.screen.runtime, c.list.items[f].id, m) else false;
-        if (outside or !c.focusable(f)) try c.setFocus(null);
+        if (!widgets.focusInside(c, c.list.items[f].id) or !c.focusable(f)) try c.setFocus(null);
     }
 
     fn moveFocus(c: *Controls, back: bool) Error!bool {

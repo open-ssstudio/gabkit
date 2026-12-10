@@ -38,6 +38,14 @@
                     .{ .name = "M2", .instance = "Btn", .overrides = .{ .x = 90, .y = 0 } },
                 },
             },
+            .{
+                .name = "Pop",
+                .size = .{ .w = 80, .h = 30 },
+                .visible = false,
+                .children = .{
+                    .{ .name = "P1", .instance = "Btn", .overrides = .{ .x = 0, .y = 0 } },
+                },
+            },
         },
     },
 }
