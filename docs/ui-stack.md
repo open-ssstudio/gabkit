@@ -171,7 +171,8 @@ the runtime references it, so a build that never names it does not contain it; t
   put there, such as a localized template with its key, is not carried and stays the new source's. A node that showed a
   texture set at runtime (`setTexture` with a `registerTexture` name, or any name absent from the new model) keeps
   the source's texture and counts in `dropped`: call `setTexture` again in the callback. Running clips play on by name
-  at the same time and under the same handle ("Playing clips").
+  at the same time and under the same handle ("Playing clips"), and motions bound with `bindMotion` move to the node
+  with the same path (docs/motion.md, "UI binding").
 - **What does not, so re-do it in the callback:** runtime items (`addItem`, counted in `Report.items_dropped`), the
   `reserve*` capacities and `reserveTransitions`, runtime textures (`registerTexture`) and nodes pointing at them,
   `setDynamicPaint`, tweens in flight, and any node id the game cached. When `report.structure_changed` is set (a node
@@ -1593,7 +1594,8 @@ patches apply at once and the clip plays from there; selecting another state of 
 `error.CapacityExceeded` (a held clip's slot is reused first). Removing an item stops its clips.
 
 **Hot reload.** A reload replays each running clip by name on the new tree at the same time, speed, pause state and handle,
-without events; a clip the edit removed is dropped with a log line.
+without events; a clip the edit removed is dropped with a log line. Motions bound with `bindMotion` move to the node with
+the same path in the new tree, and only those whose node is gone are cancelled.
 
 **Reduced motion.** The `reduced` clip is not played yet (M8); `clip.play` marks the spot.
 

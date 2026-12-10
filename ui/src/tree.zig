@@ -1431,6 +1431,27 @@ pub const Tree = struct {
         t.bind_len = keep;
     }
 
+    /// Hot reload: takes over a motion bound in another tree of the same document, on `node_id` (the node with the same
+    /// path). False when the node no longer takes the target the same way or the table is full; the caller then releases
+    /// it (`releaseBind`).
+    pub fn adoptBind(t: *Tree, b: motion_bind.Bind, node_id: Id) bool {
+        const index = t.slot(node_id) orelse return false;
+        const source = t.motionSource(node_id, b.target) catch return false;
+        if (source.shape != b.shape or source.size != b.size or t.bind_len == t.binds.len) return false;
+        if (source.shape == .color and b.target == .property)
+            t.nodes[index].owned_strings[2].ensureTotalCapacity(t.a, 7) catch return false;
+        var moved = b;
+        moved.node = node_id;
+        t.binds[t.bind_len] = moved;
+        t.bind_len += 1;
+        return true;
+    }
+
+    /// Ends a binding taken out of a tree: the hold is released, and the motion cancelled unless another tree holds it.
+    pub fn releaseBind(b: motion_bind.Bind) void {
+        endBind(b, .release);
+    }
+
     /// Releases every bound motion and empties the table: each timeline (the whole sequence of an item) is cancelled
     /// unless another tree still holds it. The values stay where they are. `deinit` does this, so a bank that outlives
     /// the tree is not left with endless motions.

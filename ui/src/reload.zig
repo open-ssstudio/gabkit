@@ -41,7 +41,8 @@ pub const Report = struct {
     generation: u32 = 0,
     bake_ns: u64 = 0,
     swap_ns: u64 = 0,
-    /// Selections, runtime writes, paint transforms, offsets, text arguments and clips applied to the new tree.
+    /// Selections, runtime writes, paint transforms, offsets, text arguments, clips and bound motions applied to the new
+    /// tree.
     carried: u32 = 0,
     /// Carry-over records with no taker: the node is gone or no longer accepts the value.
     dropped: u32 = 0,
@@ -468,8 +469,7 @@ pub const HotReload = struct {
                 return error.Failed;
             };
             s.runtime.remember = true;
-            // Same bind and clip tables as the old screen: the game can bind its motions again in the callback, and the
-            // clips move over.
+            // Same bind and clip tables as the old screen: its bound motions and clips move over.
             s.runtime.reserveMotionBinds(old.runtime.binds.len) catch |err| {
                 s.deinit();
                 return err;
@@ -492,13 +492,11 @@ pub const HotReload = struct {
             // A reference equal to the old document default follows the new document canvas.
             const old_default = old.runtime.document.canvas orelse old.view.pixels;
             if (std.meta.eql(old.view.reference, old_default)) s.view.reference = s.runtime.document.canvas orelse old.view.pixels;
-            // Written values are read from the old tree: settle tweens so a mid-flight value is not carried. Motions bound
-            // to it end the same way: finite ones at their end value, endless ones where they stand, both carried as
-            // written values. Clips stop with their values restored, so no clip pose is carried as a written value, and
-            // play again on the new tree at the same time. This runs before the fallible `carry`: if it runs out of memory
-            // the reload fails and the old screens stay in use with their bound motions ended, their transitions finished
-            // and their clips stopped.
-            old.runtime.settleMotions();
+            // Written values are read from the old tree: settle tweens so a mid-flight value is not carried. Clips stop with
+            // their values restored, so no clip pose is carried as a written value, and play again on the new tree at the
+            // same time. This runs before the fallible `carry`: if it runs out of memory the reload fails and the old
+            // screens stay in use with their transitions finished and their clips stopped. Bound motions keep running and
+            // move to the new tree once every carry succeeded, onto the node with the same path.
             const clip_count = clip.takeForReload(&old.runtime, carried);
             _ = old.runtime.finishTransitions(null);
             try carry(&old.runtime, &s.runtime, gpa, &scratch, report);
@@ -513,6 +511,7 @@ pub const HotReload = struct {
             e.structure_changed = structureSignature(&old.runtime) != structureSignature(&s.runtime);
         }
         for (h.entries.items, news) |e, *s| {
+            moveBinds(&e.screen.runtime, &s.runtime, gpa, &scratch, report);
             // A screen attached to a `LocBridge` stays attached: the bridge points at the screen's address, which is kept, and the
             // language itself was carried to the new tree above.
             s.localizer = e.screen.localizer;
@@ -602,6 +601,28 @@ fn carry(old: *const tree.Tree, new: *tree.Tree, gpa: Allocator, scratch: *std.A
     }
     _ = new.finishTransitions(null);
     if (old.language.len != 0 or old.localize != null) new.setLocale(old.language, old.localize);
+}
+
+/// Moves the old tree's bound motions to the nodes with the same path in the new tree, where the node still takes the
+/// target the same way. The others are released (their motion is cancelled unless another tree holds it).
+fn moveBinds(old: *tree.Tree, new: *tree.Tree, gpa: Allocator, scratch: *std.ArrayList(u8), report: *Report) void {
+    for (old.binds[0..old.bind_len]) |b| {
+        const moved = blk: {
+            const index = old.slot(b.node) orelse break :blk false;
+            // Runtime items are not carried; the game adds them again.
+            if (index >= old.static_count) break :blk false;
+            const path = pathOf(old, index, scratch, gpa) catch break :blk false;
+            const id = new.find(path) orelse break :blk false;
+            break :blk new.adoptBind(b, id);
+        };
+        if (moved) {
+            report.carried += 1;
+        } else {
+            tree.Tree.releaseBind(b);
+            report.dropped += 1;
+        }
+    }
+    old.bind_len = 0;
 }
 
 fn modelHasTexture(model: uib.Model, name: []const u8) bool {
@@ -865,9 +886,10 @@ test "selected states, runtime text and scroll offsets survive when the path sti
     try testing.expectEqual(@as(u8, 100), screen.runtime.readNode(screen.runtime.find("Panel").?).?.p.alpha);
 }
 
-test "bound motions settle for a reload: a finished one keeps its end value, an endless one where it stood" {
+test "bound motions and clips survive a reload where their node path still exists" {
     var f = try Fixture.init();
     defer f.deinit();
+    f.transitions = ".clips = .{ .lift = .{ .length = 1, .tracks = .{ .{ \"Title\", .offset_y, .{ .{ .dur = 1, .to = -40 } } } } } },";
     try f.main("Hello", 100, "");
     var h = try f.open(testing.allocator, .{ .dir = "" });
     defer h.deinit();
@@ -881,24 +903,30 @@ test "bound motions settle for a reload: a finished one keeps its end value, an 
     try h.add(&screen, "Main", opts, null, null);
     try screen.reserveMotionBinds(4);
     const panel = screen.node(screen.runtime.find("Panel").?);
-    _ = try panel.tweenTo(&bank, .{ .property = .alpha }, 40, .{ .duration = 2 });
+    _ = try panel.tweenTo(&bank, .{ .property = .alpha }, 55, .{ .duration = 2 });
     _ = try panel.tweenTo(&bank, .scale_uniform, 3, .{ .duration = 1, .loops = .infinite, .loop_type = .yoyo });
+    const lift = try screen.playNamed("lift", .{});
+    _ = screen.step(0.5);
     _ = bank.step(0.5, 0.5);
     _ = screen.applyMotions();
     try f.main("Edited", 130, "");
     try testing.expectEqual(Outcome.reloaded, h.check());
     const now = &screen.runtime;
-    const node = now.readNode(now.find("Panel").?).?;
-    try testing.expectEqual(@as(u8, 40), node.p.alpha);
-    try testing.expectEqual(@as(f32, 2), node.paint.sx);
-    try testing.expectEqual(@as(usize, 0), now.bind_len);
-    _ = bank.step(0, 0);
-    try testing.expectEqual(@as(u32, 0), bank.used());
-    // The new screen's table is as big as the old one's: the reload callback can bind again.
+    try testing.expectEqual(@as(usize, 2), now.bind_len);
+    // The clip goes on from the same time on the new tree, under the same handle.
+    const title = now.find("Title").?;
+    try testing.expectEqual(@as(f32, -20), now.readNode(title).?.paint.dy);
+    try testing.expectEqual(@as(?f32, 0.5), screen.clipTime(lift));
+    _ = screen.step(0.5);
+    try testing.expectEqual(@as(f32, -40), now.readNode(title).?.paint.dy);
     try testing.expectEqual(@as(usize, 4), now.binds.len);
-    const again = screen.node(now.find("Panel").?);
-    _ = try again.tweenTo(&bank, .{ .property = .alpha }, 90, .{ .duration = 2 });
-    try testing.expect(again.motionBound(.{ .property = .alpha }));
+    // Both motions go on writing to the new tree's node.
+    _ = bank.step(1.5, 1.5);
+    _ = screen.applyMotions();
+    const node = now.readNode(now.find("Panel").?).?;
+    try testing.expectEqual(@as(u8, 55), node.p.alpha);
+    try testing.expectEqual(@as(f32, 1), node.paint.sx);
+    try testing.expectEqual(@as(usize, 1), now.bind_len);
 }
 
 const FakeCatalog = struct {
