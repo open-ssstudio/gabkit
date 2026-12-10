@@ -15,3 +15,7 @@ pub const WindowOptions = host.devtools.WindowOptions;
 pub const Range = host.devtools.game_window.Range;
 /// A key that shows and hides the dev tools (see `Options.toggle_keys`).
 pub const ToggleKey = host.devtools.ToggleKey;
+/// The touch gesture that shows and hides the dev tools (see `Options.touch_open`).
+pub const TouchGesture = host.devtools.TouchGesture;
+/// When the dev UI takes its touch layout (see `Options.touch_ui`).
+pub const TouchUi = host.devtools.TouchUi;
