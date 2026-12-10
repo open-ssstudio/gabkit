@@ -72,6 +72,22 @@ alone, and `.bak` is only ever rewritten from itself. Create the key in memory, 
 write failure at any point leaves every file as it was or fully signed, and a repeat finishes the rest. Where the key lives on
 a device is the host's job ([host.md](../host.md) "Save signing key").
 
+## Device settings
+
+Implemented by `src/save/settings.zig` (`gk_save.Settings`). Volumes, vsync, haptics and the language belong to the device, not
+to a run, so they are not in the World save. They are this same envelope with one module, in the file
+`device/<id>.json` beside `saves/` under the same root (`<id>` is the module id, usually `settings`):
+
+```json
+{"schemaVersion":1,"build":"","writtenAt":0,"modules":{"settings":{"version":2,"data":{"master":0.25,"vsync":false,"language":"fr"}}}}
+```
+
+Everything above applies: versioned module, migration steps, atomic write with `.bak`, a damaged file set aside as
+`.corrupt-<n>` and a file of a newer version as `.newer-<n>` by the next save. Reading never fails for a content reason: a missing
+file is `fresh`, a damaged or non-fitting one is `unreadable` and a version outside `min_version .. version` is `unsupported`, each with the
+defaults of the struct. Fields the file lacks keep their defaults, and fields it has that the struct does not are ignored.
+Settings are never signed and never part of a cloud save. API and use: [device-settings.md](../device-settings.md).
+
 ## Modules and migrations
 
 A module is `Module(T, .{ .id, .version, .min_version = 1, .steps })`. Reading a module:

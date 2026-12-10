@@ -13,6 +13,7 @@
 - A locale blob without plural keys is unchanged: still version 1, the same bytes. A blob with them is version 2, which a reader from before this release refuses.
 - A key ending in `#zero`, `#one`, `#two`, `#few`, `#many` or `#other` is now a plural key. See `docs/migrations/0.3.0.md`.
 - In a dev build the dev tools take F8 for the play-test mark. A game that uses F8 sets `.mark_key = null` or another key in `dev.init(gpa, .{ ... })` ([migrations/0.3.0.md](docs/migrations/0.3.0.md)).
+- `host.app.Event` has a new member `clock`: a `switch` on it with no `else` prong needs a case ([migrations/0.3.0.md](docs/migrations/0.3.0.md)).
 
 ### Removed
 
@@ -35,6 +36,18 @@
 - **A better console prompt.** The console ranks command names, tunable paths, enum values and the arguments of game commands by a fuzzy, case-insensitive match and lists them above the prompt. Tab takes the choice and Up and Down move it while you type. A game command's enum and bool arguments complete too (`Arg.choices`), and the usage of the command shows on top of the list. A line that fails with an unknown command, path or value logs `Did you mean: ...` with the nearest known word put in place. `Dev.commands.hints` and `didYouMean` do the matching with fixed buffers (`docs/devtools.md` "Console completion").
 - **Play-test mark.** F8, the console command `mark NOTE`, `gk-ctl mark NOTE` and `Dev.mark` save a note, a screenshot, the rewind history as a repro file and the changed tunables into one folder, `artifacts/playtest/<time>-<note>/` (`docs/devtools.md` "Play-test mark"). The new action is `playtest.mark`. `console.Command.passive` marks a command that writes no game state, so the touch hooks do not run for it.
 - **A play-test recipe.** `docs/devtools.md` "Cheats for play-testing" and the `gabkit` skill (rule 12, recipe 19) say which cheats and tunables a game registers with each mechanic, with code that the engine tests compile, run with the rewind history on, and replay. A cheat writes the World in its command, so the history cuts and a replay or a mark's state keeps it.
+
+- `gk_clock` (`gabkit.clock`), a calendar clock for daily resets and offline rewards: `Calendar` (plain data, keep it in the World) turns
+  the host's `Sample`s into a trusted `now`, the local day, the offline seconds since the last sample and a verdict that says when the
+  device clock was set back or forward, using the boot clock and a boot id. Day math: `dayOf`, `weekday`, `weekOf`, `civil`. The host
+  reads the clocks with `host.device_clock` and delivers `Event.clock` when the game sets `Config.clock`, so a replay records the
+  wall clock as input. A driven run gets a fixed sample ([clock.md](docs/clock.md)).
+- `Store.setAside(slot, source, why)` sets a slot's file or its `.bak` aside as `.newer-<n>` or `.older-<n>` without reading it. `host.app.Context.driven()` is the one test for a
+  run that is not the player's (script, recording, given seed), as `engine.saves` and the engine's seed rule already used it; `engine.settings` and
+  `Config.clock` follow it.
+- `gk_save.Settings(Module)` and `engine.settings.load` and `save`: a typed, versioned device settings file (`device/<id>.json`)
+  outside the World save, with migrations, atomic writes and defaults on a missing or damaged file
+  ([device-settings.md](docs/device-settings.md), [formats/save.md](docs/formats/save.md) "Device settings").
 
 ## 0.2.2 (2026-12-09)
 

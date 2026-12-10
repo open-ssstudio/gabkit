@@ -13,6 +13,7 @@ const sdl_android = @import("../sdl_android.zig");
 const sdl_ios = @import("../sdl_ios.zig");
 const hostlog = @import("log.zig");
 const devtools = host.devtools;
+const gk_clock = @import("gk_clock");
 
 /// Settings that only Android reads. Other platforms ignore them.
 pub const AndroidConfig = struct {
@@ -58,6 +59,9 @@ pub const Config = struct {
     /// Multi-finger input (docs/host.md "Fingers"): deliver `Event.finger` for every contact and keep `ctx.fingers`. Null,
     /// the default, leaves every pointer path and event exactly as without the feature.
     fingers: ?FingerConfig = null,
+    /// The calendar clock (docs/clock.md): deliver `Event.clock` with the device's clocks at the first frame, at every return
+    /// to the foreground and every `period_s`. Null, the default, delivers none.
+    clock: ?ClockConfig = null,
     /// Key that toggles the profiler overlay (`host.profiler.overlay`) when the profiler is compiled in. The key is
     /// consumed. 0, the default, leaves every key to the game (`gk-ctl profile show` still works): a game that draws
     /// the overlay opts in, for example with `sdl.SDLK_F3`.
@@ -97,6 +101,16 @@ pub const Config = struct {
         .max_swipe_time = 0.5,
         .move_threshold = 64,
     },
+};
+
+/// `Config.clock`: the calendar clock input (docs/clock.md).
+pub const ClockConfig = struct {
+    /// Seconds between samples while the app runs. One is also raised at the first frame and at every return to the
+    /// foreground.
+    period_s: u32 = 60,
+    /// What a driven run (`Context.driven`: a script, a recording or a given seed, or any fixed step) gets instead of the
+    /// device's clocks, once at the start, so it repeats on any date: 2025-01-01 00:00 UTC.
+    driven: gk_clock.Sample = .{ .unix_s = 1_735_689_600, .boot_s = 0, .boot_id = 1 },
 };
 
 /// `Config.fingers`.
@@ -490,6 +504,9 @@ pub const Event = union(enum) {
     sdl: *const sdl.SDL_Event,
     /// One contact changed. Only with `Config.fingers`; appended last so the history tags above keep their numbers.
     finger: input.Finger,
+    /// The device's clocks, for a `gk_clock.Calendar`. Only with `Config.clock`; appended last so the history tags above keep
+    /// their numbers.
+    clock: gk_clock.Sample,
 };
 
 const Pointer = union(enum) {
@@ -604,8 +621,25 @@ pub const Context = struct {
     fingers_cfg: ?FingerConfig = null,
     fingers: FingerTable = .{},
     finger_capture: ?FingerCapture = null,
+    /// `Config.clock`, and when the next sample is due: at once (the first frame, the foreground) or at `clock_next_ns`.
+    clock_cfg: ?ClockConfig = null,
+    clock_due: bool = true,
+    clock_next_ns: u64 = 0,
     /// System cursors made by `setCursor`, freed at shutdown.
     cursors: [std.enums.values(Cursor).len]?*sdl.SDL_Cursor = @splat(null),
+
+    /// Whether this run's start is not the player's: a script, a recording or a given seed (`--gk-fixed-step` or `--gk-capture`
+    /// alone is not). Such a run must repeat on any machine and any date, so it reads no device clock (`Config.clock`), no device
+    /// settings and no save, and takes no OS seed (docs/clock.md, docs/engine.md "Saves").
+    pub fn driven(ctx: *const Context) bool {
+        return ctx.agent.has_script or ctx.agent.recording() or ctx.agent_seed != null;
+    }
+
+    /// `driven`, or a fixed step (`--gk-fixed-step`, `--gk-capture`): such a run gets `ClockConfig.driven` instead of the device's
+    /// clocks, so a capture does not depend on the date. Saves, device settings and the seed keep `driven` alone.
+    fn clockDriven(ctx: *const Context) bool {
+        return ctx.driven() or ctx.agent.fixed_hz != null;
+    }
 
     /// Asks `claims(userdata, pos)` once at each contact's down whether UI claims it (`Finger.captured`). A dev tools press
     /// always counts as claimed. Without a predicate the UI pointer's contact is claimed when the game set
@@ -1040,6 +1074,7 @@ pub fn Callbacks(comptime Game: type) type {
                     .raw_mouse_buttons = config.raw_mouse_buttons,
                     .alt_tap = config.alt_tap,
                     .fingers_cfg = config.fingers,
+                    .clock_cfg = config.clock,
                     .profiler_key = config.profiler_key,
                 },
                 .clock = .{ .hz = config.hz, .max_catch_up = config.max_catch_up },
@@ -1133,6 +1168,8 @@ pub fn Callbacks(comptime Game: type) type {
                 ctx.metrics = try Metrics.fetchWith(ctx.window, ctx.safe_override);
                 ctx.syncGestures();
                 try deliverGame(state, .{ .resized = ctx.metrics });
+                // A driven run got its one sample at the start.
+                ctx.clock_due = !ctx.clockDriven();
                 try deliverGame(state, .foreground);
             }
             if (life.terminating) {
@@ -1200,6 +1237,8 @@ pub fn Callbacks(comptime Game: type) type {
                 }
             }
             try pollLongPress(state, time);
+            if (ctx.stop) return;
+            try pollClock(state, now);
             if (ctx.stop) return;
             const dev = if (devtools.enabled) ctx.dev else null;
             var ticks: u8 = 1;
@@ -1398,6 +1437,18 @@ pub fn Callbacks(comptime Game: type) type {
             var snapshot = ctx.pointer.peek(ctx.pointer.last, time);
             snapshot.type = .long_press;
             try deliver(state, .{ .long_press = snapshot });
+        }
+
+        /// `Event.clock`: the device's clocks when one is due. A driven run gets `ClockConfig.driven` once, at the start.
+        fn pollClock(state: *State, now: u64) !void {
+            const ctx = &state.ctx;
+            const cfg = ctx.clock_cfg orelse return;
+            const driven = ctx.clockDriven();
+            if (!ctx.clock_due and (driven or now < ctx.clock_next_ns)) return;
+            ctx.clock_due = false;
+            ctx.clock_next_ns = now +| @as(u64, cfg.period_s) * std.time.ns_per_s;
+            const sample = if (driven) cfg.driven else host.device_clock.read() orelse return;
+            try deliver(state, .{ .clock = sample });
         }
 
         /// Scripted input enters the same paths as SDL's: pointer positions are drawable pixels, keys and text become

@@ -6,6 +6,8 @@ pub const safe_area = @import("gk_ui_policy").safe_area;
 pub const assets = @import("src/assets.zig");
 pub const asset_pack = @import("src/asset_pack.zig");
 pub const crash = @import("src/crash.zig");
+/// The device's clocks as a `gk_clock.Sample`, raised as `Event.clock` by `Config.clock` (docs/clock.md).
+pub const device_clock = @import("src/device_clock.zig");
 /// The host's own log lines and `errorText`; a hardened build links none of their text (docs/host.md "Hardened builds").
 pub const log = @import("src/log.zig");
 pub const watchdog = @import("src/watchdog.zig");
@@ -306,6 +308,7 @@ test {
     _ = @import("src/open_url.zig");
     _ = locale;
     _ = @import("src/process_env.zig");
+    _ = @import("src/device_clock.zig");
     _ = music;
     _ = view2d;
     _ = WorldText;

@@ -486,10 +486,9 @@ pub fn Loop(comptime Game: type) type {
 
         pub fn init(self: *Self, hc: *host.app.Context, args: [][*c]u8) !void {
             const hz: u32 = hc.agent.fixed_hz orelse config.hz;
-            // The OS seed is for a build without agent control that nobody drives; anything driven (a script, a recording, a given seed) or
+            // The OS seed is for a build without agent control that nobody drives; anything driven (`Context.driven`: a script, a recording, a given seed) or
             // any dev build is reproducible by default.
-            const driven = hc.agent.has_script or hc.agent.recording();
-            const entropy = hc.agent_seed == null and !host.devtools.enabled and !driven;
+            const entropy = !hc.driven() and !host.devtools.enabled;
             const seed = hc.agent_seed orelse if (entropy) entropySeed() else default_seed;
             // A live restart continues the image's run: its seed and tick, once the restore succeeded.
             const planned: ?live_mod.Restore = if (comptime live_mod.enabled) planRestore(hc) else null;

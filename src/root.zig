@@ -29,6 +29,7 @@ pub const numfmt = @import("gk_numfmt");
 pub const store = @import("gk_store");
 pub const auth = @import("gk_auth");
 pub const analytics = @import("gk_analytics");
+pub const clock = @import("gk_clock");
 
 pub const Status = foundation.Status;
 pub const Rng = rng.Rng;

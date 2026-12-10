@@ -2927,6 +2927,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             .{ .name = "gk_world", .module = gabkit.module("gk_world") },
             .{ .name = "gk_save", .module = gabkit.module("gk_save") },
             .{ .name = "gk_io", .module = gabkit.module("gk_io") },
+            .{ .name = "gk_clock", .module = gabkit.module("gk_clock") },
             .{ .name = "gk_analytics", .module = gabkit.module("gk_analytics") },
         },
     });

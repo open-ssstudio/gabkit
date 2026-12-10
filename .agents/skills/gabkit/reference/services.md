@@ -27,6 +27,10 @@ sign-in, analytics or crash reporting.
   tools, replays and rewinds in one build, not for files players keep.
 - The envelope nests at most 64 levels and keeps numbers as text: custom migration steps see `.number_string`.
   Set the store's read `limit` near 8 times the largest save.
+- Volumes, vsync, haptics and language go in `gabkit.save.Settings(Module)` (`engine.settings.load` and `save`), a separate
+  versioned file that is never part of the World or a cloud save (`docs/device-settings.md`). Do not hand-write a prefs file.
+- A calendar for daily resets and offline rewards: `Config.clock = .{}`, then `Event.clock` into a `gabkit.clock.Calendar` kept
+  in the World (`docs/clock.md`). Never read the wall clock in logic; the sample is the input and a replay records it.
 
 ## Audio (`docs/host.md` "Audio")
 

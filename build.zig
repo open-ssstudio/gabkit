@@ -39,6 +39,8 @@ const mods = [_]Mod{
     .{ .name = "gk_auth", .path = "src/auth/root.zig", .deps = &.{} },
     .{ .name = "gk_store", .path = "src/store/root.zig", .deps = &.{} },
     .{ .name = "gk_analytics", .path = "src/analytics/root.zig", .deps = &.{} },
+    // The calendar clock: day math and a trusted time over the host's samples (docs/clock.md).
+    .{ .name = "gk_clock", .path = "src/clock/root.zig", .deps = &.{} },
     .{ .name = "gk_world", .path = "src/world/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_rng" } },
     .{ .name = "gk_save", .path = "src/save/root.zig", .deps = &.{ "gk_foundation", "gk_hash", "gk_collections", "gk_io", "gk_world" } },
     .{ .name = "gk_particles", .path = "src/particles/root.zig", .deps = &.{ "gk_anim", "gk_collections", "gk_rng", "gk_motion" } },

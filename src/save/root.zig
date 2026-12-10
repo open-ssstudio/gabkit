@@ -8,6 +8,8 @@ pub const store = @import("store.zig");
 /// Signed saves: the MAC that detects edits (`docs/formats/save.md` "Signed saves").
 pub const sign = @import("sign.zig");
 pub const world = @import("world.zig");
+/// Typed device settings in their own file: `settings.Settings(Module)` (`docs/formats/save.md` "Device settings").
+pub const settings = @import("settings.zig");
 
 pub const Module = module.Module;
 pub const lockEntries = module.lockEntries;
@@ -19,6 +21,7 @@ pub const intOf = migrate.intOf;
 pub const floatOf = migrate.floatOf;
 pub const setNumber = migrate.setNumber;
 pub const Store = store.Store;
+pub const Settings = settings.Settings;
 /// How far a loaded save can be trusted, and the key that signs saves: see `sign`.
 pub const Trust = sign.Trust;
 pub const Signer = sign.Signer;
