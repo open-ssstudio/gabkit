@@ -299,6 +299,7 @@ test {
     _ = shapes;
     _ = profiler;
     _ = power;
+    _ = power.hint;
     _ = exit_info;
     _ = surface;
     _ = gestures;
