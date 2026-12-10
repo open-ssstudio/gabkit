@@ -92,6 +92,8 @@ pub const materialFromBlock = materials.fromBlock;
 pub const UiMaterials = @import("ui_materials.zig").UiMaterials;
 /// The first id `registerMaterial` hands out; lower ids are the built-ins.
 pub const materials_first_custom = materials.first_custom;
+/// Distinct materials one frame holds, the default included; a UI quad past them draws plain (docs/host.md, "Materials on UI nodes").
+pub const max_frame_materials = materials.max_frame_materials;
 pub const Blend = batch.Blend;
 pub const Filter = batch.Filter;
 pub const World = batch.World;
@@ -1805,6 +1807,8 @@ pub const Drawer = struct {
     frame_materials: std.ArrayList(Material) = .empty,
     last_material: ?*const Material = null,
     last_material_index: u16 = 0,
+    /// This frame already logged that its material table was full (`uiMaterialQuad`).
+    material_overflow_logged: bool = false,
     /// Open-addressing index of `frame_materials` by value (0 is empty: entry 0 is the default and never stored),
     /// cleared when a frame used any material. Twice `max_frame_materials`, so a probe always ends.
     material_index: [2 * materials.max_frame_materials]u16 = @splat(0),
@@ -3057,6 +3061,8 @@ pub const Drawer = struct {
         if (drawer.frame_materials.items.len > 1) @memset(&drawer.material_index, 0);
         drawer.frame_materials.items.len = 1;
         drawer.last_material = null;
+        drawer.last_material_index = 0;
+        drawer.material_overflow_logged = false;
         drawer.batch.material = 0;
         drawer.batch.material_pad = 0;
         drawer.instance_count = 0;
@@ -4136,11 +4142,19 @@ pub const Drawer = struct {
     fn uiMaterialQuad(drawer: *Drawer, geometry: *batch.Batch, display: UiLayer, q: draw.Quad, texture: Texture, sample: batch.Sample) !void {
         if (q.material > display.materials.len) return error.BadMaterialRef;
         const m = &display.materials[q.material - 1];
-        if (m.id == .default) return uiQuad(geometry, q, texture, sample);
+        // A fill or tile draws plain: the material shaders take one whole quad.
+        if (m.id == .default or q.fill != null or q.isTiled()) return uiQuad(geometry, q, texture, sample);
         std.debug.assert(geometry == &drawer.batch);
-        if (q.fill != null or q.isTiled()) return error.InvalidSpriteTile;
         const array = texture.layers != 0;
-        try drawer.useMaterial(m, .straight_alpha, array);
+        drawer.useMaterial(m, .straight_alpha, array) catch |err| switch (err) {
+            // A full frame table never ends the frame: the quad draws with the plain sprite shader.
+            error.TooManyMaterials => {
+                if (!drawer.material_overflow_logged) hostlog.scoped(.default).warn("ui: more than {d} distinct materials in one frame; the rest draw without their material", .{materials.max_frame_materials - 1});
+                drawer.material_overflow_logged = true;
+                return uiQuad(geometry, q, texture, sample);
+            },
+            else => return err,
+        };
         defer geometry.material = 0;
         if (geometry.mask[0] != 0 and !drawer.materials.supportsMasked(m.id, array)) return error.UnmaskableMaterial;
         const s: Sprite = .{ .texture = texture, .src = q.src, .dst = q.dst, .tint = q.tint };
@@ -4344,6 +4358,8 @@ pub const Drawer = struct {
         const index: u16 = blk: {
             if (drawer.last_material == m) break :blk drawer.last_material_index;
             const table = drawer.frame_materials.items;
+            // Neighbouring sprites usually share a material: compare with the last one before hashing 64 bytes.
+            if (drawer.last_material_index != 0 and table[drawer.last_material_index].eql(m)) break :blk drawer.last_material_index;
             const mask = drawer.material_index.len - 1;
             var at: usize = materials.hash(m) & mask;
             while (true) : (at = (at + 1) & mask) {
@@ -5164,6 +5180,7 @@ pub const Drawer = struct {
         if (drawer.materials.builtin) return;
         try drawer.addMaterialPipelines(0, null);
         drawer.materials.builtin = true;
+        drawer.materials.generation +%= 1;
     }
 
     /// Opts in to `Filter.sharp`: builds its six pipelines in every target format the drawer has now, and in every one it
@@ -5242,6 +5259,7 @@ pub const Drawer = struct {
             return err;
         };
         drawer.materials.custom[slot - 1] = owned.desc;
+        drawer.materials.generation +%= 1;
         drawer.materials.owned[slot - 1] = owned.bytes;
         return @fromBackingInt(@intCast(materials.first_custom + slot - 1));
     }
@@ -5271,8 +5289,10 @@ pub const Drawer = struct {
             materialFailure("material '{s}': it was registered with {d} samplers, the reloaded shader declares {d}", .{ desc.name, registered, desc.samplers });
             return error.InvalidMaterial;
         }
-        const owned = try copyMaterialDesc(drawer.allocator, desc);
+        var owned = try copyMaterialDesc(drawer.allocator, desc);
         errdefer drawer.allocator.free(owned.bytes);
+        // A reload without a layout file keeps the registered layout hash.
+        if (owned.desc.layout_hash == null and slot != 0) owned.desc.layout_hash = drawer.materials.custom[slot - 1].?.layout_hash;
         drawer.swapMaterialPipelines(slot, owned.desc) catch |err| {
             materialFailure("material '{s}': rebuilding its pipelines failed: {s}", .{ desc.name, hostlog.errorText(err) });
             return err;
@@ -5286,6 +5306,7 @@ pub const Drawer = struct {
             drawer.materials.custom[slot - 1] = owned.desc;
             drawer.materials.owned[slot - 1] = owned.bytes;
         }
+        drawer.materials.generation +%= 1;
     }
 
     /// Live shader reload (docs/host.md "Live shaders"): after a reload landed (`builtin_shaders.reloads` moved), calls `ensure` again for what

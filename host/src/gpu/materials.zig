@@ -266,6 +266,8 @@ pub const Registry = struct {
     builtin_desc: if (live) ?Desc else void = if (live) null else {},
     builtin_owned: if (live) []align(4) u8 else void = if (live) &.{} else {},
     custom: [max_custom]?Desc = @splat(null),
+    /// Moves whenever a shader is registered, enabled or reloaded, so a `UiMaterials` resolves its presets again.
+    generation: u32 = 0,
     /// The drawer's own copy of each registered shader's bytes (`Desc`'s slices point into it): the game may free
     /// what it registered, and a rebuild for a new swapchain format still finds the code.
     owned: [max_custom][]align(4) u8 = @splat(&.{}),
@@ -326,18 +328,41 @@ test "material equality and constructors" {
     try std.testing.expectEqual(@as(?usize, null), shaderSlot(@enumFromInt(9)));
     try std.testing.expectEqual(@as(u8, 9), Material.glow(white, 2, 7, 1).pad);
     try std.testing.expectEqual(@as(u8, max_pad), Material.glow(white, 2, 100, 1).pad);
-    // A built-in's hand-written layout agrees with its constructor: same block from the same values.
-    var block: [16]f32 = layouts.builtin("glow").?.block;
-    block[0] = 1;
-    block[1] = 2;
-    block[2] = 7;
-    block[4..8].* = .{ 1, 1, 1, 1 };
-    try std.testing.expect(fromBlock(.glow, @ptrCast(&block), 0, null).eql(&Material.glow(white, 2, 7, 1)));
-    block = layouts.builtin("outline").?.block;
-    block[1] = 9;
-    block[4..8].* = .{ 1, 1, 1, 1 };
-    try std.testing.expect(fromBlock(.outline, @ptrCast(&block), 0, null).eql(&Material.outline(white, 9)));
     const C = extern struct { a: [4]f32, b: [4]f32 };
     const m = Material.custom(@enumFromInt(first_custom), C{ .a = .{ 1, 2, 3, 4 }, .b = .{ 5, 6, 7, 8 } }, 1, null);
     try std.testing.expectEqual(@as(f32, 6), m.params[5]);
+}
+
+test "every built-in read from its hand-written layout's block equals its constructor" {
+    const c: draw.Color = .{ .r = 255, .g = 51, .b = 0, .a = 102 };
+    const e: draw.Color = .{ .r = 0, .g = 0, .b = 255, .a = 255 };
+    const rgba = Material.color(c);
+    const edge = Material.color(e);
+    const tex: Texture = .{ .handle = @ptrFromInt(64), .width = 4, .height = 4 };
+    const Value = struct { []const u8, []const f32 };
+    const Case = struct { name: []const u8, values: []const Value, texture: ?Texture = null, want: Material };
+    const cases = [_]Case{
+        .{ .name = "flash", .values = &.{ .{ "amount", &.{0.5} }, .{ "color", &rgba } }, .want = .flash(c, 0.5) },
+        .{ .name = "tint", .values = &.{ .{ "amount", &.{1} }, .{ "mode", &.{1} }, .{ "color", &rgba } }, .want = .tint(c, .add) },
+        .{ .name = "outline", .values = &.{ .{ "width", &.{2.5} }, .{ "color", &rgba } }, .want = .outline(c, 2.5) },
+        .{ .name = "dissolve", .values = &.{ .{ "threshold", &.{0.3} }, .{ "edge_width", &.{0.1} }, .{ "cell", &.{4} }, .{ "edge", &rgba } }, .want = .dissolve(0.3, c, 0.1, 4) },
+        .{ .name = "palette", .values = &.{.{ "row", &.{2} }}, .texture = tex, .want = .palette(tex, 2) },
+        .{ .name = "grayscale", .values = &.{.{ "amount", &.{0.75} }}, .want = .grayscale(0.75) },
+        .{ .name = "glow", .values = &.{ .{ "amount", &.{0.8} }, .{ "core", &.{2} }, .{ "soft", &.{5} }, .{ "color", &rgba } }, .want = .glow(c, 2, 5, 0.8) },
+        .{ .name = "cracks", .values = &.{ .{ "damage", &.{0.6} }, .{ "offset_x", &.{3} }, .{ "offset_y", &.{-2} }, .{ "ink", &rgba }, .{ "edge", &edge } }, .texture = tex, .want = .cracks(tex, 0.6, c, e, .{ 3, -2 }) },
+    };
+    try std.testing.expectEqual(layouts.builtins.len, cases.len);
+    for (cases) |case| {
+        const b = layouts.builtin(case.name).?;
+        var block: [16]f32 = b.block;
+        for (case.values) |v| {
+            const member = b.layout.member(v[0]).?;
+            @memcpy(block[member.offset / 4 ..][0..v[1].len], v[1]);
+        }
+        const got = fromBlock(@enumFromInt(b.id), @ptrCast(&block), 0, case.texture);
+        if (!got.eql(&case.want)) {
+            std.debug.print("built-in '{s}': pad {d} params {any}, wanted pad {d} params {any}\n", .{ case.name, got.pad, got.params, case.want.pad, case.want.params });
+            return error.TestUnexpectedResult;
+        }
+    }
 }

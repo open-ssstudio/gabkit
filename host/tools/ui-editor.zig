@@ -1604,8 +1604,9 @@ const Editor = struct {
         const a = e.prop_arena.allocator();
         for (e.layout_paths[0..e.layout_count]) |path| {
             const source = std.Io.Dir.cwd().readFileAllocOptions(e.io, path, a, .limited(1 << 20), .of(u8), 0) catch continue;
-            var diagnostics: std.zon.parse.Diagnostics = undefined;
-            const layout = ui.material_layout.parse(e.a, a, source, &diagnostics) catch continue;
+            // A bad file is the bake's diagnostic (`HotReload`); the inspector only skips it.
+            var sink: std.Io.Writer.Discarding = .init(&.{});
+            const layout = ui.material_layout.read(e.a, a, path, source, &.{}, &sink.writer) catch continue;
             if (std.mem.eql(u8, layout.name, name)) return layout;
         }
         return null;
@@ -1831,7 +1832,7 @@ const Editor = struct {
             try e.rowColor("Tint", sp.tint, authored_tint);
             if (e.src.items[s].rt != none) {
                 const node = &rt.nodes[e.src.items[s].rt];
-                if (node.material != 0) try e.materialRows(rt.model.materials[node.material - 1], &node.material_block);
+                if (node.material != 0) try e.materialRows(rt.model.materials[node.material - 1], &rt.material_blocks.items[node.material_slot]);
             }
         }
         if (np.nine) |ns| {
@@ -4917,6 +4918,9 @@ const Gfx = struct {
     doc_tried: u32 = 0,
     target: ?gpu.Offscreen = null,
     layers: [4]gpu.Layer = undefined,
+    /// The viewed document's materials on the editor's drawer, resolved for the document tree `doc_identity`.
+    doc_materials: ?gpu.UiMaterials = null,
+    doc_identity: u32 = 0,
 
     fn init(a: Allocator, io: std.Io, device: gpu.Device, drawer: *gpu.Drawer, ed: *Editor) !Gfx {
         var g: Gfx = .{ .a = a, .io = io, .device = device, .canvas_slot = ed.canvas_tex, .prev_slot = ed.prev_tex };
@@ -4942,8 +4946,35 @@ const Gfx = struct {
         if (g.blank) |texture| drawer.releaseTexture(texture);
         g.a.free(g.ui_tex);
         g.releaseDoc(drawer);
+        if (g.doc_materials) |*m| m.deinit(g.a);
+        g.doc_materials = null;
         if (g.target) |t| t.deinit();
         g.target = null;
+    }
+
+    /// Turns the built-in materials on once a viewed document uses any. Building pipelines must not happen while a frame is
+    /// composed, so the window calls this from `tick`.
+    fn syncMaterials(g: *Gfx, drawer: *gpu.Drawer, ed: *Editor) void {
+        _ = g;
+        if (!ed.doc_live or drawer.materials.builtin or ed.doc.runtime.model.materials.len == 0) return;
+        if (gpu.Guard.composing()) return;
+        drawer.enableMaterials() catch |err| ed.report("frame: enabling the built-in materials", err);
+    }
+
+    /// The document's draw materials. The editor has the built-ins only: a material whose shader is the game's draws as the
+    /// plain sprite (logged once per document).
+    fn docMaterials(g: *Gfx, drawer: *gpu.Drawer, ed: *Editor, list: ui.draw.CommandList) ![]const gpu.Material {
+        if (list.material_table.len == 0) return &.{};
+        const rt = &ed.doc.runtime;
+        if (g.doc_materials) |*m| if (g.doc_identity != rt.identity) {
+            m.deinit(g.a);
+            g.doc_materials = null;
+        };
+        if (g.doc_materials == null) {
+            g.doc_materials = try gpu.UiMaterials.initPlain(g.a, &drawer.materials, rt.model.materials);
+            g.doc_identity = rt.identity;
+        }
+        return g.doc_materials.?.fill(g.a, list, g.doc_tex, @floatCast(rt.fx_clock));
     }
 
     fn releaseDoc(g: *Gfx, drawer: *gpu.Drawer) void {
@@ -5033,7 +5064,8 @@ const Gfx = struct {
         const editor_frame = try ed.screen.collect();
         if (doc_frame) |f| {
             g.layers[0] = .{ .offscreen = .{ .target = g.target.?, .clear = doc_clear } };
-            g.layers[1] = .{ .ui = .{ .commands = f.list.commands, .mask_table = f.list.mask_table, .textures = g.doc_tex, .canvas_scale = f.canvas_scale } };
+            const doc_materials = try g.docMaterials(drawer, ed, f.list);
+            g.layers[1] = .{ .ui = .{ .commands = f.list.commands, .mask_table = f.list.mask_table, .materials = doc_materials, .textures = g.doc_tex, .canvas_scale = f.canvas_scale } };
             g.layers[2] = .main;
             n = 3;
         }
@@ -5106,6 +5138,7 @@ fn runShot(init: std.process.Init, o: Options, path: []const u8) !void {
         if (o.shot_pick) |kind| if (ed.sel) |sel| try ed.openAssetPop(kind, sel);
         try ed.step(0.1);
         try ed.step(0.1);
+        gfx.syncMaterials(&drawer, ed);
         const display = try gfx.frame(&drawer, ed);
         const stats = try drawer.render(target, display);
         try drawer.wait();
@@ -8296,6 +8329,7 @@ fn runCheck(init: std.process.Init, o: Options) !void {
     try assetsCheck(init, root, &check);
     try assetsScratchCheck(init, root, &check);
     try assetsLocalesCheck(init, root, &check);
+    try materialsCheck(init, root, &check);
     try check.atomicChecks();
     try check.copyChecks();
     check.historyOomCheck();
@@ -8312,6 +8346,74 @@ fn runCheck(init: std.process.Init, o: Options) !void {
     check.expect(ed.controls.dropped == 0, "{d} events dropped", .{ed.controls.dropped});
     std.debug.print("ui-editor check: {d} checks passed, {d} failed, {d} events, steady-state allocation {d} bytes in {d} calls\n", .{ check.passed, check.failed, ed.events, allocated, alloc_calls });
     if (check.failed != 0) return error.CheckFailed;
+}
+
+/// A document with materials draws in the editor: a built-in with its shader, a game shader the editor lacks as the plain
+/// sprite, and the frame never fails for either.
+fn materialsCheck(init: std.process.Init, root: []const u8, check: *Check) !void {
+    const io = init.io;
+    const cwd = std.Io.Dir.cwd();
+    const dir = try std.fs.path.join(init.gpa, &.{ root, "materials" });
+    defer init.gpa.free(dir);
+    try cwd.createDirPath(io, dir);
+    var d = try cwd.openDir(io, dir, .{});
+    defer d.close(io);
+    try d.writeFile(io, .{ .sub_path = "white.png", .data = white_png });
+    try d.writeFile(io, .{ .sub_path = "sheen.layout.zon", .data = ".{ .version = 1, .name = \"sheen\", .size = 16, .members = .{.{ .name = \"tint\", .kind = .vec4, .offset = 0 }} }\n" });
+    try d.writeFile(io, .{ .sub_path = "Lit.ui.zon", .data =
+        \\.{
+        \\    .name = "Lit",
+        \\    .kind = .screen,
+        \\    .canvas = .{ 64, 32 },
+        \\    .root = .{ .name = "Root", .children = .{
+        \\        .{ .name = "Glow", .offset = .{ 4, 4 }, .size = .{ .w = 16, .h = 16 }, .sprite = .{ .tex = "white.png" }, .material = "halo" },
+        \\        .{ .name = "Sheen", .offset = .{ 36, 4 }, .size = .{ .w = 16, .h = 16 }, .sprite = .{ .tex = "white.png" }, .material = "shine" },
+        \\    } },
+        \\    .materials = .{
+        \\        .halo = .{ .shader = "glow" },
+        \\        .shine = .{ .shader = "sheen", .params = .{ .tint = "#ff0000" } },
+        \\    },
+        \\}
+        \\
+    });
+    const layout = try std.fs.path.join(init.gpa, &.{ dir, "sheen.layout.zon" });
+    defer init.gpa.free(layout);
+    var o: Options = .{ .project = dir };
+    o.layouts[0] = layout;
+    o.layout_count = 1;
+
+    try initOffscreen();
+    defer sdl.SDL_Quit();
+    var device = try gpu.Device.init();
+    defer device.deinit();
+    var drawer = try gpu.Drawer.init(init.gpa, device, .{});
+    defer drawer.deinit();
+    const ed = try Editor.create(init.gpa, io, .mouse, o);
+    defer ed.destroy();
+    ed.setView(.{ 640, 360 }, 1);
+    var gfx = try Gfx.init(init.gpa, io, device, &drawer, ed);
+    defer gfx.deinit(&drawer);
+    try ed.step(0.1);
+    try ed.zoomFit();
+    try ed.step(0.1);
+    check.expect(ed.doc_live, "a document with materials bakes in the editor", .{});
+    if (!ed.doc_live) return;
+    var target = try gpu.Offscreen.init(device, 640, 360);
+    defer target.deinit();
+    for (0..2) |_| {
+        gfx.syncMaterials(&drawer, ed);
+        const display = try gfx.frame(&drawer, ed);
+        _ = drawer.render(target, display) catch |err| {
+            check.expect(false, "drawing a document with materials failed: {s}", .{@errorName(err)});
+            return;
+        };
+        try drawer.wait();
+    }
+    const m = gfx.doc_materials orelse {
+        check.expect(false, "the document's materials were never resolved", .{});
+        return;
+    };
+    check.expect(m.shaders.len == 2 and m.shaders[0] != .default and m.shaders[1] == .default, "the built-in draws with its shader, the game's shader plain: {any}", .{m.shaders});
 }
 
 // ── window ───────────────────────────────────────────────────────────────────────────────────
@@ -8498,6 +8600,7 @@ const Window = struct {
         if (w.ed.step(dt)) |_| w.ed.ok("update") else |err| w.ed.report("update", err);
         w.syncText(ctx) catch |err| w.ed.report("text input", err);
         if (w.ed.doc_live) _ = w.gfx.syncTarget(&w.drawer, w.ed);
+        w.gfx.syncMaterials(&w.drawer, w.ed);
     }
 
     pub fn frame(w: *Window, ctx: *host.app.Context, _: f32) !void {

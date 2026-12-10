@@ -36,6 +36,8 @@ const Slot = struct {
     /// The screen's materials (its `.materials`), resolved in the render plugin's drawer at the first paint that has them
     /// and again when a reload changes the presets.
     materials: ?gpu.UiMaterials = null,
+    /// `Tree.identity` of the screen `materials` was resolved for.
+    materials_identity: u32 = 0,
 };
 
 pub const State = struct {
@@ -173,14 +175,18 @@ pub fn paint(s: *State, f: *Frame) !void {
 /// paint with materials, or a reload), then fills this frame's.
 fn materialsOf(s: *State, ctx: *Ctx, slot: *Slot, list: host.ui.draw.CommandList) ![]const gpu.Material {
     const presets = slot.screen.runtime.model.materials;
-    if (slot.materials) |*m| if (m.presets.ptr != presets.ptr or m.presets.len != presets.len) {
+    // A hot reload swaps the screen's tree (a new identity), which may reuse the old model's address.
+    const identity = slot.screen.runtime.identity;
+    if (slot.materials) |*m| if (slot.materials_identity != identity) {
         m.deinit(s.gpa());
         slot.materials = null;
     };
     if (slot.materials == null) {
-        const r = ctx.get(render) orelse return error.MissingMaterialShader;
-        const drawer = &(r.drawer orelse return error.MissingMaterialShader);
+        // Headless (no render plugin or drawer): nothing draws, so the layer needs no materials.
+        const r = ctx.get(render) orelse return &.{};
+        const drawer = &(r.drawer orelse return &.{});
         slot.materials = try gpu.UiMaterials.init(s.gpa(), &drawer.materials, presets);
+        slot.materials_identity = identity;
     }
     return slot.materials.?.fill(s.gpa(), list, slot.options.textures, @floatCast(slot.screen.runtime.fx_clock));
 }
