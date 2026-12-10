@@ -501,6 +501,139 @@ test "a bound motion drives one material parameter: per parameter, the writer st
     try testing.expectEqual([4]f32{ 0, 1, 0, 1 }, node_material.readTrack(&t, node, tint.material_param.param()));
 }
 
+const bind_screen =
+    \\.{ .name = "Hud", .kind = .screen, .canvas = .{ 100, 100 },
+    \\  .root = .{ .name = "Root", .children = .{
+    \\    .{ .name = "B", .size = .{ .w = 30, .h = 10 }, .sprite = .{ .tex = "sheet.png" }, .material = .{ "shine", .{ .width = 0.25 } } },
+    \\  } },
+    \\  .materials = .{ .shine = .{ .shader = "sheen" } },
+    \\  .clips = .{
+    \\    .pulse = .{ .length = 1, .tracks = .{ .{ "B", .@"material.width", .{.{ .dur = 1, .from = 0, .to = 1, .ease = .linear }} } } },
+    \\    .first = .{ .length = 0.5, .then = "second", .tracks = .{ .{ "B", .@"material.width", .{.{ .dur = 0.5, .from = 0, .to = 1, .ease = .linear }} } } },
+    \\    .second = .{ .length = 1, .tracks = .{ .{ "B", .@"material.tint", .{.{ .dur = 1, .from = "#000000", .to = "#FFFFFF", .ease = .linear }} } } },
+    \\  },
+    \\}
+;
+
+const BindRig = struct {
+    b: Baked,
+    bank: motion_bind.Motions,
+    t: tree.Tree,
+    id: tree.Id,
+    node: tree.Index,
+
+    fn init(r: *BindRig) !void {
+        r.b = try bakeSource(bind_screen);
+        errdefer r.b.deinit();
+        for (r.b.diag.messages.items) |m| std.debug.print("{s}\n", .{m});
+        r.bank = try motion_bind.Motions.init(testing.allocator, .{ .capacity = 8 });
+        errdefer r.bank.deinit(testing.allocator);
+        r.t = try tree.Tree.init(testing.allocator, r.b.model.?, "Hud", null);
+        try r.t.reserveMotionBinds(1);
+        r.id = r.t.find("B").?;
+        r.node = r.t.slot(r.id).?;
+    }
+
+    // The bank outlives the tree, whose deinit releases the binds still held.
+    fn deinit(r: *BindRig) void {
+        r.t.deinit();
+        r.bank.deinit(testing.allocator);
+        r.b.deinit();
+    }
+
+    fn read(r: *BindRig, t: *tree.Tree, target: motion_bind.Target) [4]f32 {
+        _ = r;
+        const p = target.material_param;
+        const node = t.slot(t.find("B").?).?;
+        return node_material.readTrack(t, node, p.param());
+    }
+
+    fn hold(r: *BindRig, comptime T: type, value: T) !motion_bind.Handle {
+        return r.bank.start(motion_bind.motion_module.motions.Spec.tween(T, value, value, .{ .duration = 10 }));
+    }
+};
+
+const bind_width: motion_bind.Target = .{ .material_param = .{ .offset = @offsetOf(material_layout.Params(sheen), "width") } };
+const bind_tint: motion_bind.Target = .{ .material_param = .{ .offset = @offsetOf(material_layout.Params(sheen), "tint"), .lanes = 4 } };
+
+test "a material bind replaces binds on overlapping bytes, and counts them against the capacity" {
+    var r: BindRig = undefined;
+    try r.init();
+    defer r.deinit();
+    // One bind fits: a vec4 on the tint, then an f32 on its second lane replaces it rather than failing.
+    try r.t.bindMotion(&r.bank, try r.hold([4]f32, .{ 1, 1, 1, 1 }), r.id, bind_tint);
+    const lane: motion_bind.Target = .{ .material_param = .{ .offset = bind_tint.material_param.offset + 4 } };
+    try r.t.bindMotion(&r.bank, try r.hold(f32, 0.5), r.id, lane);
+    try testing.expect(!r.t.motionBound(r.id, bind_tint));
+    try testing.expect(r.t.motionBound(r.id, lane));
+    try testing.expectEqual(@as(usize, 1), r.t.bind_len);
+    _ = r.bank.step(0.1, 0.1);
+    _ = r.t.applyMotions();
+    try testing.expectEqual(@as(f32, 0.5), r.read(&r.t, bind_tint)[1]);
+    // A parameter beside it does not overlap: the capacity of one refuses it.
+    try testing.expectError(error.BindingCapacity, r.t.bindMotion(&r.bank, try r.hold(f32, 2), r.id, bind_width));
+}
+
+test "a clip stopped with restore leaves a parameter a bind took from it" {
+    var r: BindRig = undefined;
+    try r.init();
+    defer r.deinit();
+    const pulse = try clip.play(&r.t, clipNamed(&r.t, "pulse"), .{});
+    clip.step(&r.t, 0.5);
+    try r.t.bindMotion(&r.bank, try r.hold(f32, 3), r.id, bind_width);
+    _ = r.bank.step(0.1, 0.1);
+    _ = r.t.applyMotions();
+    try testing.expect(clip.stop(&r.t, pulse, true));
+    try testing.expectEqual(@as(f32, 3), r.read(&r.t, bind_width)[0]);
+    try testing.expect(r.t.motionBound(r.id, bind_width));
+}
+
+test "a bind takes a parameter off a then chain's restore list" {
+    var r: BindRig = undefined;
+    try r.init();
+    defer r.deinit();
+    const chain = try clip.play(&r.t, clipNamed(&r.t, "first"), .{});
+    // Past the first clip: the width is on the chain's restore list while the second clip plays the tint.
+    clip.step(&r.t, 0.75);
+    try testing.expectEqual(@as(f32, 1), r.read(&r.t, bind_width)[0]);
+    try r.t.bindMotion(&r.bank, try r.hold(f32, 3), r.id, bind_width);
+    _ = r.bank.step(0.1, 0.1);
+    _ = r.t.applyMotions();
+    // The stop restores the tint the chain still owns, and leaves the width with the bind.
+    try testing.expect(clip.stop(&r.t, chain, true));
+    try testing.expectEqual(@as(f32, 3), r.read(&r.t, bind_width)[0]);
+    try testing.expectEqual(@as(f32, 0), r.read(&r.t, bind_tint)[3]);
+}
+
+test "over a hot reload, an adopted material bind beats the carried clip on its parameter" {
+    var r: BindRig = undefined;
+    try r.init();
+    defer r.deinit();
+    _ = try clip.play(&r.t, clipNamed(&r.t, "pulse"), .{});
+    clip.step(&r.t, 0.25);
+    try r.t.bindMotion(&r.bank, try r.hold(f32, 3), r.id, bind_width);
+    var carried: [4]clip.Carried = undefined;
+    var released: [8]clip.Released = undefined;
+    const taken = clip.takeForReload(&r.t, &carried, &released);
+    try testing.expectEqual(@as(usize, 1), taken.carried);
+    var fresh = try tree.Tree.init(testing.allocator, r.b.model.?, "Hud", null);
+    defer fresh.deinit();
+    try fresh.reserveMotionBinds(1);
+    // Carried without its record of what the bind took, the clip claims the width again; the adopted bind takes it back.
+    var c = carried[0];
+    c.released = &.{};
+    try testing.expect(clip.carryTo(&fresh, c, 0));
+    const b = r.t.binds[0];
+    r.t.bind_len = 0;
+    try testing.expect(fresh.adoptBind(b, fresh.find("B").?));
+    clip.step(&fresh, 0.25);
+    _ = r.bank.step(0.1, 0.1);
+    _ = fresh.applyMotions();
+    try testing.expectEqual(@as(f32, 3), r.read(&fresh, bind_width)[0]);
+    clip.step(&fresh, 0.25);
+    try testing.expectEqual(@as(f32, 3), r.read(&fresh, bind_width)[0]);
+}
+
 fn expectRejected(m: uib.Model) !void {
     const bytes = try uib.write(testing.allocator, m);
     defer testing.allocator.free(bytes);

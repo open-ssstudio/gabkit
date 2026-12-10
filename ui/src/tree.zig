@@ -1279,12 +1279,9 @@ pub const Tree = struct {
         var keep: usize = 0;
         for (0..t.bind_len) |i| {
             const b = t.binds[i];
-            if (b.node == node and b.target == .material_param) {
-                const p = b.target.material_param;
-                if (p.offset < taken.offset + 4 * @as(u32, taken.lanes) and taken.offset < p.offset + 4 * @as(u32, p.lanes)) {
-                    endBind(b, .cancel);
-                    continue;
-                }
+            if (b.node == node and b.target == .material_param and paramsOverlap(b.target.material_param, .{ .offset = taken.offset, .lanes = taken.lanes })) {
+                endBind(b, .cancel);
+                continue;
             }
             t.binds[keep] = b;
             keep += 1;
@@ -1313,7 +1310,7 @@ pub const Tree = struct {
         // The entries that stay (the same sequence) plus this one must fit; nothing changes before that is known.
         var replaced: usize = 0;
         for (t.binds[0..t.bind_len]) |b| {
-            if (b.node == node_id and std.meta.eql(b.target.channel(), channel) and !Tree.siblings(b, bank, handle)) replaced += 1;
+            if (b.node == node_id and channelsClash(b.target.channel(), channel) and !Tree.siblings(b, bank, handle)) replaced += 1;
         }
         if (t.bind_len - replaced >= t.binds.len) return error.BindingCapacity;
         // Reserve the tint storage now so that a write never allocates.
@@ -1405,17 +1402,28 @@ pub const Tree = struct {
     }
 
     /// Whether bind `b` drives another item of the sequence `handle` belongs to (a different handle, the same bank).
+    fn paramsOverlap(a: motion_bind.Target.MaterialParam, b: motion_bind.Target.MaterialParam) bool {
+        return a.offset < b.offset + 4 * @as(u32, b.lanes) and b.offset < a.offset + 4 * @as(u32, a.lanes);
+    }
+
+    /// Whether a bind on channel `a` writes state that one on `b` writes: the same channel, or material parameters whose
+    /// bytes overlap (a `vec4` and one of its lanes).
+    fn channelsClash(a: motion_bind.Target.Channel, b: motion_bind.Target.Channel) bool {
+        if (a == .material_param and b == .material_param) return paramsOverlap(a.material_param, b.material_param);
+        return std.meta.eql(a, b);
+    }
+
     fn siblings(b: motion_bind.Bind, bank: *motion_bind.Motions, handle: motion_bind.Handle) bool {
         return b.bank == bank and !std.meta.eql(b.handle, handle) and bank.sameSequence(b.handle, handle);
     }
 
-    /// Drops the binds of `channel` of `node` that `handle` does not share a sequence with. A bind of `handle` itself
+    /// Drops the binds of `channel` of `node` (or of material bytes that overlap it) that `handle` does not share a sequence with. A bind of `handle` itself
     /// (on another target of the channel) only unbinds: the motion goes on under the new bind.
     fn replaceBinds(t: *Tree, node: Id, channel: motion_bind.Target.Channel, bank: *motion_bind.Motions, handle: motion_bind.Handle) void {
         var keep: usize = 0;
         for (0..t.bind_len) |i| {
             const b = t.binds[i];
-            if (b.node == node and std.meta.eql(b.target.channel(), channel) and !Tree.siblings(b, bank, handle)) {
+            if (b.node == node and channelsClash(b.target.channel(), channel) and !Tree.siblings(b, bank, handle)) {
                 endBind(b, if (b.bank == bank and std.meta.eql(b.handle, handle)) .unbind else .cancel);
                 continue;
             }

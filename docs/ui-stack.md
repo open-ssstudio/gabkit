@@ -1130,8 +1130,9 @@ value against the shader's parameter layout:
 - **Bound motions.** `bindMotion(node, .{ .material_param = .{ .offset = @offsetOf(sheen.Params, "phase"), .lanes = 1 } },
   motion)` drives one parameter (1 to 4 float lanes, the member's kind) from a `gk_motion` motion. Ownership is per
   parameter, and the writer started last wins: the bind takes those bytes from a clip, a clip track or `setMaterialParam`
-  on overlapping bytes cancels the bind, a second bind on the same parameter replaces the first, and binds on other
-  parameters (or the node's tint) keep running. It fails with `error.InvalidProperty` on a node without a material and
+  on overlapping bytes cancels the bind, a second bind on overlapping bytes replaces the first (a `vec4` and one of its
+  lanes too), and binds on other parameters (or the node's tint) keep running. A bind adopted over a hot reload keeps
+  its parameter from the clips the reload carries. It fails with `error.InvalidProperty` on a node without a material and
   `error.InvalidValue` for a parameter outside the block or the wrong lane count.
 - **Which nodes.** A `.sprite` (plain, tiled or filled), a `.nine` (filled or not) or a `.text`. The shader sees the whole node
   as one surface: `region` is the node's rectangle in the texture's texels for every piece (a nine-slice's nine cells, a
