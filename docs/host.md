@@ -2435,6 +2435,12 @@ material needs its straight variants. What the node's sprite does, the material 
   (like a layer with particles), because material runs index the frame's own table. Materials break runs as they do for
   world sprites (`Stats.material_switches`): neighbouring sprites whose material, parameters, padding and texture are the
   same bytes draw in one run, so nodes that share a preset batch, and a node with its own value starts a run of its own.
+  `zig build material-bench` (512 sprites, user instructions per frame, ReleaseFast, this machine): no material 399,679
+  to prepare in 1 draw; one shared preset 33,308 to fill and 704,972 to prepare, still 1 draw; 64 nodes with values of
+  their own 713,506 and 128 draws (each override splits the run around it); every node animated in eight interleaved
+  phase groups 714,869 to write and paint, 746,730 to prepare and 512 draws. None allocates once warm. A frame holds at
+  most 255 distinct materials (`max_frame_materials`): 256 or more nodes with different values each fail the frame
+  with `error.TooManyMaterials`. Values per instance (one run for any values) are not done.
 - **Limits.** Only sprite nodes (`draw.Quad`) take a material: a nine-slice, glyphs, rect lists and 3D views draw without
   one. A tiled or filled sprite with a material fails with `error.InvalidSpriteTile`, as a tiled world sprite does. A slot
   past the table fails with `error.BadMaterialRef`. The bake already refuses a material on a node without a sprite, or on a

@@ -1,7 +1,8 @@
 //! What UI materials cost per frame (docs/ui-stack.md, "Materials"; roadmap P2): 512 sprite nodes of one screen, painted,
 //! turned into draw materials (`gpu.UiMaterials`) and batched by a headless drawer, for 600 frames. Cases: no material, one
 //! shared preset, the preset with 64 nodes that have values of their own, and the preset with every node's value written each
-//! frame (a clip on every node). Prints user-space instructions per frame for the paint, the fill and the drawer's prepare
+//! frame in eight phase groups (a clip on every node). Prints user-space instructions per frame for the paint (writes included),
+//! the fill and the drawer's prepare
 //! (Linux `perf_event_open`), the draws and material switches of a frame, and the allocations after warm-up.
 const std = @import("std");
 const host = @import("gk_host");
@@ -105,11 +106,13 @@ fn run(backing: std.mem.Allocator, case: Case, counter: Counter) !Result {
     for (0..warm + frames) |frame| {
         if (frame == warm) allocations_warm = counting.allocations + counting.resize_index;
         const measured = frame >= warm;
+        const t0 = counter.read();
+        // Eight phase groups: a frame may hold at most 255 distinct materials (`max_frame_materials`), so every node
+        // with a value of its own fails the frame with `error.TooManyMaterials`.
         if (case == .animated) for (ids, 0..) |id, i| {
-            const phase: f32 = @floatFromInt(frame + i);
+            const phase: f32 = @floatFromInt(frame + i % 8);
             try screen.runtime.setMaterialParam(id, 4, 1.5 + @sin(phase * 0.1));
         };
-        const t0 = counter.read();
         const painted = try screen.collectPaint(true);
         const t1 = counter.read();
         const table = try materials.fill(a, painted.list, &textures, 0);
