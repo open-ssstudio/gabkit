@@ -160,6 +160,36 @@ test "pause holds a plain tween, which moves to the general pool, and it goes on
     try testing.expect(b.isPaused(item));
 }
 
+// A general root takes the simple step only while it is neither paused nor sped: the two paths must agree.
+test "a sequence paused and sped, then back to speed 1, goes on with the bits of one that never was" {
+    var b = try bank(8);
+    defer b.deinit(testing.allocator);
+    var r = try bank(8);
+    defer r.deinit(testing.allocator);
+    var seqs: [2]Handle = undefined;
+    var items: [2][2]Handle = undefined;
+    for ([_]*Motions{ &b, &r }, &seqs, &items) |bk, *seq, *hs| {
+        seq.* = try bk.sequence(.{ .loops = .{ .count = 3 }, .loop_type = .yoyo, .loop_events = true });
+        hs[0] = try bk.append(seq.*, Spec.punch(f32, 0, 2, .{ .duration = 0.5, .frequency = 3 }));
+        hs[1] = try bk.join(seq.*, Spec.tween(f32, 1, 4, .{ .duration = 0.75, .ease = .in_out_sine }));
+    }
+    step(&b, 0.25);
+    try b.setSpeed(seqs[0], 2);
+    step(&b, 0.125);
+    try b.pause(seqs[0]);
+    step(&b, 0.5);
+    try b.unpause(seqs[0]);
+    try b.setSpeed(seqs[0], 1);
+    // `b` is now at 0.5 s, like `r` after the same total.
+    step(&r, 0.5);
+    for (0..12) |_| {
+        step(&b, 0.1);
+        step(&r, 0.1);
+        for (items[0], items[1]) |x, y| try testing.expectEqual(bitsOf(r.get(f32, y)), bitsOf(b.get(f32, x)));
+        try testing.expectEqual(r.pendingEvents(), b.pendingEvents());
+    }
+}
+
 test "seek shows the values of a time at once, reports no loop events, and completes at the end" {
     var b = try bank(8);
     defer b.deinit(testing.allocator);
@@ -559,4 +589,67 @@ test "pause, seek, speed, callbacks and the new kinds allocate nothing per step"
         _ = b.step(0, 0);
     }
     try testing.expectEqual(allocs, counter.alloc_index);
+}
+
+test "debug names: kept and cut on a character boundary with debug_names, absent without; inspect lists every slot" {
+    var b = try Motions.init(testing.allocator, .{ .capacity = 8, .general_capacity = 8, .debug_names = true });
+    defer b.deinit(testing.allocator);
+    try testing.expect(b.keepsNames());
+    var buf: [16]u8 = undefined;
+    const slide = try b.start(Spec.tween([2]f32, .{ 0, 0 }, .{ 10, 4 }, .{ .duration = 1, .loops = .{ .count = 3 }, .debug_name = try std.fmt.bufPrint(&buf, "slide {d}", .{7}) }));
+    @memset(&buf, 'x'); // copied: the caller's buffer may change
+    // 30 ASCII bytes then a two-byte character: the cut drops the whole character.
+    const long = "abcdefghijklmnopqrstuvwxyz0123\u{e9}tail";
+    const pulse = try b.start(Spec.punch(f32, 0, 2, .{ .duration = 0.5, .debug_name = long }));
+    const seq = try b.sequence(.{ .loops = .infinite, .debug_name = "intro" });
+    const a = try b.append(seq, Spec.tween(f32, 0, 1, .{ .duration = 0.25, .debug_name = "fade" }));
+    const c = try b.append(seq, Spec.tween(f32, 5, 6, .{ .duration = 0.25 }));
+    try b.setSpeed(seq, 2);
+    step(&b, 0.375);
+
+    const s = b.inspect(slide).?;
+    try testing.expectEqualStrings("slide 7", s.name);
+    try testing.expectEqual(m.Shape.tween, s.shape.?);
+    try testing.expectEqual(m.Kind.vec2, s.kind);
+    try testing.expectEqual(m.Phase.running, s.phase);
+    try testing.expectEqual(@as(f64, 0.375), s.time);
+    try testing.expectEqual(@as(u32, 3), s.loops);
+    try testing.expectEqual(@as(f64, 3), s.total);
+    try testing.expectEqual(b.read(slide).?.lanes, s.lanes);
+    try testing.expectEqual(Handle.invalid, s.parent);
+    try testing.expectEqualStrings(long[0..30], b.inspect(pulse).?.name);
+
+    const q = b.inspect(seq).?;
+    try testing.expectEqualStrings("intro", q.name);
+    try testing.expectEqual(@as(?m.Shape, null), q.shape);
+    try testing.expectEqual(@as(f32, 2), q.speed);
+    try testing.expect(std.math.isInf(q.total));
+    try testing.expectEqual(@as(u32, 1), q.completed_loops);
+    const fa = b.inspect(a).?;
+    try testing.expectEqualStrings("fade", fa.name);
+    try testing.expectEqual(seq, fa.parent);
+    try testing.expectEqual(@as(f32, 2), fa.speed);
+    try testing.expectEqualStrings("", b.inspect(c).?.name);
+
+    var it = b.items(seq);
+    try testing.expectEqual(a, it.next().?);
+    try testing.expectEqual(c, it.next().?);
+    try testing.expectEqual(@as(?Handle, null), it.next());
+    var none = b.items(slide);
+    try testing.expectEqual(@as(?Handle, null), none.next());
+
+    var live = b.live();
+    var n: usize = 0;
+    while (live.next()) |h| : (n += 1) try testing.expect(b.inspect(h) != null);
+    try testing.expectEqual(@as(usize, 5), n);
+    try testing.expect(b.cancel(pulse));
+    try testing.expectEqual(@as(?m.Motions.Info, null), b.inspect(pulse));
+
+    // A bank without names keeps nothing and reads an empty name.
+    var plain = try Motions.init(testing.allocator, .{ .capacity = 2, .debug_names = false });
+    defer plain.deinit(testing.allocator);
+    try testing.expect(!plain.keepsNames());
+    try testing.expectEqual(@as(usize, 0), plain.names.len);
+    const h = try plain.start(Spec.tween(f32, 0, 1, .{ .debug_name = "lost" }));
+    try testing.expectEqualStrings("", plain.inspect(h).?.name);
 }

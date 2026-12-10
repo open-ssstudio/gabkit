@@ -130,7 +130,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_profiler_off_tests.step);
     const devtools_tests = b.step("test-devtools", "Test reflected settings and the development overlay");
     if (agent_control orelse true) {
-        const devtools_ui_test = b.addTest(.{ .root_module = debug.host, .filters = &.{ "devtools panel", "devtools registers", "devtools builtins", "devtools app", "devtools tune-file", "devtools console", "devtools log", "devtools windows", "devtools game", "devtools mark", "devtools bookmarks" } });
+        const devtools_ui_test = b.addTest(.{ .root_module = debug.host, .filters = &.{ "devtools panel", "devtools registers", "devtools builtins", "devtools app", "devtools tune-file", "devtools console", "devtools log", "devtools windows", "devtools game", "devtools mark", "devtools bookmarks", "devtools motions" } });
         devtools_tests.dependOn(&b.addRunArtifact(devtools_ui_test).step);
     }
     // `console` and `log` import the agent's wire helpers, so they run inside the host module (the filters above).
@@ -1261,6 +1261,11 @@ pub fn build(b: *std.Build) void {
     motion_run.setCwd(b.path("."));
     b.step("motion-demo", "Run the GabKit motion demo: motion-demo -- [--shot out.png] [--video out.mp4 --seconds S] [--check]").dependOn(&motion_run.step);
     const motion_debug = addMotionDemo(b, debug, motion_ui);
+    const motion_dev = b.addRunArtifact(motion_debug);
+    motion_dev.addPassthruArgs();
+    motion_dev.stdio = .inherit;
+    motion_dev.setCwd(b.path("."));
+    b.step("motion-demo-dev", "Run the motion demo on the Debug host with the dev tools (F1, View > Motions) and gk-ctl get motions: motion-demo-dev -- [--devtools-shot DIR]").dependOn(&motion_dev.step);
     const motion_check = b.addRunArtifact(motion_debug);
     motion_check.addArg("--check");
     motion_check.stdio = .inherit;

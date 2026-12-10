@@ -115,6 +115,10 @@
                 .{ .name = "Tabs", .instance = "DtTabs", .mount = "Bar", .overrides = .{ .visible = false } },
                 .{ .name = "Rows", .instance = "DtPropBox", .mount = "Body", .overrides = .{ .x = 6, .y = 6, .w = 266, .h = 270 } },
             } },
+            .{ .name = "WinGame9", .instance = "EkWindow", .overrides = .{ .x = 40, .y = 80, .w = 280, .h = 300, .visible = false }, .children = .{
+                .{ .name = "Tabs", .instance = "DtTabs", .mount = "Bar", .overrides = .{ .visible = false } },
+                .{ .name = "Rows", .instance = "DtPropBox", .mount = "Body", .overrides = .{ .x = 6, .y = 6, .w = 266, .h = 270 } },
+            } },
             .{ .name = "MenuBar", .instance = "EkMenuBar" },
             .{ .name = "DropPreview", .size = .{ .w = 100, .h = 100 }, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#3F88EA" }, .alpha = 70 },
             .{ .name = "GameEdit", .instance = "EkField", .overrides = .{ .x = 0, .y = 0, .w = 160, .h = 22, .visible = false } },

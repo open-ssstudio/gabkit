@@ -7,6 +7,10 @@
 //!   zig build motion-demo -- --shot FILE.png           three frames offscreen: FILE.png (slide), FILE-punch.png, FILE-late.png
 //!   zig build motion-demo -- --video FILE.mp4 --seconds S   a fixed 60 fps timeline rendered offscreen and piped to ffmpeg
 //!   zig build motion-demo -- --check                   headless run with asserts and a zero-allocation check
+//!   zig build motion-demo-dev -- --devtools-shot DIR    the dev tools' Motions window over the demo: DIR/motions.png
+//!
+//! In the Debug build (`motion-demo-dev`), the window lists the bank in the dev tools (F1, View > Motions) and answers
+//! `gk-ctl get motions`.
 //!
 //! The per-frame wiring a game needs: `bank.step(dt_game, dt_real)`, then `screen.applyMotions()`, then collect and draw.
 const std = @import("std");
@@ -19,7 +23,7 @@ const mb = ui.motion_bind;
 const blob = @embedFile("motion.uib");
 const white_png = @embedFile("white.png");
 const canvas: [2]f32 = .{ 480, 800 };
-const usage = "usage: zig build motion-demo -- [--shot FILE.png] [--video FILE.mp4 --seconds S] [--check]\n";
+const usage = "usage: zig build motion-demo -- [--shot FILE.png] [--video FILE.mp4 --seconds S] [--check] [--devtools-shot DIR]\n";
 const fps = 60;
 const dt: f32 = 1.0 / @as(f32, fps);
 const bg: ui.draw.Color = .{ .r = 20, .g = 22, .b = 28, .a = 255 };
@@ -41,6 +45,7 @@ const Options = struct {
     video: ?[]const u8 = null,
     seconds: f32 = 6,
     check: bool = false,
+    devtools_shot: ?[]const u8 = null,
 
     fn parse(args: []const [:0]const u8) !Options {
         var o: Options = .{};
@@ -50,6 +55,10 @@ const Options = struct {
             if (std.mem.startsWith(u8, args[i], "--gk-")) break;
             if (std.mem.eql(u8, args[i], "--check")) {
                 o.check = true;
+            } else if (std.mem.eql(u8, args[i], "--devtools-shot")) {
+                i += 1;
+                if (i >= args.len) return error.InvalidArguments;
+                o.devtools_shot = args[i];
             } else if (std.mem.eql(u8, args[i], "--shot") or std.mem.eql(u8, args[i], "--video")) {
                 const is_shot = args[i][2] == 's';
                 i += 1;
@@ -162,17 +171,17 @@ const Demo = struct {
     fn start(d: *Demo) !void {
         const bank = &d.bank;
         const panel = d.screen.node(d.panel);
-        _ = try panel.tween(bank, .{ .property = .x }, -340.0, 90.0, .{ .duration = 0.9, .ease = .out_back, .user = slide_user });
-        _ = try panel.tween(bank, .{ .property = .alpha }, 0, 255, .{ .duration = 0.5, .ease = .out_quad });
+        _ = try panel.tween(bank, .{ .property = .x }, -340.0, 90.0, .{ .duration = 0.9, .ease = .out_back, .user = slide_user, .debug_name = "panel slide" });
+        _ = try panel.tween(bank, .{ .property = .alpha }, 0, 255, .{ .duration = 0.5, .ease = .out_quad, .debug_name = "panel fade" });
         const pulse = d.screen.node(d.pulse);
-        _ = try pulse.tween(bank, .scale_uniform, 1.0, 1.35, .{ .duration = 0.6, .ease = .in_out_sine, .loops = .infinite, .loop_type = .yoyo });
+        _ = try pulse.tween(bank, .scale_uniform, 1.0, 1.35, .{ .duration = 0.6, .ease = .in_out_sine, .loops = .infinite, .loop_type = .yoyo, .debug_name = "pulse" });
         const swatch = d.screen.node(d.swatch);
-        _ = try swatch.tween(bank, .{ .property = .tint }, colour_a, colour_b, .{ .duration = 1.2, .ease = .in_out_sine, .loops = .infinite, .loop_type = .yoyo });
+        _ = try swatch.tween(bank, .{ .property = .tint }, colour_a, colour_b, .{ .duration = 1.2, .ease = .in_out_sine, .loops = .infinite, .loop_type = .yoyo, .debug_name = "swatch colour" });
     }
 
     /// The button bounces: a punch on the paint scale, retriggering replaces a running one.
     fn press(d: *Demo) !void {
-        _ = try d.screen.node(d.button).punchFrom(&d.bank, .scale_uniform, 1.0, 0.3, .{ .duration = 0.45, .frequency = 3, .damping = 1, .user = punch_user });
+        _ = try d.screen.node(d.button).punchFrom(&d.bank, .scale_uniform, 1.0, 0.3, .{ .duration = 0.45, .frequency = 3, .damping = 1, .user = punch_user, .debug_name = "button punch" });
     }
 
     fn center(d: *Demo, id: ui.host.Id) ![2]f32 {
@@ -246,7 +255,8 @@ const Demo = struct {
 const Gfx = struct {
     a: std.mem.Allocator,
     textures: []?gpu.Texture,
-    layer: [1]gpu.Layer = undefined,
+    /// The demo's UI, then the dev tools' overlay when they are shown.
+    layer: [2]gpu.Layer = undefined,
     revision: u64 = 0,
 
     fn init(a: std.mem.Allocator, demo: *Demo) !Gfx {
@@ -269,7 +279,7 @@ const Gfx = struct {
         return true;
     }
 
-    fn frame(g: *Gfx, drawer: *gpu.Drawer, demo: *Demo) !gpu.Frame {
+    fn frame(g: *Gfx, drawer: *gpu.Drawer, demo: *Demo, top: ?gpu.Layer) !gpu.Frame {
         const display = try demo.screen.collectPaint(true);
         if (display.changed) g.revision +%= 1;
         var patched = display.patched;
@@ -294,7 +304,12 @@ const Gfx = struct {
             .revision = g.revision,
             .patched = patched,
         } };
-        return .{ .layers = &g.layer, .text = .capture(demo.engine.apiEngine()), .clear = bg };
+        var n: usize = 1;
+        if (top) |layer| {
+            g.layer[1] = layer;
+            n = 2;
+        }
+        return .{ .layers = g.layer[0..n], .text = .capture(demo.engine.apiEngine()), .clear = bg };
     }
 };
 
@@ -343,7 +358,7 @@ fn runShot(init: std.process.Init, path: []const u8) !void {
     };
     for (stages) |stage| {
         while (demo.time + dt / 2 < stage[0]) try demo.tick(true);
-        const display = try gfx.frame(&drawer, demo);
+        const display = try gfx.frame(&drawer, demo, null);
         const stats = try drawer.render(target, display);
         try drawer.wait();
         const out = try stagePath(init.arena.allocator(), path, stage[1]);
@@ -383,7 +398,7 @@ fn runVideo(init: std.process.Init, path: []const u8, seconds: f32) !void {
     defer init.gpa.free(rgba);
     const frames: usize = @intFromFloat(seconds * fps);
     for (0..frames) |_| {
-        const display = try gfx.frame(&drawer, demo);
+        const display = try gfx.frame(&drawer, demo, null);
         _ = try drawer.render(target, display);
         try drawer.wait();
         try target.readRgba(rgba);
@@ -528,6 +543,7 @@ const Window = struct {
     drawer: gpu.Drawer,
     demo: *Demo,
     gfx: Gfx,
+    dev: host.devtools.Dev,
 
     pub fn init(w: *Window, ctx: *host.app.Context, _: [][*c]u8) !void {
         w.drawer = try gpu.Drawer.init(a, ctx.device, .{});
@@ -535,6 +551,24 @@ const Window = struct {
         w.demo = try Demo.create(a, window_io);
         errdefer w.demo.destroy();
         w.gfx = try Gfx.init(a, w.demo);
+        errdefer w.gfx.deinit(&w.drawer);
+        w.dev = .{};
+        if (host.devtools.enabled) {
+            try w.dev.init(ctx.gpa, .{});
+            errdefer if (ctx.dev == null) w.dev.deinit();
+            // The Motions window and `gk-ctl get motions`; the screen names the nodes the motions drive.
+            try w.dev.addMotions("demo", &w.demo.bank);
+            try ctx.agent.addScreen("motion", &w.demo.screen);
+            try w.dev.command("demo.window", windowAction, w, .{ .doc = "Open or close a dev tools window.", .args = &.{ "name", "action" }, .example = "gk-ctl call demo.window motions open" });
+            try w.dev.attach(ctx);
+        }
+    }
+
+    /// `name` is a dev tools window (`motions`, `tunables`, `console` ...); `action` is open or close.
+    fn windowAction(w: *Window, name: []const u8, action: []const u8) !void {
+        const panel = w.dev.panel orelse return error.MissingPanel;
+        const i = panel.set.index(name) orelse return error.UnknownWindow;
+        if (std.mem.eql(u8, action, "open")) panel.set.show(i) else if (std.mem.eql(u8, action, "close")) panel.set.hide(i) else return error.UnknownAction;
     }
 
     fn view(w: *Window, ctx: *host.app.Context) void {
@@ -561,11 +595,12 @@ const Window = struct {
 
     pub fn frame(w: *Window, ctx: *host.app.Context, _: f32) !void {
         w.view(ctx);
-        const display = try w.gfx.frame(&w.drawer, w.demo);
+        const display = try w.gfx.frame(&w.drawer, w.demo, w.dev.frame(ctx));
         _ = w.drawer.present(ctx.window, display) catch |failure| switch (failure) {
             error.SwapchainUnavailable => return,
             else => return failure,
         };
+        host.agent.captureFrame(ctx, &w.drawer, display);
     }
 
     pub fn quit(w: *Window, _: *host.app.Context) void {
@@ -574,6 +609,46 @@ const Window = struct {
         w.drawer.deinit();
     }
 };
+
+/// Runs the window headless with a script that opens the dev tools and their Motions window while the demo's motions
+/// run, and shoots it to `dir/motions.png`.
+fn devtoolsShot(init: std.process.Init, dir_path: []const u8) !void {
+    if (!host.devtools.enabled) return error.DevtoolsDisabled;
+    const a = init.arena.allocator();
+    const dir = std.Io.Dir.cwd();
+    try dir.createDirPath(init.io, dir_path);
+    // A layout saved by an earlier run would move the window.
+    const layout = try std.fs.path.join(a, &.{ dir_path, "devtools-windows.json" });
+    dir.deleteFile(init.io, layout) catch {};
+    const overrides = try std.fs.path.join(a, &.{ dir_path, "overrides.json" });
+    try dir.writeFile(init.io, .{ .sub_path = overrides, .data = "{}\n" });
+    const script = try std.fs.path.join(a, &.{ dir_path, "motions-shot.zon" });
+    try dir.writeFile(init.io, .{ .sub_path = script, .data = devtools_script });
+    const args = [_][:0]const u8{ "motion-demo", "--tune-file", try a.dupeSentinel(u8, overrides, 0), "--gk-script", try a.dupeSentinel(u8, script, 0), "--gk-headless", "--gk-out", try a.dupeSentinel(u8, dir_path, 0) };
+    var pointers: [args.len:null][*c]u8 = undefined;
+    pointers[args.len] = null;
+    for (args, pointers[0..]) |arg, *ptr| ptr.* = @constCast(arg.ptr);
+    window_io = init.io;
+    if (host.app.Callbacks(Window).run(args.len, &pointers) != 0) return error.DevtoolsShotFailed;
+    std.debug.print("motion-demo: dev tools shot written to {s}/motions.png\n", .{dir_path});
+}
+
+/// F1 opens the dev tools and the Motions window comes in front; the shot is at about 0.4 s, while the panel still
+/// slides and fades in and the pulse and colour loop.
+const devtools_script =
+    \\.{
+    \\    .max_frames = 400,
+    \\    .steps = .{
+    \\        .{ .key_raw = .{ .code = 1073741882 } },
+    \\        .{ .wait_frames = 4 },
+    \\        .{ .call = .{ .name = "demo.window", .args = "tunables close" } },
+    \\        .{ .call = .{ .name = "demo.window", .args = "console close" } },
+    \\        .{ .call = .{ .name = "demo.window", .args = "motions open" } },
+    \\        .{ .wait_frames = 20 },
+    \\        .{ .shot = "motions.png" },
+    \\    },
+    \\}
+;
 
 pub fn main(init: std.process.Init) !void {
     const arena = init.arena.allocator();
@@ -591,6 +666,7 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
     if (opts.shot) |path| return runShot(init, path);
+    if (opts.devtools_shot) |dir| return devtoolsShot(init, dir);
     if (opts.video) |path| return runVideo(init, path, opts.seconds);
     window_io = init.io;
     const argv = try arena.allocSentinel([*c]u8, args.len, null);
