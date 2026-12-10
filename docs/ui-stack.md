@@ -1790,6 +1790,52 @@ Features, in the order they ship:
      frame with the picker and pseudo on) and builds a screen from File > New with every value from a picker, compared
      with `ui-editor-testdata/assets-expected/NewScreen.ui.zon`.
 
+6. **Timeline (done, M7):** the bottom panel has a Timeline tab beside the Console. It shows one clip of the open
+   document (a dropdown picks it): a toolbar (Play and Pause, back to the start, Loop, Speed, Rec, Split, Copy, Paste,
+   Delete, the time), the track names, a time ruler with the clip's marks as flags, one row of bars per track, one grouped
+   bar per `uses` entry, a row of event keys, and a grid with the selected block's fields. The rows come from the source
+   (`ui-editor-timeline.zig` parses the file), so a block shows at its `.at` resolved through the marks and a target the
+   dock does not know (a material parameter) still lists by its spelling. The ruler, track list and rows are the
+   `gk_ui_controls.timeline` controls (`TimeRuler`, `TrackList`, `KeyRows`): rectangles drawn with `setRects`, no node per
+   bar, the playhead its own node.
+   - *Preview:* while the tab shows, the clip plays paused on the document's screen at the playhead (`playNamed`, `pause`,
+     `seek` with events off); the document is never stepped. A press or drag on the ruler scrubs, Space plays and pauses,
+     Home and End jump. Loop and Speed (0.1x to 2x) are editor-only preview settings, never written. Leaving the tab stops
+     the clip with its values restored. Playing allocates nothing on a warm frame.
+   - *Editing:* drag a bar to move it, its edges to trim it (a trim changes only the grabbed bar; steps and keys only move).
+     A drag snaps to the playhead, the marks, the clip's ends and the edges of the bars not being moved, within 8 pixels,
+     and shows the snap as a line; Alt drags free. Shift-click adds or removes a bar, a drag on empty rows draws a box,
+     a click on a track name selects its row. A move takes the selection; a block on a mark keeps the mark and only its
+     offset changes. Dragging a mark's flag moves the mark, and with it everything written on it. Ctrl+K (Split) cuts the
+     selected tweens, or every tween under the playhead, into two halves that keep the ease and meet on the value there;
+     Ctrl+C and Ctrl+V copy blocks and paste them at the playhead on their own node and target (a track is added when the
+     clip has none); Delete removes blocks, uses and keys, and a track left empty goes. The grid edits At, Dur, From, To
+     and an oscillation's fields; Ease opens a picker that draws every ease as a small curve, and the selected tween's
+     curve shows in the dock's corner. With nothing selected the grid edits the clip's Length and Loop. A click on a use's
+     bar (or Open in its grid) opens the clip it plays.
+   - *Record:* with Rec on, an inspector edit or a canvas drag of a property a clip can drive keys the shown clip at the
+     playhead instead of changing the node: a tween that starts there takes it as `from`, one that ends there (or a step
+     there) as `to`, a tween the playhead is inside is cut there with the first half ending on it, and otherwise a new
+     tween runs from the end of the previous one (a step when that is no time); a node with no track for it gets one.
+     X, Y and rotation are keyed as the change from the authored value added to what the clip shows (an `.offset` track
+     takes both axes); alpha, visible, fill amount, tile offset, w and h are keyed as typed. Tint and reset are refused.
+     While the tab shows, the inspector marks the rows a track of the clip drives.
+   - Every edit is one labelled undo step through `commitChange` (`zon_edit` clip operations: `setClipTime`,
+     `setClipBlockField`, `replaceClipBlock`, `insertClipBlock`, `addClipTrack`, `removeClipItem`, `setClipMark`,
+     `setClipField`), times are written to the millisecond, and an edit the bake rejects (two tweens overlapping, a block
+     past the end) is written back and explained.
+   - *States:* a transition that names a clip plays it: the States tab's scrub spans the clip's length and seeks it
+     (`Screen.stateClip`), and a previewed state shows the clip's end.
+   - *Prior art:* kept from Premiere and After Effects the bars on a ruler, trims on the edges, snapping with a visible
+     line and split at the playhead; from Unity's Timeline the red record switch that turns edits into keys and marks the
+     fields it drives; from Godot's AnimationPlayer the ease per key; from Rive the playhead that drives the live canvas.
+     Changed: blocks, not keyframe diamonds (a clip is made of blocks); no curve editor (eases are picked from the named
+     curves); no ripple edits; loop and speed are preview settings, not clip data; snapping is on unless Alt is held.
+   - *Checks:* `--check` has a timeline suite on `host/tools/ui-editor-testdata/timeline` (a chest that drops, lands and
+     opens): moves, snap, trim, mark moves, split, copy and paste, delete, box and Shift selection, undo and redo, recorded
+     keys checked in the written source, the States scrub playing a clip, and 0 bytes per frame while playing.
+     `--shot FILE.png --shot-timeline` renders the dock.
+
 Run it with `cd host && zig build ui-editor -- [PROJECT_DIR | FILE.ui.zon]`; options and agent commands are in
 [host.md, UI editor](host.md#ui-editor).
 
