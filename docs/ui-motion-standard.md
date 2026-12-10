@@ -70,8 +70,9 @@ track is on the node the clip plays on (path `""`), so one clip fits any node. T
 | `cta_pulse` | 2.4 | One cycle of the pulse: alpha 1 -> 0.4 on a 1.2 s yoyo, written as a tint so no geometry is emitted again. It does not loop, because a use cannot repeat a clip. The game loops it (below) |
 | `fold_away` | 0.20 | Fold exit: scale in Y 1 -> 0.6, `in_out_cubic`, and fades during the last 40 %. Riding the edge to the new line is the screen's own offset track |
 
-The table has no values for a press, so `press` and `release` are the library's own. The squash of both is a scale only: a
-skewed squash needs skew (F3), which is not built, so it waits for it.
+The table has no values for a press, so `press` and `release` are the library's own. The squash of both is a scale only,
+along the node's own axes. On a turned node that should squash flat against the screen, set `PaintTransform.parent_axes`
+on the node and the same beats squash along its parent's axes ([ui-stack.md](ui-stack.md), "Squash on the parent's axes").
 
 **Using it.** A clip of a game's own screen uses a library clip by its qualified name, on any node:
 

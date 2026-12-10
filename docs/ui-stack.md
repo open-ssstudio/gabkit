@@ -898,7 +898,8 @@ One engine for all text, every script, English included. The U3 [text implementa
   preserves the angle's sign. Write the authored angle with `node.set(.rotation, degrees)` or through a
   state. Each local paint transform scales about its paint pivot (`PaintTransform.pivot`, the node's centre when null), applies the authored rotation
   and then `PaintTransform.rotation` about the paint pivot when `PaintTransform.pivot` is set, otherwise about the node pivot, and finally applies paint translation
-  and position offset. The runtime angle defaults to zero and is set with `node.setPaintTransform`. State
+  and position offset. With `PaintTransform.parent_axes` the scale comes after the turn instead, along the parent's axes
+  ("Squash on the parent's axes" below). The runtime angle defaults to zero and is set with `node.setPaintTransform`. State
   changes preserve it. Each scale axis accepts finite nonzero values. A negative axis reflects the node
   and its descendants about the scale pivot, including sprites, nine-slices and glyphs. Axis-aligned
   reflections retain pixel snapping and rectangular clips. Descendants inherit the resulting affine.
@@ -1529,6 +1530,25 @@ centre of the node and turns about the node's authored pivot, so a transform tha
 only paint pivot: 0.2.x also had `px` and `py` (scale only), removed in 0.3.0 ([migrations/0.3.0.md](migrations/0.3.0.md)). `Tree.setPaintChannels` takes the pivot with `PaintChannels.pivot`.
 Hit testing follows the transform.
 
+**Squash on the parent's axes.** The paint scale stretches a node along its own axes, so a turned card squashes along
+its tilted edges. `PaintTransform.parent_axes = true` stretches it along the parent's horizontal and vertical instead: the
+turn comes first and the stretch after it, so a tilted card that lands squashes flat against the parent's floor, and the
+two together shear it. With a paint pivot both happen about the pivot; without one the authored turn is about the
+authored pivot and the stretch about the centre where the turn put it. A node that is not turned draws the same either
+way. As a matrix, the node's own axes give `R * S` and the parent's give `S * R`, where `R` is the authored rotation plus
+`PaintTransform.rotation` and `S` is `diag(sx, sy)`.
+
+It is a setting of the node, not a value that animates, so every scale writer follows it: a `.scale` motion bound with
+`bindMotion`, a clip's `scale`, `scale_x`, `scale_y` and `squash` tracks, and a direct write. Set it once from code with
+`setPaintChannels(node, .{ .parent_axes = true }, .{ .parent_axes = true })`, and the `GkMotion` squash beats then
+squash that node flat too. A clip can also key it with a `parent_axes` track (steps only, `true` or `false`), which it
+puts back to `false` when stopped with restore. It is its own paint channel: writing the scale leaves it alone, and
+`setPaintTransform` writes it with the rest. The emitted quads, masks, material regions and hit testing all take the
+full affine, so nothing else changes. Prior art: Godot's `Node2D.skew` and Spine's shear add a shear angle, CSS orders
+`rotate()` and `scale()` as written, Flash exposes the matrix, and Unity's `RectTransform` has none. A shear angle would
+need the animator to work out the angle that keeps a squash flat at each pose, where the order of turn and stretch gives
+it directly.
+
 Check: `cd ui && zig build test` (the fill geometry, the v12 format, the emitter and twin tests, and a raylib render of
 rings at several amounts, bars, a nine-slice fill, tiles at three offsets and a node scaled and turned about its pivot,
 written to `ui/artifacts/fill-shot.png`).
@@ -1602,8 +1622,9 @@ and naming it in `then` or `reduced` is an error.
 
 **Tracks.** `.{ "path", .target, .{ blocks } }`, one per node and target. Paint targets are relative and never lay the
 screen out again: `offset` (a pair of canvas pixels), `offset_x`, `offset_y`, `scale`, `scale_x`, `scale_y`, `squash` (height
-times it, width divided by it; 1 is rest), `rotation` (degrees counterclockwise) and `tint` (`#RRGGBB`, `#RRGGBBAA` or a
-palette token, an RGBA multiply of the subtree). Property targets write the node's real value: `alpha` (0 to 255),
+times it, width divided by it; 1 is rest), `rotation` (degrees counterclockwise), `tint` (`#RRGGBB`, `#RRGGBBAA` or a
+palette token, an RGBA multiply of the subtree) and `parent_axes` (steps only: `true` makes the scale and squash stretch
+along the parent's axes while the node is turned, "Squash on the parent's axes" above). Property targets write the node's real value: `alpha` (0 to 255),
 `visible` (steps only), `fill_amount` (needs a `fill`), `tile_offset` (a pair; needs a `tile`), `w` and `h` (the node's size
 on that axis must be in pixels; these lay the screen out again). One node cannot have two tracks that write one value, such
 as `scale` with `scale_x` or `offset` with `offset_y`.
@@ -1617,7 +1638,7 @@ as `scale` with `scale_x` or `offset` with `offset_y`.
 | shake | `shake = .{ .amount, .hz, .seed? }` | Random offsets up to `amount`, redrawn `hz` times a second and fading over the block, added to the value. Without `seed` the baker derives one from the clip, node path, target and block, so a shake is the same on every run and every seek |
 | wobble | `wobble = .{ .amount, .hz, .fade? }` | A plain sine added to the value, with `fade = .in` or `.out` over the block (default `.none`) |
 
-Oscillations need `dur`, and do not apply to `tint` or `visible`. Tweens on one track cannot overlap, and two cannot start
+Oscillations need `dur`, and do not apply to `tint`, `visible` or `parent_axes`. Tweens on one track cannot overlap, and two cannot start
 at the same time; oscillations may overlap anything. Every oscillation is written in `hz` and fades in or out with `fade`,
 one way for each thing.
 
@@ -1688,7 +1709,8 @@ from motions bound to them (`bindMotion`) and from other clips; a later bind, tr
 `setPaintChannels` on those values takes them back from the clip. A clip that ends holds its end values (`.held`, no cost
 per frame) until it is stopped or another writer takes them. `stop(h, true)` puts the authored screen back: property
 targets get the value they had before the first writer that animated them started (a clip that takes a value from
-another clip takes that clip's restore value too), paint targets get rest (no offset, scale 1, no rotation or tint).
+another clip takes that clip's restore value too), paint targets get rest (no offset, scale 1, no rotation or tint,
+`parent_axes` false).
 A `then` chain counts as one clip: a value an earlier clip of the chain wrote and the next one does not key stays on
 the player's restore list, so `stop(h, true)`, a restart (playing the same clip again) and a state switch restore it too.
 
