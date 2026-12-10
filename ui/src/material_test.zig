@@ -11,6 +11,7 @@ const layout = @import("layout.zig");
 const emit = @import("emit.zig");
 const material_layout = @import("material_layout.zig");
 const node_material = @import("node_material.zig");
+const clip = @import("clip.zig");
 
 const testing = std.testing;
 const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x20\x00\x00\x00\x18";
@@ -292,6 +293,71 @@ test "pooled items keep their own material blocks: a recycled item starts from t
     const gem_three = t.slot(t.findFrom(three, "Gem").?).?;
     try testing.expectEqual([4]f32{ 0.9, 0, 0, 0 }, node_material.readTrack(&t, gem_three, uib.materialParam(width, 1)));
     try testing.expectEqual(@as(usize, 2), t.material_blocks.items.len);
+}
+
+fn clipNamed(t: *const tree.Tree, name: []const u8) u32 {
+    for (t.document.clip_names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return @intCast(i);
+    unreachable;
+}
+
+test "a clip plays a material track: it restores on stop, a second clip on the same parameter takes it over, another parameter stays" {
+    var b = try bakeSource(
+        \\.{ .name = "Hud", .kind = .screen, .canvas = .{ 100, 100 },
+        \\  .root = .{ .name = "Root", .children = .{
+        \\    .{ .name = "B", .size = .{ .w = 30, .h = 10 }, .sprite = .{ .tex = "sheet.png" }, .material = .{ "shine", .{ .width = 0.25 } } },
+        \\  } },
+        \\  .materials = .{ .shine = .{ .shader = "sheen" } },
+        \\  .clips = .{
+        \\    .pulse = .{ .length = 1, .tracks = .{ .{ "B", .@"material.width", .{.{ .dur = 1, .from = 0, .to = 1, .ease = .linear }} } } },
+        \\    .flare = .{ .length = 1, .tracks = .{ .{ "B", .@"material.width", .{.{ .dur = 1, .from = 2, .to = 4, .ease = .linear }} } } },
+        \\    .shade = .{ .length = 1, .tracks = .{ .{ "B", .@"material.tint", .{.{ .dur = 1, .to = .{ 1, 1, 1, 1 }, .ease = .linear }} } } },
+        \\  },
+        \\}
+    );
+    defer b.deinit();
+    for (b.diag.messages.items) |m| std.debug.print("{s}\n", .{m});
+    var t = try tree.Tree.init(testing.allocator, b.model.?, "Hud", null);
+    defer t.deinit();
+    const node = t.slot(t.find("B").?).?;
+    const width = uib.materialParam(0, 1);
+    const tint = uib.materialParam(16, 4);
+    const widthNow = struct {
+        fn of(tr: *const tree.Tree, at: tree.Index, param: u32) f32 {
+            return node_material.readTrack(tr, at, param)[0];
+        }
+    }.of;
+
+    // Played and stopped with restore: the node's own value comes back.
+    const pulse = try clip.play(&t, clipNamed(&t, "pulse"), .{});
+    clip.step(&t, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), widthNow(&t, node, width), 1e-5);
+    try testing.expect(clip.stop(&t, pulse, true));
+    try testing.expectEqual(@as(f32, 0.25), widthNow(&t, node, width));
+
+    // A second clip on the same parameter takes it; the first no longer writes or restores it.
+    const first = try clip.play(&t, clipNamed(&t, "pulse"), .{});
+    clip.step(&t, 0.25);
+    const shade = try clip.play(&t, clipNamed(&t, "shade"), .{});
+    const second = try clip.play(&t, clipNamed(&t, "flare"), .{});
+    clip.step(&t, 0.5);
+    try testing.expectApproxEqAbs(@as(f32, 3), widthNow(&t, node, width), 1e-5);
+    try testing.expect(clip.stop(&t, first, true));
+    try testing.expectApproxEqAbs(@as(f32, 3), widthNow(&t, node, width), 1e-5);
+    // The tint clip on other bytes of the same node kept playing.
+    try testing.expect(node_material.readTrack(&t, node, tint)[3] > 0);
+    // The taker restores the value the first clip started from.
+    try testing.expect(clip.stop(&t, second, true));
+    try testing.expectEqual(@as(f32, 0.25), widthNow(&t, node, width));
+    try testing.expect(clip.stop(&t, shade, true));
+    try testing.expectEqual([4]f32{ 0, 0, 0, 0 }, node_material.readTrack(&t, node, tint));
+
+    // A write from code takes the parameter from a playing clip.
+    const third = try clip.play(&t, clipNamed(&t, "pulse"), .{});
+    try t.setMaterialParam(t.find("B").?, 0, @as(f32, 9));
+    clip.step(&t, 0.5);
+    try testing.expectEqual(@as(f32, 9), widthNow(&t, node, width));
+    _ = clip.stop(&t, third, true);
+    try testing.expectEqual(@as(f32, 9), widthNow(&t, node, width));
 }
 
 fn expectRejected(m: uib.Model) !void {

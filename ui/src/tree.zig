@@ -2138,11 +2138,14 @@ pub const Tree = struct {
     /// block, usually `@offsetOf(shader.Params, "name")` of the module `addMaterialShader` made. `value` is an `f32`, `i32`
     /// or `u32`, or an array or `@Vector` of 2 to 4 of one (checked at compile time); `offset` is a multiple of 4 and, for a
     /// built-in material, the start of a member of that type (asserted). Only this node changes; the screen's other nodes
-    /// keep the preset's values. Fails with `error.InvalidProperty` for a node without a material and `error.InvalidValue`
-    /// past the block. Not carried over a hot reload.
+    /// keep the preset's values. A clip animating the same bytes stops writing them, as for any property write. Fails with
+    /// `error.InvalidProperty` for a node without a material and `error.InvalidValue` past the block. Not carried over a
+    /// hot reload.
     pub fn setMaterialParam(t: *Tree, node_id: Id, offset: usize, value: anytype) Error!void {
         const id = t.slot(node_id) orelse return error.UnknownNode;
         try node_material.writeValue(t, id, offset, value);
+        const lanes = comptime node_material.kindOf(@TypeOf(value)).lanes();
+        clip.releaseParam(t, node_id, clip.claimBits(.material), uib.materialParam(@intCast(offset), lanes), null);
     }
 
     pub fn markSubtreePaint(t: *Tree, id: Index) void {

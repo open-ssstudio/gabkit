@@ -1118,7 +1118,10 @@ value against the shader's parameter layout:
   asset every user shares, cannot happen). Nodes whose blocks hold the same bytes draw in one batch; a node with its own
   values starts a batch of its own.
 - **Clip tracks.** `.@"material.NAME"` animates a float, `vec2`, `vec3` or `vec4` member with tweens and oscillations like
-  any other track. Several tracks on one node animate different members; two on overlapping bytes are refused.
+  any other track. Several tracks on one node animate different members; two on overlapping bytes are refused. At run time
+  a clip owns each parameter it plays, not the whole material: a second clip on the same bytes takes them over (and its
+  restore gives the value the first one started from), clips on other parameters of the node keep playing, and
+  `Tree.setMaterialParam` takes the bytes it writes from a clip, as a property write does.
 - **From code.** `Tree.setMaterialParam(node, offset, value)` writes a value at a byte offset of the node's block
   (`@offsetOf(sheen.Params, "width")`, or `material_layout.BuiltinParams("glow")` for a built-in); only that node paints
   again. `value` is an `f32`, `i32` or `u32`, or an array or `@Vector` of 2 to 4 of one, checked at compile time.

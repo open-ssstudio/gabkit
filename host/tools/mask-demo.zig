@@ -300,7 +300,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void
 }
 
 // Materials named by a screen file (docs/ui-stack.md "Materials"), through the bake: a preset, the same preset with values of
-// the node's own, and a clip's two material tracks written at 0, 0.5 and 1 of the clip by the clip player's write function.
+// the node's own, and one clip with two material tracks per column, played from 0, 0.5 and 1 of its length.
 const screen_canvas: [2]f32 = .{ 416, 128 };
 const material_screen =
     \\.{ .name = "M5", .kind = .screen, .canvas = .{ 416, 128 },
@@ -315,10 +315,11 @@ const material_screen =
     \\    .halo = .{ .shader = "glow", .params = .{ .amount = 1, .core = 3, .soft = 6, .color = "#FFFFFF" } },
     \\    .rim = .{ .shader = "outline", .params = .{ .width = 1, .color = "#FF4060" } },
     \\  },
-    \\  .clips = .{ .pulse = .{ .length = 1, .tracks = .{
-    \\    .{ "At0", .@"material.width", .{.{ .dur = 1, .from = 0.5, .to = 4 }} },
-    \\    .{ "At0", .@"material.color", .{.{ .dur = 1, .from = "#FF4060", .to = "#40FF80" }} },
-    \\  } } },
+    \\  .clips = .{
+    \\    .p0 = .{ .length = 1, .tracks = .{ .{ "At0", .@"material.width", .{.{ .dur = 1, .from = 0.5, .to = 4, .ease = .linear }} }, .{ "At0", .@"material.color", .{.{ .dur = 1, .from = "#FF4060", .to = "#40FF80", .ease = .linear }} } } },
+    \\    .p1 = .{ .length = 1, .tracks = .{ .{ "At1", .@"material.width", .{.{ .dur = 1, .from = 0.5, .to = 4, .ease = .linear }} }, .{ "At1", .@"material.color", .{.{ .dur = 1, .from = "#FF4060", .to = "#40FF80", .ease = .linear }} } } },
+    \\    .p2 = .{ .length = 1, .tracks = .{ .{ "At2", .@"material.width", .{.{ .dur = 1, .from = 0.5, .to = 4, .ease = .linear }} }, .{ "At2", .@"material.color", .{.{ .dur = 1, .from = "#FF4060", .to = "#40FF80", .ease = .linear }} } } },
+    \\  },
     \\}
 ;
 
@@ -343,16 +344,9 @@ fn materialScreenShot(io: std.Io, a: std.mem.Allocator, drawer: *gpu.Drawer, dev
     var screen = try project.create(a, "M5", .{ .pixels = .{ screen_canvas[0] * scale_px, screen_canvas[1] * scale_px } });
     defer screen.deinit();
     screen.setCanvas(.{ screen_canvas[0] * scale_px, screen_canvas[1] * scale_px }, screen_canvas);
-    // What the clip player writes at three times of the clip: each block's tween, linear, on its own column.
-    const t = &screen.runtime;
-    for ([_][]const u8{ "At0", "At1", "At2" }, [_]f32{ 0, 0.5, 1 }) |name, time| {
-        const index = t.slot(t.find(name) orelse return error.MissingNode).?;
-        for (model.tracks) |track| {
-            const block = model.blocks[track.blocks.start];
-            var value: [4]f32 = undefined;
-            for (&value, block.from, block.to) |*v, from, to| v.* = from + (to - from) * time;
-            ui.node_material.writeTrack(t, index, track.param, value);
-        }
+    // The clip player writes each column's pose at its start time; the last one holds its end.
+    for ([_][]const u8{ "p0", "p1", "p2" }, [_]f32{ 0, 0.5, 1 }) |name, time| {
+        _ = try screen.playNamed(name, .{ .start_at = time, .speed = 0 });
     }
     var materials = try gpu.UiMaterials.init(a, &drawer.materials, model.materials);
     defer materials.deinit(a);
