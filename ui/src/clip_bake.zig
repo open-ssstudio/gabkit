@@ -11,7 +11,7 @@ const Tree = @import("tree.zig").Tree;
 const Allocator = std.mem.Allocator;
 
 /// How deep `uses` may nest below a clip.
-pub const max_use_depth = 4;
+const max_use_depth = 4;
 
 const eql = schema.eql;
 

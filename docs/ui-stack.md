@@ -1486,7 +1486,7 @@ as `scale` with `scale_x` or `offset` with `offset_y`.
 | Kind | Fields | Meaning |
 |---|---|---|
 | tween | `to`, `from?`, `ease?` or `curve?` | Sets the value. Without `dur` it is a step that jumps to `to` at `at` and takes no `from`, `ease` or `curve`. Without `from` it starts from the previous tween's `to`, or from the node's value when the clip starts if it is the first tween of its track. `ease` is any `gk_motion.Ease` name except `unset` and `custom_curve`; `curve` names an entry of `.curves`, evaluated with `gk_motion.Curve` |
-| ring | `ring = .{ .amount, .hz, .decay }` | A kick that rings back to rest, added to the value: `amount * sin(tau * hz * t) * e^(-t / decay)`, as `gk_motion.pose.wobble` |
+| ring | `ring = .{ .amount, .hz, .decay }` | A kick that rings back to rest, added to the value: `amount * sin(tau * hz * t) * e^(-t / decay)`, with `t` and `decay` in seconds: the motion standard's ring, not `gk_motion`'s punch (which adds a linear fade) |
 | shake | `shake = .{ .amount, .hz, .seed? }` | Random offsets up to `amount`, redrawn `hz` times a second and fading over the block, added to the value. Without `seed` the baker derives one from the clip, node path, target and block, so a shake is the same on every run and every seek |
 | wobble | `wobble = .{ .amount, .hz, .fade? }` | A plain sine added to the value, with `fade = .in` or `.out` over the block (default `.none`) |
 

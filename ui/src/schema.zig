@@ -738,14 +738,6 @@ pub const ClipTarget = enum {
             else => .number,
         };
     }
-
-    /// True for the relative paint targets, false for the absolute properties.
-    pub fn isPaint(target: ClipTarget) bool {
-        return switch (target) {
-            .offset, .offset_x, .offset_y, .scale, .scale_x, .scale_y, .squash, .rotation, .tint => true,
-            .alpha, .visible, .fill_amount, .tile_offset, .w, .h => false,
-        };
-    }
 };
 
 /// A block's value: a number, a pair, a colour or a flag, as its track's target takes.
@@ -790,7 +782,8 @@ pub const ClipTween = struct {
     curve: []const u8 = "",
 };
 
-/// A kick that rings back to rest: `amount * sin(tau * hz * t) * e^(-t / decay)` (`gk_motion.pose.wobble`).
+/// A kick that rings back to rest: `amount * sin(tau * hz * t) * e^(-t / decay)`, with `t` and `decay` in seconds. This is
+/// the motion standard's ring, not `gk_motion`'s punch, which adds a linear fade.
 pub const ClipRing = struct { amount: ClipValue, hz: f32, decay: f32 };
 
 /// Random offsets up to `amount` per lane, redrawn `hz` times a second and fading out over the block.
