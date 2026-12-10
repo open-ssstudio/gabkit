@@ -17,7 +17,13 @@ const Door = struct {
     target: gk_scene.ObjectRef = .{},
     model: gk_scene.AssetRef(&.{.mesh}) = .{},
 };
-const def = scene_bake.sceneDef(.{ .prop = Prop, .door = Door });
+const Shape = union(enum) { none, circle: f32, box: [2]f32 };
+const Trigger = struct {
+    shape: Shape = .none,
+    limit: ?struct { count: ?u8 = null } = null,
+    label: gk_scene.Text(16) = .{},
+};
+const def = scene_bake.sceneDef(.{ .prop = Prop, .door = Door, .trigger = Trigger });
 
 const triangle =
     \\{"asset":{"version":"2.0"},"buffers":[{"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA","byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],"meshes":[{"name":"m","primitives":[{"attributes":{"POSITION":0}}]}],"nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0}
@@ -249,6 +255,64 @@ test "editing a prefab rebakes the scenes that use it and nothing else" {
     try testing.expectEqual(@as(u32, 4), added.outcome.baked);
 }
 
+test "unions, nested optionals and text through the bake" {
+    const p = try Project.init();
+    defer p.deinit();
+    try p.write("levels/t.scene.zon",
+        \\.{ .root = .{ .name = "T", .children = .{
+        \\    .{ .name = "A", .trigger = .{ .shape = .none } },
+        \\    .{ .name = "B", .trigger = .{ .shape = .{ .circle = 2.5 }, .limit = .{ .count = 3 }, .label = "gate" } },
+        \\    .{ .name = "C", .trigger = .{ .shape = .{ .box = .{ 1, 2 } }, .limit = .{} } },
+        \\} } }
+    );
+    try expectOk(try p.bake());
+    const s = try p.scene("levels/t.scene.zon");
+    var it = try s.components(.{ .trigger = Trigger }, .trigger);
+    const a = it.next().?.value;
+    try testing.expect(a.shape == .none and a.limit == null and a.label.len == 0);
+    const b = it.next().?.value;
+    try testing.expectEqual(@as(f32, 2.5), b.shape.circle);
+    try testing.expectEqual(@as(?u8, 3), b.limit.?.count);
+    try testing.expectEqualStrings("gate", b.label.slice());
+    const c = it.next().?.value;
+    try testing.expectEqual([2]f32{ 1, 2 }, c.shape.box);
+    try testing.expectEqual(@as(?u8, null), c.limit.?.count);
+}
+
+test "a prefab's errors are reported by its own bake, and once by a scene that uses it" {
+    const p = try Project.init();
+    defer p.deinit();
+    try p.write("props/bad.scene.zon", ".{ .root = .{ .name = \"Bad\", .colour = 1 } }");
+    try p.write("levels/a.scene.zon", ".{ .root = .{ .name = \"A\", .children = .{ .{ .name = \"X\", .instance = \"props/bad.scene.zon\" } } } }");
+    try p.write("levels/b.scene.zon", ".{ .root = .{ .name = \"B\", .children = .{ .{ .name = \"Y\", .instance = \"levels/a.scene.zon\" } } } }");
+    const r = try p.bake();
+    try testing.expectEqual(lib.Status.errors, r.outcome.status);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, r.err, "unknown object field 'colour'"));
+    try testing.expect(std.mem.find(u8, r.err, "levels/a.scene.zon:1:71: error: 'props/bad.scene.zon' has errors") != null);
+    try testing.expect(std.mem.find(u8, r.err, "levels/b.scene.zon:1:71: error: 'levels/a.scene.zon' has errors") != null);
+    try testing.expectEqual(@as(u32, 3), r.outcome.errors);
+}
+
+test "a cached prefab used deeper still counts against the nesting limit" {
+    const p = try Project.init();
+    defer p.deinit();
+    var buf: [256]u8 = undefined;
+    // d0 -> d1 -> ... -> d8: nine levels, the most a scene may use.
+    for (0..scene_bake.max_depth + 1) |i| {
+        const text = if (i == scene_bake.max_depth)
+            try std.fmt.bufPrint(&buf, ".{{ .root = .{{ .name = \"D{d}\" }} }}", .{i})
+        else
+            try std.fmt.bufPrint(&buf, ".{{ .root = .{{ .name = \"D{d}\", .children = .{{ .{{ .name = \"N\", .instance = \"d{d}.scene.zon\" }} }} }} }}", .{ i, i + 1 });
+        try p.write(try std.fmt.allocPrint(p.arena.allocator(), "d{d}.scene.zon", .{i}), text);
+    }
+    // `top` meets d1 first (cached, shallow), then d0, whose d1 would be a tenth level.
+    try p.write("top.scene.zon", ".{ .root = .{ .name = \"Top\", .children = .{ .{ .name = \"X\", .instance = \"d1.scene.zon\" }, .{ .name = \"Y\", .instance = \"d0.scene.zon\" } } } }");
+    const r = try p.bake();
+    try testing.expectEqual(lib.Status.errors, r.outcome.status);
+    try testing.expect(std.mem.find(u8, r.err, "nest deeper than 8 levels through 'd1.scene.zon'") != null);
+    try testing.expectEqual(@as(u32, 1), r.outcome.errors);
+}
+
 test "an override equal to the inherited value is a warning, kept with the cached object" {
     const p = try Project.init();
     defer p.deinit();
@@ -304,6 +368,9 @@ const cases = [_]Case{
     .{ .file = "a.scene.zon", .text = ".{ .root = .{ .name = \"A\", .children = .{ .{ .name = \"V\", .mount = \"A\" } } } }", .expect = "error: `mount` places a child inside an instance or a variant" },
     .{ .file = "a.scene.zon", .text = ".{ .root = .{ .name = \"A\", .children = .{ .{ .name = \"B\", .children = .{ .{ .name = \"S\", .exported = true } } }, .{ .name = \"C\", .children = .{ .{ .name = \"S\", .exported = true } } } } } }", .expect = "error: two exported objects are named 'S' ('B/S' and 'C/S')" },
     .{ .file = "a.scene.zon", .text = ".{ .root = .{ .name = \"A\", .overrides = .{} } }", .expect = "error: `overrides` change an instance or a variant" },
+    .{ .file = "a.scene.zon", .text = ".{ .root = .{ .name = \"A\", .children = .{ .{ .name = \"X\", .instance = \"props/brazier.scene.zon\", .overrides = .{ .mesh = .{} } } } } }", .expect = "error: mesh.asset is required" },
+    .{ .file = "a.scene.zon", .text = ".{ .root = .{ .name = \"A\", .children = .{ .{ .name = \"index\", .exported = true } } } }", .expect = "error: 'index' cannot be exported under the name 'index'" },
+    .{ .file = "a.scene.zon", .text = ".{ .root = .{ .name = \"A\", .door = .{ .target = \"B/\" }, .children = .{ .{ .name = \"B\" } } } }", .expect = "error: object reference 'B/' points nowhere from ''" },
     .{ .file = "a.scene.zon", .text = ".{ .root = .{ .name = \"A\" ", .expect = "a.scene.zon:1:" },
 };
 

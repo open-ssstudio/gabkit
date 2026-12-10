@@ -46,9 +46,7 @@ const object_fields = [_][]const u8{ "name", "position", "rotation", "scale", "a
 /// The deepest chain of `.instance` and `.extends` a scene may use.
 pub const max_depth = 8;
 
-fn isObjectRef(comptime T: type) bool {
-    return T == gk_scene.ObjectRef;
-}
+const isObjectRef = gk_scene.isObjectRef;
 
 fn isAssetRef(comptime T: type) bool {
     return @typeInfo(T) == .@"struct" and @hasDecl(T, "gk_scene_asset_kinds");
@@ -119,22 +117,47 @@ fn Baker(comptime game: anytype) type {
 
         const PendingRef = struct { path: []const u8, loc: []const u8 };
 
+        /// An expanded scene file, null after errors, and how many levels of `.instance` and `.extends` it spans
+        /// (1 for a file that uses none), so a cached file used deeper still counts against `max_depth`.
+        const Template = struct { node: ?*Node, height: usize };
+
         const Invalid = error{ Invalid, OutOfMemory };
 
         const State = struct {
             c: *kinds.Context,
             a: Allocator,
             docs: std.StringHashMapUnmanaged(?*Doc) = .empty,
-            templates: std.StringHashMapUnmanaged(?*Node) = .empty,
+            templates: std.StringHashMapUnmanaged(Template) = .empty,
+            /// The deepest `chain` length reached so far by the template being built (for `Template.height`).
+            reach: usize = 0,
+            /// Errors found in other scene files, not reported here: each file reports its own when it is baked.
+            hidden: u32 = 0,
             chain: std.ArrayList([]const u8) = .empty,
             refs: std.ArrayList(PendingRef) = .empty,
             deps: std.ArrayList([]const u8) = .empty,
             notes: std.ArrayList(u8) = .empty,
             failed: bool = false,
 
+            /// Reports an error in this scene's own file. One in a file it instances or extends is only counted; the
+            /// reference to that file reports it once (`template`), and the file's own bake has the details.
             fn err(s: *State, loc: []const u8, comptime fmt: []const u8, args: anytype) void {
-                s.c.diags.err(loc, fmt, args);
                 s.failed = true;
+                if (!s.isOwn(loc)) {
+                    s.hidden += 1;
+                    return;
+                }
+                s.c.diags.err(loc, fmt, args);
+            }
+
+            /// An error reported wherever it is: a cycle or a depth limit belongs to the scene being baked.
+            fn errHere(s: *State, loc: []const u8, comptime fmt: []const u8, args: anytype) void {
+                s.failed = true;
+                s.c.diags.err(loc, fmt, args);
+            }
+
+            fn isOwn(s: *State, loc: []const u8) bool {
+                const own = s.c.asset.path;
+                return std.mem.startsWith(u8, loc, own) and (loc.len == own.len or loc[own.len] == ':');
             }
 
             fn invalid(s: *State, loc: []const u8, comptime fmt: []const u8, args: anytype) Invalid {
@@ -144,8 +167,7 @@ fn Baker(comptime game: anytype) type {
 
             fn warn(s: *State, loc: []const u8, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
                 // Each file reports its own warnings when it is baked; a scene that instances it would only repeat them.
-                const own = s.c.asset.path;
-                if (!(std.mem.startsWith(u8, loc, own) and loc.len > own.len and loc[own.len] == ':')) return;
+                if (!s.isOwn(loc)) return;
                 const msg = try std.fmt.allocPrint(s.a, fmt, args);
                 s.c.diags.addMessage(.warn, loc, msg);
                 try s.notes.print(s.a, "{s}: warning: {s}\n", .{ loc, msg });
@@ -199,8 +221,8 @@ fn Baker(comptime game: anytype) type {
                     _ = std.zon.parse.fromSlice(struct {}, .{ .gpa = s.a, .arena = s.a, .source = source, .diagnostics = &diag, .ignore_unknown_fields = true }) catch {};
                     var text: std.Io.Writer.Allocating = .init(s.a);
                     text.writer.print("{f}", .{diag.fmt(path)}) catch return error.OutOfMemory;
-                    s.c.diags.addTextLines(path, .err, text.written());
                     s.failed = true;
+                    if (own) s.c.diags.addTextLines(path, .err, text.written()) else s.hidden += 1;
                     return null;
                 }
                 return d;
@@ -215,18 +237,33 @@ fn Baker(comptime game: anytype) type {
                     var w: std.Io.Writer.Allocating = .init(s.a);
                     for (s.chain.items[i..]) |q| w.writer.print("{s} -> ", .{q}) catch return error.OutOfMemory;
                     w.writer.print("{s}", .{path}) catch return error.OutOfMemory;
-                    s.err(from, "instances and variants form a cycle: {s}", .{w.written()});
+                    s.errHere(from, "instances and variants form a cycle: {s}", .{w.written()});
                     return null;
                 };
-                if (s.templates.get(path)) |t| return t;
-                if (s.chain.items.len > max_depth) {
-                    s.err(from, "instances and variants nest deeper than {d} levels at '{s}'", .{ max_depth, path });
+                // The scene being baked is level 1; it may nest `max_depth` levels below it.
+                const level = s.chain.items.len + 1;
+                if (s.templates.get(path)) |t| {
+                    if (t.node != null and level - 1 + t.height > max_depth + 1) {
+                        s.errHere(from, "instances and variants nest deeper than {d} levels through '{s}'", .{ max_depth, path });
+                        return null;
+                    }
+                    s.reach = @max(s.reach, level - 1 + t.height);
+                    return t.node;
+                }
+                if (level > max_depth + 1) {
+                    s.errHere(from, "instances and variants nest deeper than {d} levels at '{s}'", .{ max_depth, path });
                     return null;
                 }
                 try s.chain.append(s.a, path);
                 defer _ = s.chain.pop();
+                const outer_reach = s.reach;
+                const hidden_before = s.hidden;
+                s.reach = level;
                 const result = try s.buildDoc(path, from);
-                try s.templates.put(s.a, path, result);
+                const height = s.reach - (level - 1);
+                s.reach = @max(outer_reach, s.reach);
+                try s.templates.put(s.a, path, .{ .node = result, .height = height });
+                if (result == null and s.hidden != hidden_before and !std.mem.eql(u8, path, s.c.asset.path)) s.err(from, "'{s}' has errors; they are reported where that scene is baked", .{path});
                 return result;
             }
 
@@ -583,6 +620,7 @@ fn Baker(comptime game: anytype) type {
                         return s.invalid(vloc, "override '{s}': '{s}' has no {s} component; an override changes a component the object has (add it in the prefab)", .{ address, target.name, field })));
                     const before = p.*;
                     try s.setPath(d, T, p, segs.items[1..], val, address);
+                    try s.checkRequired(T, p, field, vloc);
                     if (try s.sameValue(T, &before, p)) try s.warn(vloc, "override '{s}' sets the value the object already has", .{address});
                 };
             }
@@ -624,13 +662,18 @@ fn Baker(comptime game: anytype) type {
                 return s.invalid(vloc, "'{s}': cannot address '.{s}' inside a {s}", .{ what, segs[0], @typeName(T) });
             }
 
+            /// The `scene_required` asset fields of a component are set.
+            fn checkRequired(s: *State, comptime T: type, p: *const T, name: []const u8, loc: []const u8) Invalid!void {
+                if (@hasDecl(T, "scene_required")) inline for (T.scene_required) |field| {
+                    if (@field(p.*, field).id == 0) return s.invalid(loc, "{s}.{s} is required", .{ name, field });
+                };
+            }
+
             fn parseComp(s: *State, d: *Doc, ci: usize, val: Zoir.Node.Index) Invalid!*anyopaque {
                 inline for (types, 0..) |T, i| if (i == ci) {
                     const p = try s.a.create(T);
                     p.* = try s.parseValue(d, T, val, names[i]);
-                    if (@hasDecl(T, "scene_required")) inline for (T.scene_required) |field| {
-                        if (@field(p.*, field).id == 0) return s.invalid(s.where(d, val), "{s}.{s} is required", .{ names[i], field });
-                    };
+                    try s.checkRequired(T, p, names[i], s.where(d, val));
                     return p;
                 };
                 unreachable;
@@ -679,6 +722,7 @@ fn Baker(comptime game: anytype) type {
                     return t;
                 }
                 switch (@typeInfo(T)) {
+                    .void => return {},
                     .bool => return switch (node) {
                         .true => true,
                         .false => false,
@@ -838,7 +882,7 @@ fn Baker(comptime game: anytype) type {
                 if (p.index == gk_scene.ObjectRef.none) return;
                 const ref = s.refs.items[p.index];
                 p.index = resolveRef(flat, owner, ref.path) orelse {
-                    s.err(ref.loc, "object reference '{s}' points nowhere from '{s}'", .{ ref.path, flat[owner].path });
+                    s.errHere(ref.loc, "object reference '{s}' points nowhere from '{s}'", .{ ref.path, flat[owner].path });
                     return;
                 };
                 return;
@@ -868,7 +912,8 @@ fn Baker(comptime game: anytype) type {
             var cur = owner;
             var it = std.mem.splitScalar(u8, path, '/');
             while (it.next()) |seg| {
-                if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+                if (seg.len == 0) return null;
+                if (std.mem.eql(u8, seg, ".")) continue;
                 if (std.mem.eql(u8, seg, "..")) {
                     if (cur == 0) return null;
                     cur = flat[cur].parent;
@@ -902,11 +947,23 @@ fn Baker(comptime game: anytype) type {
                 };
             }
 
+            // Keys are 64-bit hashes of the paths: two paths with one key cannot be told apart at run time.
+            var by_key: std.AutoHashMapUnmanaged(u64, []const u8) = .empty;
+            for (flat.items) |f| {
+                const got = try by_key.getOrPut(s.a, gk_scene.keyOf(f.path));
+                if (got.found_existing) {
+                    s.err(c.asset.path, "objects '{s}' and '{s}' have the same key (a 64-bit hash collision); rename one", .{ got.value_ptr.*, f.path });
+                } else got.value_ptr.* = f.path;
+            }
+
             // Exported names, unique.
             const Export = struct { name: []const u8, index: u32, key: u64 };
             var exports: std.ArrayList(Export) = .empty;
             for (flat.items, 0..) |f, i| {
                 if (!f.node.exported) continue;
+                // The generated `Exported` enum has these two functions.
+                if (std.mem.eql(u8, f.node.name, "index") or std.mem.eql(u8, f.node.name, "key"))
+                    s.err(c.asset.path, "'{s}' cannot be exported under the name '{s}', which the generated `Exported` enum uses for a function; rename it", .{ f.path, f.node.name });
                 for (exports.items) |e| if (std.mem.eql(u8, e.name, f.node.name)) {
                     s.err(c.asset.path, "two exported objects are named '{s}' ('{s}' and '{s}'); exported names must be unique", .{ f.node.name, flat.items[e.index].path, f.path });
                 };

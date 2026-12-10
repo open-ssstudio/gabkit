@@ -181,7 +181,8 @@ const assets = gabkit.addAssets(b, gabkit_dep, .{
 ```
 
 `addAssets` builds `gk-asset-bake` with that file (once per build, shared by every profile), and the file can import
-`gk_scene`. Without `.scene_components` a scene can use the built-in components only. A component name cannot be a
+`gk_scene`. A text field is a `gk_scene.Text(N)`, written as a string of at most `N` bytes; a union field is written as
+`.variant` for a variant without a value or `.{ .variant = value }`. Without `.scene_components` a scene can use the built-in components only. A component name cannot be a
 built-in one or an object field name (a compile error in the baker). A game that also has its own config schemas builds
 its own baker ([assets.md](assets.md) "In a game's build").
 
@@ -204,9 +205,15 @@ Errors:
 - A `mount` that does not exist; a mounted child whose name an inherited object already has; a component added on an
   instance whose root already has it.
 - An asset that is missing or of the wrong kind; an `ObjectRef` that points nowhere; a required asset left empty.
-- Two exported objects with one name.
+- Two exported objects with one name, or an exported object named `index` or `key` (the generated enum's functions).
+- Two object paths with one 64-bit key (a hash collision): the message names both.
 
 Warning: an override that sets the value the object already has. A hand edit or a changed prefab is the usual cause.
+
+Each file reports its own problems when it is baked. A scene that instances or extends a file with errors reports one
+line, at its reference: `'props/bad.scene.zon' has errors; they are reported where that scene is baked`. A cycle, the
+nesting limit and an object reference that points nowhere are reported by the scene being baked, since they depend on
+how it uses the file.
 
 ### Agent tools
 
@@ -279,7 +286,7 @@ const i = scene.find(gk_scene.keyOf("Keep1/Glow")); // ?u32
 | `len()`, `object(i)` | Objects: `parent`, `subtree_end`, `key`, `local` (`Trs`), `active`, `exported`, `origin` (asset id of the file the object came from) |
 | `find(key)` | Binary search of the key column |
 | `worldTransforms(root, out)` | `out[i]` = parent's world matrix × local, from a root placement, in one pre-order pass |
-| `components(set, .name)` | An iterator of `{ object, value }` rows. The first call decodes and checks every row; `error.SchemaMismatch` when the table was baked from a type with another layout (rebake). An absent table is an empty iterator |
+| `components(set, .name)` | An iterator of `{ object, value }` rows; `at(r)` reads any row and a copy restarts it. Each call decodes and checks every row (O(rows)), so call it at load and keep the iterator, not once per frame. `error.SchemaMismatch` when the table was baked from a type with another layout (rebake), `error.CorruptData` for a bad value or an object reference past the scene. An absent table is an empty iterator |
 | `count(set, .name)` | The rows of one component, to check room before spawning |
 | `contentHash()`, `structureHash()` | Pin the content in a replay; detect a blob whose objects moved |
 
