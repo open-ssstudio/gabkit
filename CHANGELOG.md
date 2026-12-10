@@ -4,6 +4,7 @@
 
 ### Added
 
+- **Android performance hint session (ADPF).** The host reports each frame's CPU work (without swapchain, present and fence waits) to the system against the frame cap's period, so the system sets CPU clocks to fit. On by default, a no-op on desktop, iOS and Android below API 33; `Config.power.performance_hints = false` or `host.power.hint.setEnabled(false)` turns it off, and `Config.power.hint_power_efficiency` opts into efficiency cores on API 35. `gk-ctl get power` has a `hint` object. Not yet run on a phone (`docs/host.md` "Performance hint session").
 - **Shadow strength.** `Sun.shadow_strength` and `Light3d.shadow_strength` (0 to 1, default 1) lighten the sun's and a shadowed light's shadow toward the lit pixel, so a game no longer has to raise the ambient light to fake it. The default renders the same pixels as before. `crowd-demo --night --shadow-strength S` shows it (`docs/3d.md` "Shadow strength").
 
 ### Changed

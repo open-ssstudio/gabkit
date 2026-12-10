@@ -5843,12 +5843,54 @@ pauses the mixer in `.background` and resumes it in `.foreground` (a game that p
 game does both itself). Saving in the background: `engine.saves` writes the game's declared `Save` (docs/engine.md "Saves").
 
 **Agent control.** `gk-ctl get power` answers
-`{"thermal":"moderate","thermal_status":2,"headroom":0.71,"battery_pct":83,"battery":"on_battery","age_ms":420,"samples":912,"headroom_nan":1,"headroom_asks":91}`
-(`null` for what is unknown; `samples`, `headroom_nan` and `headroom_asks` count since start). Wire contract: `docs/formats/agent-control.md`.
+`{"thermal":"moderate","thermal_status":2,"headroom":0.71,"battery_pct":83,"battery":"on_battery","age_ms":420,"samples":912,"headroom_nan":1,"headroom_asks":91,"hint":{"state":"active","target_ns":16666667,"last_ns":4712000,"reports":5120,"failures":0}}`
+(`null` for what is unknown; `samples`, `headroom_nan` and `headroom_asks` count since start; `hint` is the performance hint session, next section). Wire contract: `docs/formats/agent-control.md`.
 
 **Profiler.** The three `power.*` plots (see "Frame profiler") are recorded every frame in a profiler build, -1 when unknown.
 
-Sampling can be switched off with `.power = .{ .enabled = false }`: no thread, every reading `.unknown`.
+Sampling can be switched off with `.power = .{ .enabled = false }`: no thread, every reading `.unknown`. The Android performance hint session (next section) is separate: `.power = .{ .performance_hints = false }` turns that off.
+
+### Performance hint session
+
+On Android the host tells the system how much CPU work each frame takes, so the system can set CPU clocks to fit the frame
+instead of guessing from load history (Android Dynamic Performance Framework, ADPF, the performance hint API). A phone shares one
+power and heat budget between CPU and GPU, so a clock the frame does not need is heat the GPU cannot use, and a heavy CPU frame
+gets its clock before the deadline instead of after a miss. It is on by default and needs nothing from the game.
+
+- **What is reported.** One session holds the frame thread (everything per frame, `tick` to present, runs on SDL's main thread; the
+  audio thread stays out). The target is one frame period: the frame cap, or the display rate when uncapped, or the display rate
+  when that is slower than the cap (`perf_hint.targetFor`). Each frame reports the thread's time in `advance` minus the time it was
+  blocked in the swapchain acquire, the presenting submit and frame fence waits. The waits are idle time: counting them would ask for
+  high clocks forever on a vsync-bound frame. A frame that returns early (minimized, stopped) reports nothing.
+- **Cost.** NDK C calls only (`APerformanceHint_*` in `libandroid.so`, API 33, looked up with `dlsym` so `min_sdk` 29 still loads).
+  No JNI and no allocation per frame; the report is one call into the system service, and the wait stamps are one atomic load each
+  when no session is open. A session is created on the first frame, which is the thread that is registered.
+- **Lifecycle.** The target follows `host.power.setFrameCap`, `setUncapped` and display mode changes. Going to the background closes
+  the session and the first frame after the app is back opens a new one. A GPU measurement (`uncap_when_measuring`) has no target,
+  so no session. If the platform refuses to create a session it is not retried.
+- **Switches.** `Config.power.performance_hints` (default true) turns it off for the whole run, and `host.power.hint.setEnabled(bool)`
+  switches it at run time (a settings toggle, or an A/B on a device). It is independent of `Config.power.enabled`, which only controls
+  the sampler thread. `Config.power.hint_power_efficiency` (default false) also calls `setPreferPowerEfficiency` (API 35), which lets
+  the system run the frame thread on efficiency cores: it saves power on a light game and can cost frame time on a busy one, so
+  measure before turning it on.
+- **Everywhere else.** Desktop, iOS and Android below API 33 do nothing: `hint.state` reads `unsupported`.
+- **`gk-ctl get power`** has a `hint` object: `{"state":"active","target_ns":16666667,"last_ns":4712000,"reports":5120,"failures":0}`.
+  `state` is `off`, `unsupported`, `failed` (the platform refused a session), `idle` (enabled, no session now) or `active`;
+  `last_ns` is the last reported work; `failures` counts calls the system answered with an error.
+- **Headroom.** The thermal headroom stays in `host.power.status()` (above): the hint session needs no input from it, and the
+  system uses its own thermal state when it sets clocks. A game that wants to act on headroom reads it as before (`engine.thermal`).
+- **Prior art taken.** Android's guide (one session per group of threads, report each frame's measured CLOCK_MONOTONIC work time, update
+  the target only when the frame rate changes, no affinity or busy loop) and Unreal's ADPF plugin (a session per thread reporting its
+  busy time against the maximum-fps target). Not taken: the GPU duration of `reportActualWorkDuration2` (API 35), because a release
+  build has no per-frame GPU time (only profiler builds measure it); Unity Adaptive Performance's automatic quality scalers, because the
+  game owns its look (`engine.thermal` stays opt-in); the Java `PerformanceHintManager` for API 31 and 32, because JNI on the frame
+  thread costs more than it buys on a minority of old devices. Godot has no ADPF.
+- **To check on the device** (a later stage, not verified on a phone): `gk-ctl get power` shows `hint.state` `active`, `target_ns` at
+  the cap's period and `reports` growing by the frame rate; `last_ns` is close to the profiler's `cpu_ms` (`gk-ctl profile 600`).
+  `adb shell dumpsys performance_hint` lists the session where the build has it. To measure the benefit run the same scene for 15
+  minutes with `host.power.hint.setEnabled(true)` and `(false)` interleaved, and compare `cpu_ms`, `frame_ms` p95, headroom and battery
+  percentage; a perfetto trace with `cpu_frequency` shows the clock change. Some vendors' power HALs ignore the hints, so the gain can
+  be nothing.
 
 ### Haptics
 
