@@ -109,7 +109,8 @@ pub const Finger = struct { id: u8, phase: FingerPhase, pos: Vec2, pressure: f32
   warning. `pos` is in drawable pixels, like pointer events. `pressure` is SDL's for a finger and 1 for the mouse and
   scripts. There is no timestamp: a game counts ticks.
 - Order: for a contact that is the UI pointer, its `pointer_*` event comes first, then its `.finger`. `.finger` skips
-  the dev tools; a press they consumed is `captured`.
+  the dev tools; a press they consumed is `captured`, and so is a finger that lands on the dev UI while another contact is
+  the pointer. The dev tools' own touch gesture (`docs/devtools.md` "Dev tools by touch") sees every touch before the game does.
 - `const held = ctx.fingers.active(); for (held.slice()) |f| ...` lists the contacts held now (a fixed table, no allocation;
   keep the `active()` result in a variable, `slice()` points into it). It is for presentation: derive
   game state from `Event.finger`, which the rewind history logs (appended after `.sdl`, so the tags of the other events

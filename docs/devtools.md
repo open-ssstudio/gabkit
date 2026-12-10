@@ -77,6 +77,77 @@ and `.ctrl_e`, up to four at once. The list replaces F1, so name `.f1` to keep i
 again. `dev.setToggleKeys` changes it later. The keys arrive through the host's own event path, so the game needs no SDL event filter. The File menu and the
 hotkeys hint show the first key. The backtick, Ctrl+S, Ctrl+F and F3 stay as they are. F8 saves a play-test mark (`Options.mark_key`, "Play-test mark"), unless it is a toggle key.
 
+### Dev tools by touch
+
+A phone has no F1. Hold three fingers still on the screen for 0.6 seconds and the dev tools open, in a layout made for
+fingers. The same gesture closes them. It is on by default in every build that has the dev tools, needs no
+`app.Config.fingers`, and works on a touch screen of a desktop too. A game that holds three still fingers in its own play,
+or does not want the gesture, sets it:
+
+```zig
+try game.dev.init(ctx.gpa, .{ .touch_open = .{ .fingers = 4, .hold = 0.8, .slop_mm = 4 } }); // four fingers, 0.8 s
+try game.dev.init(ctx.gpa, .{ .touch_open = null });                                          // no gesture
+```
+
+`fingers` is 2 to 5, `hold` is in seconds and `slop_mm` is how far a finger may drift (millimetres, from the screen's DPI).
+A bad value is `error.InvalidTouchGesture`.
+
+**What does not open them.** The gesture needs exactly `fingers` fingers down, all within the slop of where they landed,
+for the whole hold, counted from the last landing. A finger that lifts, drifts, or one more that lands spoils the attempt
+until every finger is up. So a one-finger tap, a long press, a drag, a pinch and a three-finger swipe never open the
+tools. The mouse and a pen are not fingers here.
+
+**What the game sees.** Until the gesture completes the fingers reach the game as usual: the first is a `pointer_down`,
+every one is an `Event.finger` (with `Config.fingers`). When it completes the game gets a `pointer_cancel` and a `cancel`
+for each held finger, the same as a focus loss, and then nothing more of those fingers until all are lifted: not their
+moves, their ups, or a finger that lands in between. A game that must not even see the start of the hold sets a gesture
+with more fingers than its own play uses.
+
+**While the tools are open** a finger over a window, a strip or an open menu belongs to the dev tools. The game gets no
+`pointer_*` for it, and an `Event.finger` for it is `captured` (also a second finger, which never raised `pointer_*`
+anyway). A finger on the game, away from every window and strip, is the game's as before.
+
+**The touch layout.** The dev UI is drawn at a zoom so that its controls fit a finger: `Options.touch_ui` is `.auto` (the
+touch layout on Android and iOS, and on any device where the gesture opened the tools; F1 on a desktop keeps the desktop
+layout), `.always` (to see the phone layout on a desktop, for example with `--gk-device`) or `.never`. `Options.touch_scale`
+is the zoom (device pixels per dev UI pixel, 1 to 16); null takes the screen's DPI divided by 100, between 1 and 4, which
+makes the 24 px menu bar about 6 mm tall on a phone, but never so large that the canvas is under 340 px wide (a 1080 px
+portrait phone gets 3.2, which is 4.7 mm at 400 DPI, so that the Console's filter row and the Tunables window fit). A desktop at 96 DPI stays at 1. In the touch layout:
+
+- The toolbar has a close button at its left end (the tooltip says "Close the dev tools"). File > Close dev tools works too.
+- A window's resize band is 10 px each side of its edge instead of 3 and 2, so a finger can grab it. Drag a window by its
+  title bar as before (it starts after 5 px, which is 5 zoomed pixels).
+- Scroll by dragging: the Tunables grid and the game windows (a drag past 10 px scrolls with inertia and does not click the
+  row under the finger), the Console log, the World list and the Profiler's call tree (a drag past 6 px scrolls them a row
+  at a time, dragging down shows what is above). A tap on a row, a button or a field does what a click does.
+- A tap on a text field shows the on-screen keyboard. While it is up the dev UI shrinks to the part of the screen above it,
+  so the Console prompt stays in sight, and grows back when it goes. A window that was clamped into the smaller area is
+  part of the layout from then on.
+- The toolbar is about 480 canvas pixels of buttons, and a portrait phone is 340 wide, so the buttons past Bookmarks (the
+  Quality list, Capture, Save and the Console) are cut off there. Everything on the toolbar is also in the menus (Save in
+  File, the windows in View, Capture in Tools), or use landscape. The Profiler is 360 wide at the least, a little more than
+  that canvas.
+
+**Without a touch screen.** `.always` with `touch_scale` shows the layout on a desktop with the mouse. A game with
+`Config.fingers` can run the gesture from a script or live: `gk-ctl finger down 0 300,300`, `finger down 1 400,300`,
+`finger down 2 500,300`, then `wait 45 frames` (the script's `.wait_frames`), and `finger up` for each. Under a fixed step
+the hold counts frames, so the run is the same on every machine. A game without `Config.fingers` cannot script fingers, and
+uses F1.
+
+**Device check (not yet run on a device).** On a phone with a dev build of a game that attaches the dev tools:
+
+1. Hold three fingers on the game for a second. The tools open in a large layout, and the game only cancels its touch.
+   Lift the fingers: the game does not react to the lift.
+2. Tap and drag in the game with one and two fingers, and swipe with three: the tools stay closed.
+3. Open the tools. Read the menu bar, the toolbar and a Tunables row with a thumb: every target is easy to hit (about 6 mm).
+4. Tap the close button: the tools close. Open them again with the gesture, and close them with the gesture too.
+5. Drag the Tunables grid up and down with a finger, then the Console log, then open World and drag its list.
+6. Drag a window by its title bar and resize it by an edge with one finger.
+7. Tap the Console, tap its prompt: the keyboard comes up and the Console stays above it. Type `help`, press Enter, dismiss
+   the keyboard.
+8. Touch a value row and the game at once with two fingers: the game gets only the touch that is not on the tools.
+9. Rotate the phone with the tools open.
+
 ### Game windows
 
 `dev.window(name, options, context, callback)` adds a window of the game's own to the shell. One call adds one panel; the
@@ -142,7 +213,7 @@ composites over the game, so the game's own text engine and UI are unaffected.
 
 | Key | Action |
 |---|---|
-| **F1** (or `toggle_keys`) | Show or hide everything: the strips and every open window; over the Console shown alone, close it |
+| **F1** (or `toggle_keys`), or three fingers held still ("Dev tools by touch") | Show or hide everything: the strips and every open window; over the Console shown alone, close it |
 | **`** (backtick) | Open or close the Console window (a folded Console unfolds); with the shell closed it opens the Console alone over the game |
 | **Ctrl+S** | Save overrides (while the shell or the Console is visible) |
 | **Ctrl+F** | Open and raise the Tunables window and focus its search field |
@@ -684,3 +755,6 @@ window screenshots (including `world-root-*.png` and `world-crates-*.png`, the W
 `game-window-*.png`, `tabs-*.png`, `snapped-*.png` and `mixed-*.png` for the game window, tabs and docks) at that window size to `artifacts/devui`, runs the same docking checks and makes the same allocation check. The
 four standard sizes are 960x640, 1920x1080, 540x1080 and 2560x1440. `zig build horde-devtools-bin`
 installs the Debug executable for `--gk-listen` sessions.
+`zig build horde-devtools -- --check --devtools-shots 1080x2400 --devtools-touch 3.2` shows the touch layout at a phone's size
+and zoom: it opens the shell with the three-finger gesture (scripted `finger` steps), shows the Profiler, World and the game
+window, and closes the tools with the same gesture. It writes `artifacts/devui/touch-*.png`.
