@@ -473,7 +473,7 @@ const Window = struct {
                 .transform = o.local,
                 .rotation_hint = o.euler,
                 .components = .{ .mesh = if (file.*) |f| .{
-                    .asset_path = .{ .root = w.doc_root, .relative = w.catalog.files.items[f].relative },
+                    .asset_path = .{ .root = @intCast(w.doc_root), .relative = w.catalog.files.items[f].relative },
                     .metallic = o.mesh.?.metallic,
                     .roughness = o.mesh.?.roughness,
                 } else null },
