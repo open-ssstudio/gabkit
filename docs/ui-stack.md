@@ -670,19 +670,23 @@ One engine for all text, every script, English included. The U3 [text implementa
   delivers hover, wheel and cursor shapes behind `Config.hover_and_wheel` ([host](host.md#mouse-hover-wheel-and-cursors)).
 
   **Pad and directional navigation.** `Controls.nav(Nav)` is the entry for a gamepad or a keyboard: `up`, `down`, `left`, `right`, `activate`
-  and `back` (`gk_ui_policy.input.Nav`, the same type as `host.pad.Nav`; [host](host.md#gamepads) maps the pad and the keys to it). A direction
-  moves the focus to the nearest focusable control that lies further that way (its centre and far edge beyond the focused one's). A candidate that
-  overlaps the focused one across the direction always beats one that does not, so a grid with a gap moves straight over it and never to a diagonal;
-  among the rest the gap along the direction plus a quarter of the offset between centres decides. Nothing wraps, a modal popup keeps the search
-  inside it, and the target is scrolled into view. With no focus yet the first control (tree order) takes it, and a pointer press never focuses, so
-  a mouse or a finger shows no focus. A control that uses the direction keeps it: a slider along its axis, a list view's rows, a tree view's keys,
-  an open menu. `activate` is Enter on the focused control (`navUp(.activate)` is the key release, for a hold or repeat button), and `back`
-  closes the top menu, popup or tooltip or ends a text input's focus, returning false when there was nothing to close so the game goes back
-  itself (`back` is not an `EventKind`: a new member would break every exhaustive `switch`). `Config.arrow_focus` (off by default) lets `key`
-  move the focus with the arrow keys no control used, not with modifiers and not in a text input. The focus is the existing `focused` state. Taken
-  from Unity's automatic navigation and Godot's focus neighbours (nearest in the direction, scrolled into view), and from the spatial navigation
-  proposals of the web (aligned candidates first). There is no `.ui.zon` neighbour override, so the format is unchanged: `focus(id)` before `nav`
-  sends a direction somewhere else.
+  and `back` (`gk_ui_policy.input.Nav`, the same type as `host.pad.Nav`; [host](host.md#gamepads) maps the pad and the keys to it, and
+  `navKey` is `nav` for a step that came from the keyboard). A direction moves the focus to the nearest focusable control that lies further that
+  way (its centre and far edge beyond the focused one's). A candidate that overlaps the focused one across the direction always beats one that
+  does not (the pair is compared, so a grid with a gap moves straight over it and never to a diagonal); among the rest the gap along the direction
+  plus a quarter of the offset between centres decides. Nothing wraps, the target is scrolled into view, and a node hidden through an ancestor
+  is not a candidate. A modal popup keeps the search inside it, and a focus that sits outside the open modal is dropped (`navigate` and `key`
+  both do it), so the next move starts at the first control inside. With no focus yet the first control (tree order) takes it, and a pointer press
+  never focuses, so a mouse or a finger shows no focus. A control that uses the direction keeps it only while it does something: a slider along its
+  axis, a list view's rows and a tree view's keys keep a key that moved the cursor, expanded or collapsed a row, and let the focus go at the ends,
+  on an empty list and on a leaf with left or right; an open menu keeps all of them. `activate` is Enter on the focused control (`navUp(.activate)`
+  is the key release, for a hold or repeat button), and `back` closes the top menu, popup or tooltip or ends a text input's focus, returning false
+  when there was nothing to close so the game goes back itself (`back` is not an `EventKind`: a new member would break every exhaustive `switch`).
+  A focused text input keeps the arrow keys, Enter and Space of the keyboard (`navKey` and `key` leave them to it); a pad can still leave it with
+  `nav`. `Config.arrow_focus` (off by default) lets `key` move the focus with the arrow keys no control used, not with modifiers and not in a text
+  input. The focus is the existing `focused` state. Taken from Unity's automatic navigation and Godot's focus neighbours (nearest in the
+  direction, scrolled into view), and from the spatial navigation proposals of the web (aligned candidates first). There is no `.ui.zon`
+  neighbour override, so the format is unchanged: `focus(id)` before `nav` sends a direction somewhere else.
   `forget(root)` unbinds an item's controls, `rebind()` follows a hot reload, `Config.hit_policy` is passed to every hit
   test and `Config.slop` is in canvas pixels. `zig build controls-demo` in `host/` shows a gallery with `--shot` and a scripted `--check`. Text input exists as
   `TextInput` and `Editor`. `Editor` is a pure text model: a fixed UTF-8

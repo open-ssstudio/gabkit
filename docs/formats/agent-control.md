@@ -139,7 +139,7 @@ time, in the order they arrived. "Step" commands are the scripted steps of
 | `key` | `key`, `shift`, `ctrl`, `alt` | the key-down was delivered |
 | `key_raw` | `code`, `mod` (default 0) | the key-down was delivered |
 | `pad_connect`, `pad_disconnect` | none | the agent's gamepad plugged in or out |
-| `pad_button` | `button` | the button went down; it comes up on the next frame |
+| `pad_button` | `button`, `down` (optional) | without `down` the button went down and comes up on the next frame; `down: true` holds it, `down: false` lets it go |
 | `pad_axis` | `axis`, `amount` (-1 to 1) | the axis was set and stays there |
 | `text` | `text` | the text was delivered; fails when text input is not active |
 | `wait_frames` | `frames` | that many frames passed |
