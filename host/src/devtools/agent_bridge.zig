@@ -253,7 +253,7 @@ fn bookmarkAction(ctx: ?*anyopaque, raw: []const u8, writer: *std.Io.Writer) !vo
             try writer.writeAll("{\"ok\":true,\"bookmarks\":[");
             for (state.list(), 0..) |*e, i| {
                 if (i != 0) try writer.writeByte(',');
-                try std.json.Stringify.value(.{ .name = e.name(), .kind = @tagName(e.kind), .tick = e.tick, .compat = @tagName(e.compat), .loadable = e.compat.loadable(), .note = e.compat.describe(), .file = e.file() }, .{}, writer);
+                try std.json.Stringify.value(.{ .name = e.name(), .kind = @tagName(e.kind), .tick = e.tick, .offset = e.offset, .compat = @tagName(e.compat), .loadable = e.compat.loadable(), .note = e.compat.describe(), .file = e.file() }, .{}, writer);
             }
             try writer.print("],\"more\":{d}}}", .{state.more});
         },
@@ -266,7 +266,8 @@ fn bookmarkAction(ctx: ?*anyopaque, raw: []const u8, writer: *std.Io.Writer) !vo
         },
         .jump => {
             const tick = dev.bookmarkJump(parsed.name) catch |err| return Agent.writeFailure(writer, "rejected", Dev.bookmarkMessage(&text, err, parsed.name), "gk-ctl bookmark list says which files load.");
-            try writer.print("{{\"ok\":true,\"tick\":{d}}}", .{tick});
+            const h = dev.history.?;
+            try writer.print("{{\"ok\":true,\"tick\":{d},\"in_history\":{}}}", .{ tick, h.in_history(h.userdata) });
         },
         .delete => {
             dev.bookmarkDelete(parsed.name) catch |err| return Agent.writeFailure(writer, "rejected", Dev.bookmarkMessage(&text, err, parsed.name), "gk-ctl bookmark list shows the names.");

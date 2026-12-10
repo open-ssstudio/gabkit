@@ -8,7 +8,7 @@ const std = @import("std");
 pub const world_dir = "world";
 /// The extension of a repro file.
 pub const image_suffix = ".gkimg";
-/// What `Dev.bookmarkSave` writes beside its image: the tick the game was at (the history's cursor).
+/// What `Dev.bookmarkSave` writes beside its image: the moment the game was at, as the tick and the log position of the cursor.
 pub const sidecar_suffix = ".bookmark.json";
 /// The most bookmarks the list holds; the newest ones win, and `State.more` counts the rest.
 pub const max_entries = 64;
@@ -27,12 +27,14 @@ pub const Compat = enum {
     other_layout,
     /// Not a World image this build reads (damaged, cut short or another image version).
     unreadable,
+    /// The file's layout signature is longer than the part that was read: opening it decides.
+    unchecked,
     /// Nobody could look: the rewind history is off.
     unknown,
 
     /// True when `Dev.bookmarkJump` may open the file.
     pub fn loadable(c: Compat) bool {
-        return c == .ok or c == .other_build;
+        return c == .ok or c == .other_build or c == .unchecked;
     }
 
     /// One plain sentence for the list and the log; empty for `ok`.
@@ -42,6 +44,7 @@ pub const Compat = enum {
             .other_build => "another build number: it opens, the run may differ",
             .other_layout => "from another build: its World differs, no load",
             .unreadable => "not a World image this build reads",
+            .unchecked => "not checked: opening decides",
             .unknown => "history is off: nothing opens",
         };
     }
@@ -63,10 +66,17 @@ pub const Entry = struct {
     file_len: u16 = 0,
     /// The tick the state was saved at, when its sidecar or mark.json says.
     tick: ?u64 = null,
+    /// Where in the history's log it was saved. A file without one opens at the head.
+    offset: ?u64 = null,
     compat: Compat = .unknown,
     /// File times, newest first in the list.
     mtime: i96 = 0,
     size: u64 = 0,
+
+    fn setMoment(e: *Entry, m: Moment) void {
+        e.tick = m.tick;
+        e.offset = m.offset;
+    }
 
     pub fn name(e: *const Entry) []const u8 {
         return e.name_buf[0..e.name_len];
@@ -85,17 +95,24 @@ pub fn validName(text: []const u8) bool {
     return !std.mem.eql(u8, text, ".") and !std.mem.eql(u8, text, "..");
 }
 
-pub fn writeSidecar(buf: []u8, tick: u64) ![]const u8 {
-    return std.fmt.bufPrint(buf, "{{\"tick\":{d}}}\n", .{tick});
+/// Where a state was saved: the tick, and the position in the history's log, which says which of the records that share
+/// a tick (its frames, events and edits) the moment is after.
+pub const Moment = struct { tick: ?u64 = null, offset: ?u64 = null };
+
+/// Where a saved state is in the run: the tick, and the position of the cursor in the history's log (counted from the log's
+/// first byte, as a repro file counts it). A tick is several records (the tick, then its frame, events and edits), so only the
+/// position names a moment exactly.
+pub const Saved = struct { tick: u64, offset: u64 };
+
+pub fn writeSidecar(buf: []u8, tick: u64, offset: u64) ![]const u8 {
+    return std.fmt.bufPrint(buf, "{{\"tick\":{d},\"offset\":{d}}}\n", .{ tick, offset });
 }
 
-/// The `tick` field of a sidecar or a mark.json; null when the file has none or is not JSON.
-pub fn parseTick(bytes: []const u8) ?u64 {
+/// The `tick` and `offset` fields of a sidecar or a mark.json; each null when the file has none or is not JSON.
+pub fn parseMoment(bytes: []const u8) Moment {
     var scratch: [8192]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
-    const Tick = struct { tick: ?u64 = null };
-    const parsed = std.json.parseFromSliceLeaky(Tick, fixed.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch return null;
-    return parsed.tick;
+    return std.json.parseFromSliceLeaky(Moment, fixed.allocator(), bytes, .{ .ignore_unknown_fields = true }) catch .{};
 }
 
 /// The list and what the window around it remembers. Everything is allocated once, by `create`.
@@ -142,9 +159,12 @@ pub const State = struct {
 
     /// The newest entry called `name`; a bookmark wins over a mark of the same name.
     pub fn find(s: *const State, name: []const u8) ?*const Entry {
-        for ([_]Kind{ .bookmark, .mark }) |kind| {
-            for (s.list()) |*e| if (e.kind == kind and std.mem.eql(u8, e.name(), name)) return e;
-        }
+        return s.findKind(.bookmark, name) orelse s.findKind(.mark, name);
+    }
+
+    /// The entry of this kind called `name`.
+    pub fn findKind(s: *const State, kind: Kind, name: []const u8) ?*const Entry {
+        for (s.list()) |*e| if (e.kind == kind and std.mem.eql(u8, e.name(), name)) return e;
         return null;
     }
 
@@ -183,9 +203,9 @@ pub const State = struct {
             const stat = folder.statFile(io, item.name, .{}) catch continue;
             entry.mtime = stat.mtime.nanoseconds;
             entry.size = stat.size;
-            var side: [64]u8 = undefined;
+            var side: [name_bytes + sidecar_suffix.len]u8 = undefined;
             const side_name = std.fmt.bufPrint(&side, "{s}" ++ sidecar_suffix, .{stem}) catch continue;
-            entry.tick = tickOf(io, folder, side_name);
+            entry.setMoment(momentOf(io, folder, side_name));
             entry.compat = s.judge(io, folder, item.name, inspector);
             s.add(entry);
         }
@@ -213,18 +233,18 @@ pub const State = struct {
             entry.size = stat.size;
             var manifest_buf: [path_bytes]u8 = undefined;
             const manifest = std.fmt.bufPrint(&manifest_buf, "{s}/" ++ mark.manifest_file, .{item.name}) catch continue;
-            entry.tick = tickOf(io, folder, manifest);
+            entry.setMoment(momentOf(io, folder, manifest));
             entry.compat = s.judge(io, folder, state_rel, inspector);
             s.add(entry);
         }
     }
 
-    fn tickOf(io: std.Io, folder: std.Io.Dir, name: []const u8) ?u64 {
+    fn momentOf(io: std.Io, folder: std.Io.Dir, name: []const u8) Moment {
         var buf: [4096]u8 = undefined;
-        const file = folder.openFile(io, name, .{}) catch return null;
+        const file = folder.openFile(io, name, .{}) catch return .{};
         defer file.close(io);
-        const n = file.readPositionalAll(io, &buf, 0) catch return null;
-        return parseTick(buf[0..n]);
+        const n = file.readPositionalAll(io, &buf, 0) catch return .{};
+        return parseMoment(buf[0..n]);
     }
 
     fn judge(s: *State, io: std.Io, folder: std.Io.Dir, name: []const u8, inspector: ?Inspector) Compat {
@@ -232,7 +252,9 @@ pub const State = struct {
         const file = folder.openFile(io, name, .{}) catch return .unreadable;
         defer file.close(io);
         const n = file.readPositionalAll(io, s.prefix, 0) catch return .unreadable;
-        return look.run(look.userdata, s.prefix[0..n]);
+        const verdict = look.run(look.userdata, s.prefix[0..n]);
+        // "Read more" only means something when there is more: a file read whole that ends inside its header is cut short.
+        return if (verdict == .unchecked and n < s.prefix.len) .unreadable else verdict;
     }
 
     /// Adds an entry; when the list is full the oldest one makes room if this one is newer.
@@ -261,10 +283,15 @@ test "devtools bookmarks names follow the history save rule" {
     try std.testing.expect(!validName(&long));
 }
 
-test "devtools bookmarks read the tick of a sidecar and of a mark.json" {
-    var buf: [32]u8 = undefined;
-    try std.testing.expectEqual(@as(?u64, 3410), parseTick(try writeSidecar(&buf, 3410)));
-    try std.testing.expectEqual(@as(?u64, 42), parseTick("{\"note\":\"a \\\"tick\\\":7\",\"tick\":42,\"shot\":null}"));
-    try std.testing.expectEqual(@as(?u64, null), parseTick("{\"tick\":null}"));
-    try std.testing.expectEqual(@as(?u64, null), parseTick("not json"));
+test "devtools bookmarks read the moment of a sidecar and of a mark.json" {
+    var buf: [48]u8 = undefined;
+    const side = parseMoment(try writeSidecar(&buf, 3410, 91234));
+    try std.testing.expectEqual(@as(?u64, 3410), side.tick);
+    try std.testing.expectEqual(@as(?u64, 91234), side.offset);
+    const mark = parseMoment("{\"note\":\"a \\\"tick\\\":7\",\"tick\":42,\"offset\":7,\"shot\":null}");
+    try std.testing.expectEqual(@as(?u64, 42), mark.tick);
+    try std.testing.expectEqual(@as(?u64, 7), mark.offset);
+    try std.testing.expectEqual(@as(?u64, null), parseMoment("{\"tick\":null}").tick);
+    try std.testing.expectEqual(@as(?u64, null), parseMoment("{\"tick\":5}").offset);
+    try std.testing.expectEqual(@as(?u64, null), parseMoment("not json").tick);
 }

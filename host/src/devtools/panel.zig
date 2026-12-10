@@ -185,6 +185,9 @@ const GameView = struct {
     shape: []u64,
     value: []u64,
     shown: usize = 0,
+    /// The name column's divider, drawn over every row: shown only while the window has a value row, or it cuts a button's label.
+    divider: ?Id = null,
+    divider_shown: bool = true,
 };
 
 const Ids = struct {
@@ -515,7 +518,7 @@ pub const Panel = struct {
         try p.controls.setProps(grid, props, p.drop);
         try p.controls.setProps(grid, props[0..0], p.drop);
         try p.controls.setNameWidth(grid, game_name_w);
-        return .{ .grid = grid, .props = props, .shape = shape, .value = value };
+        return .{ .grid = grid, .props = props, .shape = shape, .value = value, .divider = p.screen.runtime.findFrom(grid, "Divider") };
     }
 
     fn freeGameView(p: *Panel, view: GameView) void {
@@ -1989,12 +1992,18 @@ pub const Panel = struct {
         const rows = &p.games[k].rows;
         const view = &p.game_views[k];
         var reshape = rows.len != view.shown;
+        var any_value = false;
         for (rows.slots[0..rows.len], view.props[0..rows.len], view.shape[0..rows.len], 0..) |*slot, *prop, *shown_shape, i| {
             prop.* = propOf(slot);
+            any_value = any_value or slot.shape == .value;
             const shape = shapeOf(slot);
             if (i >= view.shown or shown_shape.* != shape) reshape = true;
             shown_shape.* = shape;
         }
+        if (view.divider) |divider| if (any_value != view.divider_shown) {
+            try p.screen.node(divider).set(.visible, any_value);
+            view.divider_shown = any_value;
+        };
         if (reshape) {
             try p.controls.setProps(view.grid, view.props[0..rows.len], p.drop);
             for (rows.slots[0..rows.len], view.value[0..rows.len]) |*slot, *value| value.* = valueBits(slot);
