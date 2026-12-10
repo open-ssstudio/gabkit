@@ -6014,7 +6014,7 @@ const config: host.app.Config = .{ .init_flags = sdl.SDL_INIT_GAMEPAD, .haptics 
   `Pads`. iOS pads are not built.
 - **Double back.** Some pads also send the system Back key (`SDLK_AC_BACK`, the host's `Event.back`) for their cancel button, so one press of B
   arrives as a pad button and as `Event.back`. Call `Navigator.systemBack()` for `Event.back` and go back only when it returns true: it is false when
-  the pad's cancel just did it, and a pad cancel that follows a system back within 0.15 s gives no step (the window is the clock's, so it needs no `update`). A game that does not use `Navigator`
+  the pad's cancel just did it, and a pad cancel that follows a system back within 0.15 s gives no step (the window counts the `dt` given to `update`, not the wall clock, so a replay decides the same way; without `update` it drops one back at most). A game that does not use `Navigator`
   ignores `Event.back` in the frame of a pad `back` itself.
 - **Flags.** `SDL_INIT_GAMEPAD`, `SDL_INIT_JOYSTICK` and `SDL_INIT_HAPTIC` are no longer dropped on Android: a game that asks gets them
   instead of a log line. SDL 3.4 no longer lists the phone's accelerometer as a joystick (the old hint is gone). The sensor still runs for the screen orientation, as before.

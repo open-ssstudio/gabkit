@@ -355,25 +355,25 @@ pub const Navigator = struct {
     active: ?Nav = null,
     active_key: bool = false,
     wait: f32 = 0,
-    /// When the last back came (`clock`, in nanoseconds) and from which source: a back from the other source within
-    /// `back_window_ns` is the same press. It depends on the clock only, not on `update` being called.
+    /// Navigator time in nanoseconds: the sum of the `dt` given to `update`, so it follows the game's own frame or tick time
+    /// (fixed under a replay) and never the wall clock. Tests set it directly.
+    now_ns: u64 = 0,
+    /// When the last back came (`now_ns`) and from which source: a back from the other source within `back_window_ns` is
+    /// the same press, and it is used up once it has dropped one.
     back_at: ?u64 = null,
     back_from_pad: bool = false,
-    /// Nanoseconds for the back window; SDL's tick clock, replaced in tests.
-    clock: *const fn () u64 = sdlNanos,
 
     const back_window_ns: u64 = 150_000_000;
     // `activate_held` bits after the pads' own: Enter and Space are separate holders.
     const enter_bit: u8 = 1 << max_pads;
     const space_bit: u8 = 1 << (max_pads + 1);
 
-    fn sdlNanos() u64 {
-        return sdl.SDL_GetTicksNS();
-    }
-
-    fn recent(n: *const Navigator, from_pad: bool) bool {
+    /// A back of the other source is near: it is the same press, so this one is dropped and the window is used up.
+    fn duplicate(n: *Navigator, from_pad: bool) bool {
         const at = n.back_at orelse return false;
-        return n.back_from_pad == from_pad and n.clock() -% at < back_window_ns;
+        if (n.back_from_pad != from_pad or n.now_ns -% at >= back_window_ns) return false;
+        n.back_at = null;
+        return true;
     }
 
     pub fn init(cfg: NavConfig) Navigator {
@@ -384,7 +384,7 @@ pub const Navigator = struct {
     /// held, which the game gives to the UI (`Step.apply`) so a hold button does not stay down.
     pub fn reset(n: *Navigator) ?Step {
         const held = n.activate_held != 0;
-        n.* = .{ .cfg = n.cfg, .clock = n.clock };
+        n.* = .{ .cfg = n.cfg, .now_ns = n.now_ns };
         return if (held) .{ .nav = .activate, .down = false } else null;
     }
 
@@ -396,8 +396,8 @@ pub const Navigator = struct {
                 const cancel_button: Button = if (n.cfg.swap_confirm) .south else .east;
                 if (b.button == confirm_button) return n.confirm(@as(u8, 1) << @intCast(b.pad), b.down, false);
                 if (b.button == cancel_button) {
-                    if (!b.down or n.recent(false)) return null;
-                    n.back_at = n.clock();
+                    if (!b.down or n.duplicate(false)) return null;
+                    n.back_at = n.now_ns;
                     n.back_from_pad = true;
                     return .{ .nav = .back };
                 }
@@ -472,17 +472,19 @@ pub const Navigator = struct {
     /// The game's `Event.back` (the Android Back key or gesture). Some pads send that key for their cancel button as well as
     /// the button event, so one press would go back twice. Call this for `Event.back` and go back only when it returns
     /// true: it is false when the pad's cancel (`pad`'s `.back` step) just did it. The other order is covered too: a pad
-    /// cancel that follows a system back within 0.15 s gives no step. The window is measured on the clock, so it works
-    /// whether or not the game calls `update`.
+    /// cancel that follows a system back within 0.15 s gives no step. The window is measured in the `dt` given to `update`,
+    /// so a replay at another speed decides the same way; without `update` it never ends, and a duplicate drops one back at
+    /// most (any direction or confirm press also ends it).
     pub fn systemBack(n: *Navigator) bool {
-        if (n.recent(true)) return false;
-        n.back_at = n.clock();
+        if (n.duplicate(true)) return false;
+        n.back_at = n.now_ns;
         n.back_from_pad = false;
         return true;
     }
 
     /// Call once per frame with the frame's seconds: returns a repeat of the held direction when one is due.
     pub fn update(n: *Navigator, dt: f32) ?Step {
+        n.now_ns +%= @intFromFloat(@max(dt, 0) * 1e9);
         const dir = n.active orelse return null;
         n.wait -= dt;
         if (n.wait > 0) return null;
@@ -499,6 +501,7 @@ pub const Navigator = struct {
     fn confirm(n: *Navigator, source: u8, down: bool, from_key: bool) ?Step {
         const was = n.activate_held;
         if (down) n.activate_held |= source else n.activate_held &= ~source;
+        if (down) n.back_at = null;
         if (down and was == 0) return .{ .nav = .activate, .from_key = from_key };
         if (!down and was != 0 and n.activate_held == 0) return .{ .nav = .activate, .down = false, .from_key = from_key };
         return null;
@@ -512,6 +515,7 @@ pub const Navigator = struct {
             n.reselect();
             return null;
         }
+        n.back_at = null;
         if (was & bit(d) != 0) return null;
         n.active = d;
         n.active_key = from_key;
@@ -732,29 +736,51 @@ test "navigator: a diagonal stick keeps its direction, and a new one needs the p
     try testing.expectEqual(Nav.up, n.pad(stick(0, -0.9)).?.nav);
 }
 
-var fake_ns: u64 = 0;
+const east_press: Event = .{ .button = .{ .pad = 0, .button = .east, .down = true } };
 
-fn fakeClock() u64 {
-    return fake_ns;
+/// One pad cancel, `frames` frames of `dt`, then a system back, with `delay_ms` of real time spent between them.
+fn backAfter(frames: usize, dt: f32, delay_ms: u32) bool {
+    var n: Navigator = .{};
+    std.debug.assert(n.pad(east_press).?.nav == .back);
+    for (0..frames) |_| _ = n.update(dt);
+    if (delay_ms != 0) sdl.SDL_Delay(delay_ms);
+    return n.systemBack();
 }
 
-test "navigator: a pad's cancel and the system Back key of the same press go back once, in either order, without update" {
-    var n: Navigator = .{ .clock = fakeClock };
-    fake_ns = 1_000_000_000;
-    const east: Event = .{ .button = .{ .pad = 0, .button = .east, .down = true } };
-    try testing.expectEqual(Nav.back, n.pad(east).?.nav);
-    fake_ns += 20_000_000;
+test "navigator: a pad's cancel and the system Back key of the same press go back once, in either order" {
+    var n: Navigator = .{};
+    try testing.expectEqual(Nav.back, n.pad(east_press).?.nav);
+    _ = n.update(0.02);
     try testing.expect(!n.systemBack());
-    // `update` is never called: the window still ends by the clock.
-    fake_ns += 200_000_000;
+    _ = n.update(0.2);
     try testing.expect(n.systemBack()); // a later, separate press
-    fake_ns += 20_000_000;
-    try testing.expectEqual(@as(?Step, null), n.pad(east));
-    fake_ns += 200_000_000;
-    try testing.expectEqual(Nav.back, n.pad(east).?.nav);
+    _ = n.update(0.02);
+    try testing.expectEqual(@as(?Step, null), n.pad(east_press));
+    _ = n.update(0.2);
+    try testing.expectEqual(Nav.back, n.pad(east_press).?.nav);
     // Two pad presses are two presses.
-    fake_ns += 10_000_000;
-    try testing.expectEqual(Nav.back, n.pad(east).?.nav);
+    _ = n.update(0.01);
+    try testing.expectEqual(Nav.back, n.pad(east_press).?.nav);
+}
+
+test "navigator: back de-duplication follows the game's frame time, not the wall clock" {
+    // The same events and frames decide the same way however much real time passes between them.
+    try testing.expect(!backAfter(2, 1.0 / 60.0, 0));
+    try testing.expect(!backAfter(2, 1.0 / 60.0, 200));
+    try testing.expect(backAfter(12, 1.0 / 60.0, 0));
+    try testing.expect(backAfter(12, 1.0 / 60.0, 20));
+}
+
+test "navigator: without update a pad's back drops at most one system back, and a press ends the window" {
+    var n: Navigator = .{};
+    try testing.expectEqual(Nav.back, n.pad(east_press).?.nav);
+    try testing.expect(!n.systemBack());
+    try testing.expect(n.systemBack()); // the window was used up
+    try testing.expect(n.systemBack());
+    try testing.expectEqual(@as(?Step, null), n.pad(east_press)); // the frozen window drops this one, and is used up
+    try testing.expectEqual(Nav.back, n.pad(east_press).?.nav);
+    _ = n.pad(.{ .button = .{ .pad = 0, .button = .dpad_down, .down = true } });
+    try testing.expect(n.systemBack()); // a direction press since: a separate back
 }
 
 test "navigator: Enter and Space hold activate separately" {
