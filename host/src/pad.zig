@@ -8,16 +8,25 @@
 //! ```zig
 //! // Config: .init_flags = sdl.SDL_INIT_GAMEPAD
 //! pub fn event(game: *Game, _: *host.app.Context, ev: host.app.Event) !void {
-//!     const raw = switch (ev) { .sdl => |raw| raw, else => return };
-//!     const pad_event = game.pads.feed(raw);
-//!     if (pad_event) |p| game.onPad(p);                          // the game's own use of the pad
-//!     const step = game.nav.key(raw) orelse if (pad_event) |p| game.nav.pad(p) else null;
-//!     if (step) |s| _ = if (s.down) try game.controls.nav(s.nav) else try game.controls.navUp(s.nav);
+//!     switch (ev) {
+//!         .sdl => |raw| {
+//!             var pad_event = game.pads.feed(raw);
+//!             while (pad_event) |p| : (pad_event = game.pads.poll()) {
+//!                 game.onPad(p);                                    // the game's own use of the pad
+//!                 if (game.nav.pad(p)) |s| _ = try s.apply(&game.controls);
+//!             }
+//!             if (game.nav.key(raw)) |s| _ = try s.apply(&game.controls);
+//!         },
+//!         .back => if (game.nav.systemBack()) game.goBack(),
+//!         else => {},
+//!     }
 //! }
 //! pub fn frame(game: *Game, ctx: *host.app.Context, _: f32) !void {
-//!     if (game.nav.update(ctx.frame_dt)) |s| _ = try game.controls.nav(s.nav);
+//!     if (game.nav.update(ctx.frame_dt)) |s| _ = try s.apply(&game.controls);
 //! }
 //! ```
+//!
+//! On a rewind or a restore call `Pads.reset` and `Navigator.reset` (docs/host.md "Gamepads").
 //!
 //! Nothing here allocates. `Pads` opens the gamepads it sees (`SDL_OpenGamepad`, counted by SDL, so a game that opens a pad
 //! itself is not disturbed) and closes them when they go away.
@@ -71,8 +80,8 @@ pub const Trigger = enum { left, right };
 
 /// What `Pads.feed` reports. `pad` is the slot, 0 to `max_pads - 1`.
 pub const Event = union(enum) {
-    /// A pad plugged in (or was there at start). It keeps its slot while it stays plugged in, and gets the same one back
-    /// when it returns while the slot is free.
+    /// A pad plugged in (or was there at start). It keeps its slot while it stays plugged in. A pad of the same model (SDL's
+    /// GUID names a model, not a device) that comes back while its old slot is free gets that slot, else the lowest free one.
     connected: u8,
     /// A pad went away. Every button it held is up and its sticks and triggers are 0 from now on.
     disconnected: u8,
@@ -98,13 +107,15 @@ pub const Config = struct {
 pub const Pads = struct {
     cfg: Config = .{},
     slots: [max_pads]Slot = @splat(.{}),
+    /// A pad came while every slot was taken, or may have: `poll` looks for it after a pad goes.
+    rescan: bool = false,
 
     const Slot = struct {
         /// SDL's instance id while connected.
         id: sdl.SDL_JoystickID = 0,
         connected: bool = false,
         handle: ?*sdl.SDL_Gamepad = null,
-        /// Kept after the pad goes, so the same pad gets the slot back.
+        /// Kept after the pad goes, so a pad of the same model gets the slot back (a GUID names a model, not a device).
         guid: [16]u8 = @splat(0),
         name: [48]u8 = @splat(0),
         name_len: u8 = 0,
@@ -186,7 +197,10 @@ pub const Pads = struct {
             pick = @intCast(i);
             break;
         };
-        const i = pick orelse return null;
+        const i = pick orelse {
+            p.rescan = true;
+            return null;
+        };
         const slot = &p.slots[i];
         slot.* = .{ .id = id, .connected = true, .guid = guid };
         const sdl_name: [*c]const u8 = if (id == agent_id) null else sdl.SDL_GetGamepadNameForID(id);
@@ -208,6 +222,36 @@ pub const Pads = struct {
         slot.stick = @splat(.{ 0, 0 });
         slot.trigger = @splat(0);
         return .{ .disconnected = i };
+    }
+
+    /// A pad that came while every slot was taken gets the slot a pad left. Call it after `feed` returned `.disconnected`,
+    /// until it returns null; each result is a `.connected` event. Costs one flag test when nothing waits.
+    pub fn poll(p: *Pads) ?Event {
+        if (!p.rescan) return null;
+        var n: c_int = 0;
+        const ids = sdl.SDL_GetGamepads(&n) orelse {
+            p.rescan = false;
+            return null;
+        };
+        defer sdl.SDL_free(ids);
+        for (ids[0..@intCast(n)]) |id| {
+            if (p.find(id) != null) continue;
+            if (p.add(id)) |ev| return ev;
+            return null; // no free slot: `add` set `rescan` again
+        }
+        p.rescan = false;
+        return null;
+    }
+
+    /// Forgets what the pads hold: every button up, sticks and triggers at 0, and the pads stay plugged in. A game calls it
+    /// (and `Navigator.reset`) when it rewinds or restores a state, so a release that never comes cannot leave a button held.
+    pub fn reset(p: *Pads) void {
+        for (&p.slots) |*slot| {
+            slot.buttons = 0;
+            slot.raw = @splat(0);
+            slot.stick = @splat(.{ 0, 0 });
+            slot.trigger = @splat(0);
+        }
     }
 
     /// The pads plugged in.
@@ -266,13 +310,28 @@ pub const Nav = input.Nav;
 
 /// One press or release of a `Nav` action. Directions repeat while held; `activate` has a release (`Controls.navUp`), the
 /// others have none.
-pub const Step = struct { nav: Nav, down: bool = true };
+pub const Step = struct {
+    nav: Nav,
+    down: bool = true,
+    /// The step came from the keyboard (arrow keys, Enter, Space, Escape): a focused text input keeps those.
+    from_key: bool = false,
+
+    /// Gives the step to a `gk_ui_controls.Controls`: `nav`, `navKey` for a key, or `navUp` for a release. Returns whether
+    /// the UI used it.
+    pub fn apply(s: Step, controls: anytype) !bool {
+        if (!s.down) return controls.navUp(s.nav);
+        return if (s.from_key) controls.navKey(s.nav) else controls.nav(s.nav);
+    }
+};
 
 pub const NavConfig = struct {
     /// How far the left stick must be pushed (after the dead zone) to count as a direction, and how far back it must come to
     /// stop: the gap keeps a stick on the edge from flickering.
     stick_press: f32 = 0.6,
     stick_release: f32 = 0.35,
+    /// A held stick direction stays while its axis is at least this fraction of the other axis, so a diagonal does not
+    /// flip between two directions. Changing direction takes `stick_press` again.
+    stick_keep: f32 = 0.7,
     /// Seconds a held direction waits before it repeats, and between repeats.
     repeat_delay: f32 = 0.4,
     repeat_interval: f32 = 0.1,
@@ -282,38 +341,53 @@ pub const NavConfig = struct {
 
 /// Turns pad events and key events into `Step`s for `Controls.nav`: the d-pad and the left stick (one direction at a time,
 /// the dominant axis) and the arrow keys move, south or Enter or Space activates, east or Escape goes back. A held
-/// direction repeats through `update`.
+/// direction repeats through `update`. Each pad's held directions are its own, so two pads do not release each other.
 pub const Navigator = struct {
     cfg: NavConfig = .{},
-    /// Held directions per source, one bit per `Nav` direction (up, down, left, right).
-    pad_dirs: u4 = 0,
-    stick_dirs: u4 = 0,
+    /// Held directions per pad slot and source, one bit per `Nav` direction (up, down, left, right).
+    pad_dirs: [max_pads]u4 = @splat(0),
+    stick_dirs: [max_pads]u4 = @splat(0),
     key_dirs: u4 = 0,
-    /// The direction that repeats: the latest pressed that is still held.
+    /// Who holds `activate`: bit `slot` for a pad's confirm button, bit `max_pads` for the keyboard. The release goes out
+    /// when the last one lets go.
+    activate_held: u8 = 0,
+    /// The direction that repeats: the latest pressed that is still held, and whether a key holds it.
     active: ?Nav = null,
+    active_key: bool = false,
     wait: f32 = 0,
+    /// Seconds left in which a second back from the other source (the pad's cancel button, the system Back key) is the
+    /// same press, and which source it came from.
+    back_wait: f32 = 0,
+    back_from_pad: bool = false,
+
+    const back_window: f32 = 0.15;
+    const key_bit: u8 = 1 << max_pads;
 
     pub fn init(cfg: NavConfig) Navigator {
         return .{ .cfg = cfg };
     }
 
-    /// Drops everything held, for a focus loss or a pad that went away. Nothing is released to the UI: a game ends an `activate`
-    /// hold itself with `Controls.navUp`.
-    pub fn reset(n: *Navigator) void {
-        n.pad_dirs = 0;
-        n.stick_dirs = 0;
-        n.key_dirs = 0;
-        n.active = null;
+    /// Drops everything held, for a focus loss, a restore or a rewind. Returns the release of `activate` when one was
+    /// held, which the game gives to the UI (`Step.apply`) so a hold button does not stay down.
+    pub fn reset(n: *Navigator) ?Step {
+        const held = n.activate_held != 0;
+        n.* = .{ .cfg = n.cfg };
+        return if (held) .{ .nav = .activate, .down = false } else null;
     }
 
     /// An event of `Pads.feed`.
     pub fn pad(n: *Navigator, ev: Event) ?Step {
         switch (ev) {
             .button => |b| {
-                const confirm: Button = if (n.cfg.swap_confirm) .east else .south;
-                const cancel: Button = if (n.cfg.swap_confirm) .south else .east;
-                if (b.button == confirm) return .{ .nav = .activate, .down = b.down };
-                if (b.button == cancel) return if (b.down) .{ .nav = .back } else null;
+                const confirm_button: Button = if (n.cfg.swap_confirm) .east else .south;
+                const cancel_button: Button = if (n.cfg.swap_confirm) .south else .east;
+                if (b.button == confirm_button) return n.confirm(@as(u8, 1) << @intCast(b.pad), b.down, false);
+                if (b.button == cancel_button) {
+                    if (!b.down or (n.back_wait > 0 and !n.back_from_pad)) return null;
+                    n.back_wait = back_window;
+                    n.back_from_pad = true;
+                    return .{ .nav = .back };
+                }
                 const dir: Nav = switch (b.button) {
                     .dpad_up => .up,
                     .dpad_down => .down,
@@ -321,35 +395,48 @@ pub const Navigator = struct {
                     .dpad_right => .right,
                     else => return null,
                 };
-                return n.hold(&n.pad_dirs, dir, b.down);
+                return n.hold(&n.pad_dirs[b.pad], dir, b.down, false);
             },
             .stick => |s| {
                 if (s.stick != .left) return null;
-                const length = @sqrt(s.x * s.x + s.y * s.y);
+                const mask = &n.stick_dirs[s.pad];
                 const held: ?Nav = for ([_]Nav{ .up, .down, .left, .right }) |d| {
-                    if (n.stick_dirs & bit(d) != 0) break d;
+                    if (mask.* & bit(d) != 0) break d;
                 } else null;
-                const want: ?Nav = if (length >= n.cfg.stick_press or (held != null and length >= n.cfg.stick_release))
-                    (if (@abs(s.x) > @abs(s.y)) (if (s.x < 0) Nav.left else Nav.right) else (if (s.y < 0) Nav.up else Nav.down))
-                else
-                    null;
+                const want = n.stickWant(held, s.x, s.y);
                 if (want == held) return null;
                 var out: ?Step = null;
-                if (held) |d| out = n.hold(&n.stick_dirs, d, false);
-                if (want) |d| out = n.hold(&n.stick_dirs, d, true) orelse out;
+                if (held) |d| out = n.hold(mask, d, false, false);
+                if (want) |d| out = n.hold(mask, d, true, false) orelse out;
                 return out;
             },
-            .disconnected => {
-                n.pad_dirs = 0;
-                n.stick_dirs = 0;
+            .disconnected => |slot| {
+                n.pad_dirs[slot] = 0;
+                n.stick_dirs[slot] = 0;
                 n.reselect();
-                return null;
+                return n.confirm(@as(u8, 1) << @intCast(slot), false, false);
             },
             .connected, .trigger => return null,
         }
     }
 
-    /// A raw SDL key event: the arrow keys, Enter and Space, Escape. The OS repeat is ignored, `update` repeats.
+    /// The direction a stick means: the one it holds while it stays past the release level and its axis keeps within
+    /// `stick_keep` of the other, else the dominant axis once past the press level.
+    fn stickWant(n: *const Navigator, held: ?Nav, x: f32, y: f32) ?Nav {
+        const length = @sqrt(x * x + y * y);
+        if (held) |h| {
+            const horizontal = h == .left or h == .right;
+            const own = if (horizontal) x else y;
+            const other = if (horizontal) y else x;
+            const negative = h == .left or h == .up;
+            if (length >= n.cfg.stick_release and (own < 0) == negative and @abs(own) >= n.cfg.stick_keep * @abs(other)) return h;
+        }
+        if (length < n.cfg.stick_press) return null;
+        return if (@abs(x) > @abs(y)) (if (x < 0) Nav.left else Nav.right) else (if (y < 0) Nav.up else Nav.down);
+    }
+
+    /// A raw SDL key event: the arrow keys, Enter and Space, Escape. The OS repeat is ignored, `update` repeats. Alt+Enter
+    /// (the window manager's full screen) is not a confirm.
     pub fn key(n: *Navigator, raw: *const sdl.SDL_Event) ?Step {
         const down = switch (raw.type) {
             sdl.SDL_EVENT_KEY_DOWN => true,
@@ -358,32 +445,55 @@ pub const Navigator = struct {
         };
         if (raw.key.repeat) return null;
         return switch (raw.key.key) {
-            sdl.SDLK_UP => n.hold(&n.key_dirs, .up, down),
-            sdl.SDLK_DOWN => n.hold(&n.key_dirs, .down, down),
-            sdl.SDLK_LEFT => n.hold(&n.key_dirs, .left, down),
-            sdl.SDLK_RIGHT => n.hold(&n.key_dirs, .right, down),
-            sdl.SDLK_RETURN, sdl.SDLK_KP_ENTER, sdl.SDLK_SPACE => .{ .nav = .activate, .down = down },
-            sdl.SDLK_ESCAPE => if (down) .{ .nav = .back } else null,
+            sdl.SDLK_UP => n.hold(&n.key_dirs, .up, down, true),
+            sdl.SDLK_DOWN => n.hold(&n.key_dirs, .down, down, true),
+            sdl.SDLK_LEFT => n.hold(&n.key_dirs, .left, down, true),
+            sdl.SDLK_RIGHT => n.hold(&n.key_dirs, .right, down, true),
+            sdl.SDLK_RETURN, sdl.SDLK_KP_ENTER => if (down and raw.key.mod & sdl.SDL_KMOD_ALT != 0) null else n.confirm(key_bit, down, true),
+            sdl.SDLK_SPACE => n.confirm(key_bit, down, true),
+            sdl.SDLK_ESCAPE => if (down) .{ .nav = .back, .from_key = true } else null,
             else => null,
         };
     }
 
+    /// The game's `Event.back` (the Android Back key or gesture). Some pads send that key for their cancel button as well as
+    /// the button event, so one press would go back twice. Call this for `Event.back` and go back only when it returns
+    /// true: it is false when the pad's cancel (`pad`'s `.back` step) just did it. The other order is covered too: a pad
+    /// cancel that follows a system back within 0.15 s gives no step.
+    pub fn systemBack(n: *Navigator) bool {
+        if (n.back_wait > 0 and n.back_from_pad) return false;
+        n.back_wait = back_window;
+        n.back_from_pad = false;
+        return true;
+    }
+
     /// Call once per frame with the frame's seconds: returns a repeat of the held direction when one is due.
     pub fn update(n: *Navigator, dt: f32) ?Step {
+        n.back_wait = @max(0, n.back_wait - dt);
         const dir = n.active orelse return null;
         n.wait -= dt;
         if (n.wait > 0) return null;
         n.wait = n.cfg.repeat_interval;
-        return .{ .nav = dir };
+        return .{ .nav = dir, .from_key = n.active_key };
     }
 
     fn bit(d: Nav) u4 {
         return @as(u4, 1) << @intCast(@intFromEnum(d));
     }
 
+    /// `activate` goes down or up for one source. The press goes out when nobody held it, the release when the last holder
+    /// lets go (and never for a source that was not holding it).
+    fn confirm(n: *Navigator, source: u8, down: bool, from_key: bool) ?Step {
+        const was = n.activate_held;
+        if (down) n.activate_held |= source else n.activate_held &= ~source;
+        if (down and was == 0) return .{ .nav = .activate, .from_key = from_key };
+        if (!down and was != 0 and n.activate_held == 0) return .{ .nav = .activate, .down = false, .from_key = from_key };
+        return null;
+    }
+
     /// A direction of one source goes down or up; a press starts the repeat.
-    fn hold(n: *Navigator, mask: *u4, d: Nav, down: bool) ?Step {
-        const was = n.pad_dirs | n.stick_dirs | n.key_dirs;
+    fn hold(n: *Navigator, mask: *u4, d: Nav, down: bool, from_key: bool) ?Step {
+        const was = n.allDirs();
         if (down) mask.* |= bit(d) else mask.* &= ~bit(d);
         if (!down) {
             n.reselect();
@@ -391,17 +501,26 @@ pub const Navigator = struct {
         }
         if (was & bit(d) != 0) return null;
         n.active = d;
+        n.active_key = from_key;
         n.wait = n.cfg.repeat_delay;
-        return .{ .nav = d };
+        return .{ .nav = d, .from_key = from_key };
     }
 
-    /// After a release: the repeat follows the active direction if it is still held, else another held one, else stops.
+    fn allDirs(n: *const Navigator) u4 {
+        var all = n.key_dirs;
+        for (n.pad_dirs, n.stick_dirs) |a, b| all |= a | b;
+        return all;
+    }
+
+    /// After a release or a disconnect: the repeat stays with the active direction while something still holds it. Else it
+    /// passes to another held direction, which waits the whole delay again, or stops.
     fn reselect(n: *Navigator) void {
-        const all = n.pad_dirs | n.stick_dirs | n.key_dirs;
+        const all = n.allDirs();
         if (n.active) |d| if (all & bit(d) != 0) return;
         n.active = for ([_]Nav{ .up, .down, .left, .right }) |d| {
             if (all & bit(d) != 0) break d;
         } else null;
+        if (n.active) |d| n.active_key = n.key_dirs & bit(d) != 0;
         n.wait = n.cfg.repeat_delay;
     }
 };
@@ -528,6 +647,163 @@ test "navigator: a held direction repeats after the delay, and the arrow keys an
     const enter = n.key(&keyEvent(sdl.SDLK_RETURN, true, false)).?;
     try testing.expect(enter.nav == .activate and enter.down);
     try testing.expectEqual(Nav.back, n.key(&keyEvent(sdl.SDLK_ESCAPE, true, false)).?.nav);
+}
+
+test "navigator: two pads keep their own directions, and a disconnect clears only its pad" {
+    var n: Navigator = .{};
+    const down0: Event = .{ .button = .{ .pad = 0, .button = .dpad_down, .down = true } };
+    const down1: Event = .{ .button = .{ .pad = 1, .button = .dpad_down, .down = true } };
+    try testing.expectEqual(Nav.down, n.pad(down0).?.nav);
+    // Pad 1 holds the same direction: no second press, and letting pad 0 go does not stop the repeat.
+    try testing.expectEqual(@as(?Step, null), n.pad(down1));
+    try testing.expectEqual(@as(?Step, null), n.pad(.{ .button = .{ .pad = 0, .button = .dpad_down, .down = false } }));
+    try testing.expectEqual(@as(?Nav, .down), n.active);
+    // Pad 0 pressing again changes nothing while pad 1 holds it; pad 1 leaving ends it once pad 0 is up too.
+    try testing.expectEqual(@as(?Step, null), n.pad(.{ .disconnected = 0 }));
+    try testing.expectEqual(@as(?Nav, .down), n.active);
+    try testing.expectEqual(@as(?Step, null), n.pad(.{ .disconnected = 1 }));
+    try testing.expectEqual(@as(?Nav, null), n.active);
+    // A stick of pad 2 and a button of pad 3 are separate sources too.
+    try testing.expectEqual(Nav.right, n.pad(.{ .stick = .{ .pad = 2, .stick = .left, .x = 1, .y = 0 } }).?.nav);
+    try testing.expectEqual(Nav.up, n.pad(.{ .button = .{ .pad = 3, .button = .dpad_up, .down = true } }).?.nav);
+    try testing.expectEqual(@as(?Step, null), n.pad(.{ .disconnected = 3 }));
+    try testing.expectEqual(@as(?Nav, .right), n.active);
+}
+
+test "navigator: a disconnect, a reset or the last release ends a held activate once" {
+    var n: Navigator = .{};
+    const south = struct {
+        fn at(pad: u8, down: bool) Event {
+            return .{ .button = .{ .pad = pad, .button = .south, .down = down } };
+        }
+    }.at;
+    try testing.expect(n.pad(south(0, true)).?.down);
+    try testing.expectEqual(@as(?Step, null), n.pad(south(1, true))); // a second holder is not a second press
+    try testing.expectEqual(@as(?Step, null), n.pad(south(0, false)));
+    const up = n.pad(.{ .disconnected = 1 }).?; // the last holder goes away without a release
+    try testing.expect(up.nav == .activate and !up.down);
+    try testing.expectEqual(@as(?Step, null), n.pad(.{ .disconnected = 1 }));
+    // A release of a button that was never down says nothing.
+    try testing.expectEqual(@as(?Step, null), n.pad(south(2, false)));
+    // Reset releases what is held, and the keyboard counts as a holder too.
+    try testing.expect(n.pad(south(0, true)).?.down);
+    try testing.expect(n.reset().?.nav == .activate);
+    try testing.expectEqual(@as(?Step, null), n.reset());
+    const enter = n.key(&keyEvent(sdl.SDLK_SPACE, true, false)).?;
+    try testing.expect(enter.down and enter.from_key);
+    try testing.expectEqual(@as(?Step, null), n.pad(south(0, true))); // the key already holds it
+    try testing.expectEqual(@as(?Step, null), n.key(&keyEvent(sdl.SDLK_SPACE, false, false)));
+    try testing.expect(!n.pad(south(0, false)).?.down);
+}
+
+test "navigator: a diagonal stick keeps its direction, and a new one needs the press level again" {
+    var n: Navigator = .{};
+    const stick = struct {
+        fn at(x: f32, y: f32) Event {
+            return .{ .stick = .{ .pad = 0, .stick = .left, .x = x, .y = y } };
+        }
+    }.at;
+    try testing.expectEqual(Nav.right, n.pad(stick(0.9, 0.3)).?.nav);
+    // Rolling toward the diagonal: the held direction stays while its axis is 0.7 of the other.
+    try testing.expectEqual(@as(?Step, null), n.pad(stick(0.7, 0.6)));
+    try testing.expectEqual(@as(?Step, null), n.pad(stick(0.65, 0.7)));
+    try testing.expectEqual(@as(?Nav, .right), n.active);
+    // Past it, below the press level: the direction ends and nothing starts.
+    try testing.expectEqual(@as(?Step, null), n.pad(stick(0.3, 0.5)));
+    try testing.expectEqual(@as(?Nav, null), n.active);
+    // From rest a diagonal picks the larger axis at the press level.
+    try testing.expectEqual(Nav.down, n.pad(stick(0.45, 0.5)).?.nav);
+    try testing.expectEqual(@as(?Step, null), n.pad(stick(0.7, 0.5)));
+    try testing.expectEqual(@as(?Nav, .down), n.active);
+    // A stick pushed through the centre to the other side is a new direction.
+    try testing.expectEqual(Nav.up, n.pad(stick(0, -0.9)).?.nav);
+}
+
+test "navigator: a pad's cancel and the system Back key of the same press go back once, in either order" {
+    var n: Navigator = .{};
+    const east: Event = .{ .button = .{ .pad = 0, .button = .east, .down = true } };
+    try testing.expectEqual(Nav.back, n.pad(east).?.nav);
+    try testing.expect(!n.systemBack());
+    _ = n.update(0.2);
+    try testing.expect(n.systemBack()); // a later, separate press
+    try testing.expectEqual(@as(?Step, null), n.pad(east));
+    _ = n.update(0.2);
+    try testing.expectEqual(Nav.back, n.pad(east).?.nav);
+    // Two pad presses are two presses.
+    _ = n.update(0.01);
+    try testing.expectEqual(Nav.back, n.pad(east).?.nav);
+}
+
+test "navigator: keys carry their origin, repeat keeps it, and Alt+Enter is not a confirm" {
+    var n: Navigator = .{};
+    try testing.expect(n.key(&keyEvent(sdl.SDLK_DOWN, true, false)).?.from_key);
+    try testing.expect(n.update(0.5).?.from_key);
+    _ = n.key(&keyEvent(sdl.SDLK_DOWN, false, false));
+    try testing.expect(!n.pad(.{ .button = .{ .pad = 0, .button = .dpad_left, .down = true } }).?.from_key);
+    var alt_enter = keyEvent(sdl.SDLK_RETURN, true, false);
+    alt_enter.key.mod = sdl.SDL_KMOD_LALT;
+    try testing.expectEqual(@as(?Step, null), n.key(&alt_enter));
+    try testing.expectEqual(@as(?Step, null), n.key(&keyEvent(sdl.SDLK_RETURN, false, false)));
+}
+
+test "pads: reset puts every button, stick and trigger back and keeps the pad plugged in" {
+    var p: Pads = .init(.{ .open = false });
+    _ = feed(&p, padEvent(sdl.SDL_EVENT_GAMEPAD_ADDED, agent_id));
+    _ = feed(&p, buttonEvent(agent_id, .south, true));
+    _ = feed(&p, axisEvent(agent_id, .left_x, 32767));
+    _ = feed(&p, axisEvent(agent_id, .right_trigger, 32767));
+    p.reset();
+    try testing.expect(p.connected(0) and !p.isDown(0, .south));
+    try testing.expectEqual([2]f32{ 0, 0 }, p.stick(0, .left));
+    try testing.expectEqual(@as(f32, 0), p.trigger(0, .right));
+    // The release the game never saw is ignored, and the next press counts again.
+    try testing.expectEqual(@as(?Event, null), feed(&p, buttonEvent(agent_id, .south, false)));
+    try testing.expect(feed(&p, buttonEvent(agent_id, .south, true)).?.button.down);
+}
+
+fn attachVirtual(name: [*:0]const u8) sdl.SDL_JoystickID {
+    var desc = std.mem.zeroes(sdl.SDL_VirtualJoystickDesc);
+    desc.version = @sizeOf(sdl.SDL_VirtualJoystickDesc);
+    desc.type = sdl.SDL_JOYSTICK_TYPE_GAMEPAD;
+    desc.naxes = sdl.SDL_GAMEPAD_AXIS_COUNT;
+    desc.nbuttons = sdl.SDL_GAMEPAD_BUTTON_COUNT;
+    desc.button_mask = (1 << sdl.SDL_GAMEPAD_BUTTON_COUNT) - 1;
+    desc.axis_mask = (1 << sdl.SDL_GAMEPAD_AXIS_COUNT) - 1;
+    desc.name = name;
+    return sdl.SDL_AttachVirtualJoystick(&desc);
+}
+
+test "pads: a fifth pad takes the slot a pad leaves" {
+    sdl.SDL_SetMainReady();
+    if (!sdl.SDL_Init(sdl.SDL_INIT_GAMEPAD)) return error.SkipZigTest;
+    defer sdl.SDL_Quit();
+    var ids: [max_pads + 1]sdl.SDL_JoystickID = undefined;
+    var attached: usize = 0;
+    defer for (ids[0..attached]) |id| {
+        _ = sdl.SDL_DetachVirtualJoystick(id);
+    };
+    for (&ids) |*id| {
+        id.* = attachVirtual("GabKit fifth pad test");
+        if (id.* == 0) return error.SkipZigTest;
+        attached += 1;
+    }
+    var p: Pads = .init(.{ .open = false });
+    var raw: sdl.SDL_Event = undefined;
+    sdl.SDL_UpdateGamepads();
+    while (sdl.SDL_PollEvent(&raw)) _ = p.feed(&raw);
+    try testing.expectEqual(@as(u8, max_pads), p.count());
+    try testing.expectEqual(@as(?Event, null), p.poll()); // nobody left, and no free slot to give
+    _ = sdl.SDL_DetachVirtualJoystick(ids[1]);
+    var gone: ?u8 = null;
+    sdl.SDL_UpdateGamepads();
+    while (sdl.SDL_PollEvent(&raw)) if (p.feed(&raw)) |ev| switch (ev) {
+        .disconnected => |i| gone = i,
+        else => {},
+    };
+    const late = p.poll().?;
+    try testing.expectEqual(gone.?, late.connected);
+    try testing.expectEqual(@as(u8, max_pads), p.count());
+    try testing.expectEqual(@as(?Event, null), p.poll());
 }
 
 test "pads: a real SDL virtual gamepad connects, opens and reports" {
