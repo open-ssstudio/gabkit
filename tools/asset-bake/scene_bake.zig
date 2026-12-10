@@ -143,6 +143,9 @@ fn Baker(comptime game: anytype) type {
             }
 
             fn warn(s: *State, loc: []const u8, comptime fmt: []const u8, args: anytype) Allocator.Error!void {
+                // Each file reports its own warnings when it is baked; a scene that instances it would only repeat them.
+                const own = s.c.asset.path;
+                if (!(std.mem.startsWith(u8, loc, own) and loc.len > own.len and loc[own.len] == ':')) return;
                 const msg = try std.fmt.allocPrint(s.a, fmt, args);
                 s.c.diags.addMessage(.warn, loc, msg);
                 try s.notes.print(s.a, "{s}: warning: {s}\n", .{ loc, msg });
@@ -511,7 +514,7 @@ fn Baker(comptime game: anytype) type {
                     cur = cur.child(seg) orelse break;
                     reached = it.index orelse path.len;
                 }
-                const near = if (reached == 0) "the root" else path[0 .. if (reached == path.len) path.len else reached - 1];
+                const near = if (reached == 0) "the root" else path[0..if (reached == path.len) path.len else reached - 1];
                 return std.fmt.allocPrint(s.a, "no such object (the nearest that exists is {s})", .{near}) catch @panic("out of memory");
             }
 
@@ -539,8 +542,7 @@ fn Baker(comptime game: anytype) type {
                 const bare = compIndex(head) != null or std.meta.stringToEnum(Field, head) != null;
                 const target = if (bare) root else s.resolve(root, head) orelse
                     return s.invalid(vloc, "override '{s}': {s}", .{ address, s.missing(root, head) });
-                const rest = if (bare) address else if (dot) |at| address[at + 1 ..] else
-                    return s.invalid(vloc, "override '{s}' names an object but no field (`{s}.active`, `{s}.<component>.<field>`)", .{ address, head, head });
+                const rest = if (bare) address else if (dot) |at| address[at + 1 ..] else return s.invalid(vloc, "override '{s}' names an object but no field (`{s}.active`, `{s}.<component>.<field>`)", .{ address, head, head });
                 var segs: std.ArrayList([]const u8) = .empty;
                 var it = std.mem.splitScalar(u8, rest, '.');
                 while (it.next()) |seg| try segs.append(s.a, seg);
@@ -800,7 +802,7 @@ fn Baker(comptime game: anytype) type {
                 } else return s.invalid(vloc, "'{s}': '{s}' is not an asset of this root (missing, or skipped by an import rule)", .{ what, path });
                 const kind = std.meta.stringToEnum(gk_assets.Kind, @tagName(asset.kind)) orelse
                     return s.invalid(vloc, "'{s}': '{s}' is a {s} asset", .{ what, path, @tagName(asset.kind) });
-                inline for (allowed) |k| if (k == kind) return .{ .id = asset.id, .kind = @intFromEnum(kind) };
+                inline for (allowed) |k| if (k == kind) return .{ .id = asset.id, .kind = @backingInt(kind) };
                 return s.invalid(vloc, "'{s}': '{s}' is a {s} asset; this field takes {s}", .{ what, path, @tagName(asset.kind), comptime kindList(allowed) });
             }
         };
@@ -1114,10 +1116,10 @@ pub fn inspect(gpa: Allocator, io: Io, def: *const SceneDef, pack_path: []const 
         const o = scene.object(@intCast(i));
         const t = o.local;
         try out.print("{s}{{\"index\":{d},\"parent\":{?d},\"key\":\"{x:0>16}\",\"position\":[{d},{d},{d}],\"rotation\":[{d},{d},{d},{d}],\"scale\":[{d},{d},{d}],\"active\":{},\"exported\":{},\"origin\":\"{x:0>16}\"}}", .{
-            if (i == 0) "" else ",",                                                       i,                o.parent,       o.key,
-            t.translation.x,                                                               t.translation.y,  t.translation.z, t.rotation.x,
-            t.rotation.y,                                                                  t.rotation.z,     t.rotation.w,   t.scale.x,
-            t.scale.y,                                                                     t.scale.z,        o.active,       o.exported,
+            if (i == 0) "" else ",", i,               o.parent,        o.key,
+            t.translation.x,         t.translation.y, t.translation.z, t.rotation.x,
+            t.rotation.y,            t.rotation.z,    t.rotation.w,    t.scale.x,
+            t.scale.y,               t.scale.z,       o.active,        o.exported,
             o.origin,
         });
     }

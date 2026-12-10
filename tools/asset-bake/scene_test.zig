@@ -257,9 +257,12 @@ test "an override equal to the inherited value is a warning, kept with the cache
         \\    .{ .name = "B", .instance = "props/brazier.scene.zon", .overrides = .{ .@"Glow.light.range" = 6 } },
         \\} } }
     );
+    // A scene that instances `a` does not repeat its warning.
+    try p.write("levels/b.scene.zon", ".{ .root = .{ .name = \"Outer\", .children = .{ .{ .name = \"A\", .instance = \"levels/a.scene.zon\" } } } }");
     const r = try p.bake();
     try expectOk(r);
     try testing.expect(std.mem.find(u8, r.err, "levels/a.scene.zon:2:99: warning: override 'Glow.light.range' sets the value the object already has") != null);
+    try testing.expectEqual(@as(u32, 1), r.outcome.warnings);
     // A change elsewhere bakes again from the cache: the warning is replayed.
     try p.write("props/extra.gltf", triangle);
     const again = try p.bake();
