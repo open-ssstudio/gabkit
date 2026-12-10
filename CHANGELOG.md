@@ -15,6 +15,7 @@
 - devrun `fx2d` variant `text only` drew nothing, because its labels came from blocks, crits and the reward flight, all off. `fx2d.Options.labels` draws the block numbers on their own, `fx2d.set labels=N` sets it live, and the `docs/host.md` row is marked as waiting for a phone run (GKIT-117).
 
 - **Font sets: swap fonts at run time.** `gk_ui_text.Engine.addFontSet` registers a named set of per-style font changes and global fallbacks (also as `.font_sets` in a style catalog), and `useFontSet(name)` makes it current, or `null` the registered fonts. Styles keep their ids, so screens are not recreated. The switch drops coverage results of changed styles and the shaped words and glyphs of fonts no style names any more, keeps the rest, and allocates only during the switch. `ui.Screen.useFontSet(&engine, name)` switches and refreshes the screen's text. `ui-shot` takes `--font-sets FILE --use-font-set NAME` and writes a second picture after the switch (docs/text.md "Font sets").
+- The Vulkan pipeline cache is now also saved once it is warm: after 120 frames with no new pipeline, a worker thread writes `pipeline-cache.bin` (temporary file, then rename), so an app killed in the foreground keeps what it compiled. Before, only background and quit wrote it. The frame thread pays one atomic load per frame and nothing else. The log line reads `saved N bytes in T ms`. The patched SDL gains `GK_GetVulkanPipelinesCreated`; `docs/host.md` "Pipeline cache" has the rule and the prior art.
 
 ## 0.2.2 (2026-12-09)
 
