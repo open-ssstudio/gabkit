@@ -841,6 +841,9 @@ differ between the image at T and the World now.
 `gk.history` state holds every image and the whole log (docs/formats/history.md), with no size budget. `game --gk-restore
 FILE` opens it paused in history at the oldest image; `replay-to head` runs the recorded run, on this build or a fixed one.
 
+A play-test mark (F8, console `mark NOTE`, `gk-ctl mark NOTE`) saves the same repro file as `state.gkimg` in
+`<out>/playtest/<time>-<note>/`, beside a screenshot, the note and the changed tunables (docs/devtools.md "Play-test mark").
+
 **Plugin state.** There is no `rewound` hook: state a plugin or the game derives from the World (an index of units, UI
 motions, particles) is not rewound and may be stale after a rewind until the plugin rebuilds it. The built-in audio
 plugin stops its voices on a rewind and after a replay (above). The built-in plugins hold no World-derived state that

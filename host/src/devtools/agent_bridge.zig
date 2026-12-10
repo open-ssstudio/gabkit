@@ -9,6 +9,7 @@ const Agent = host.agent.Agent;
 const set_name = "tune.set";
 const reset_name = "tune.reset";
 const save_name = "tune.save";
+const mark_name = "playtest.mark";
 const query_name = "tune";
 const log_name = "log";
 /// The query has its own name: an action and a query sharing one name are ambiguous in `help`.
@@ -46,13 +47,14 @@ pub fn addCommand(item: *Binding, agent: *Agent) !void {
 
 pub fn attach(dev: *Dev, agent: *Agent) !void {
     if (2 + dev.commands.command_count > Agent.max_commands - agent.command_count or
-        agent.action_count + 2 > Agent.max_commands or
+        agent.action_count + 3 > Agent.max_commands or
         agent.query_count + 2 > Agent.max_queries) return error.TooManyCommands;
     try checkName(agent, set_name);
     try checkName(agent, log_name);
     try checkName(agent, log_query_name);
     try checkName(agent, reset_name);
     try checkName(agent, save_name);
+    try checkName(agent, mark_name);
     for (agent.queries[0..agent.query_count]) |entry| {
         if (std.mem.eql(u8, entry.name, query_name) or std.mem.eql(u8, entry.name, log_query_name)) return error.DuplicateCommand;
     }
@@ -66,6 +68,11 @@ pub fn attach(dev: *Dev, agent: *Agent) !void {
         },
         .example = "gk-ctl set fog.density 0.6",
     }, set);
+    try agent.registerAction(mark_name, dev, .{
+        .description = "Save a play-test mark: a folder under the capture directory's playtest/ with mark.json (the note and what was saved), tunables.txt (changed tunables), state.gkimg (the rewind history as a repro file) and shot.png (the next frame drawn). Returns the folder.",
+        .args = &.{.{ .name = "note", .type = "string", .required = false, .doc = "What felt wrong or right here. Its words name the folder." }},
+        .example = "gk-ctl mark too fast on wave 3",
+    }, markAction);
     try agent.registerAction(log_name, dev, .{
         .description = "Read the dev tools log (the console drawer's entries) with filters. Entries are oldest first; pass the last seq back as after to read only newer ones.",
         .args = &.{
@@ -113,7 +120,7 @@ pub fn detach(dev: *Dev, agent: *Agent) void {
 
     var actions: u16 = 0;
     for (agent.actions[0..agent.action_count]) |entry| {
-        if ((entry.run == set or entry.run == logAction) and entry.userdata == userdata) continue;
+        if ((entry.run == set or entry.run == logAction or entry.run == markAction) and entry.userdata == userdata) continue;
         agent.actions[actions] = entry;
         actions += 1;
     }
@@ -201,6 +208,20 @@ const LogArgs = struct {
     after: ?u64 = null,
     limit: ?u32 = null,
 };
+
+const MarkArgs = struct { note: []const u8 = "" };
+
+fn markAction(ctx: ?*anyopaque, raw: []const u8, writer: *std.Io.Writer) !void {
+    const args = std.mem.trim(u8, raw, whitespace);
+    var scratch: [2048]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&scratch);
+    const parsed: MarkArgs = if (args.len == 0) .{} else std.json.parseFromSliceLeaky(MarkArgs, fixed.allocator(), args, .{}) catch |err| return if (err == error.OutOfMemory) error.NoteTooLong else err;
+    const dev = owner(ctx);
+    const saved = try dev.mark(parsed.note);
+    try writer.writeAll("{\"ok\":true,\"dir\":");
+    try std.json.Stringify.value(saved.dir, .{}, writer);
+    try writer.print(",\"state\":{s}}}", .{if (saved.state) "true" else "false"});
+}
 
 fn logAction(ctx: ?*anyopaque, raw: []const u8, writer: *std.Io.Writer) !void {
     const args = std.mem.trim(u8, raw, whitespace);
@@ -301,6 +322,59 @@ test "detach removes every tune and game binding so the agent can be reused" {
     try std.testing.expectEqual(0, agent.query_count);
     try attach(&dev, &agent);
     try std.testing.expect(agent.findCommand("give_xp") != null);
+}
+
+test "devtools mark writes the manifest and the changed tunables into one folder and asks for a shot" {
+    const io = std.testing.io;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    var out_dir: [128]u8 = undefined;
+    var agent: Agent = .{ .out_dir = try std.fmt.bufPrint(&out_dir, ".zig-cache/tmp/{s}", .{temp.sub_path}), .out_explicit = true };
+    defer agent.deinit();
+    var dev: Dev = .{};
+    try dev.init(std.testing.allocator, .{});
+    defer dev.deinit();
+    var fog: struct { density: f32 = 0.5 } = .{};
+    try host.tune.register(&dev, "fog", &fog);
+    try attach(&dev, &agent);
+    dev.agent = &agent;
+    defer dev.agent = null;
+
+    var scratch: [1024]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&scratch);
+    const tune_set = agent.findAction(set_name).?;
+    try tune_set.run(tune_set.userdata, "fog.density 0.9", &out);
+    dev.apply();
+    const action = agent.findAction(mark_name).?;
+    var folders: [2][]const u8 = undefined;
+    var names: [2][96]u8 = undefined;
+    for (&folders, &names) |*folder, *name| {
+        out.end = 0;
+        try action.run(action.userdata, "{\"note\":\"Too fast on wave 3!\"}", &out);
+        const reply = try std.json.parseFromSlice(struct { ok: bool, dir: []const u8, state: bool }, std.testing.allocator, out.buffered(), .{});
+        defer reply.deinit();
+        try std.testing.expect(!reply.value.state);
+        const at = std.mem.indexOf(u8, reply.value.dir, "playtest/").?;
+        @memcpy(name[0 .. reply.value.dir.len - at], reply.value.dir[at..]);
+        folder.* = name[0 .. reply.value.dir.len - at];
+    }
+    // A second mark in the same second gets its own folder.
+    try std.testing.expect(!std.mem.eql(u8, folders[0], folders[1]));
+    try std.testing.expect(std.mem.indexOf(u8, folders[0], "-too-fast-on-wave-3") != null);
+    // The first mark's shot still waits for its frame, so the second does not replace it.
+    var path: [160]u8 = undefined;
+    try std.testing.expect(agent.shot_pending);
+    try std.testing.expect(std.mem.endsWith(u8, agent.shot_buf[0..agent.shot_len], try std.fmt.bufPrint(&path, "{s}/shot.png", .{folders[0]})));
+
+    const manifest = try temp.dir.readFileAlloc(io, try std.fmt.bufPrint(&path, "{s}/mark.json", .{folders[0]}), std.testing.allocator, .limited(4096));
+    defer std.testing.allocator.free(manifest);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "\"note\":\"Too fast on wave 3!\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "\"state\":null,\"state_error\":\"NoHistory\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "\"tunables_changed\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "\"shot\":\"shot.png\"") != null);
+    const diff = try temp.dir.readFileAlloc(io, try std.fmt.bufPrint(&path, "{s}/tunables.txt", .{folders[0]}), std.testing.allocator, .limited(4096));
+    defer std.testing.allocator.free(diff);
+    try std.testing.expectEqualStrings("fog.density: 0.5 -> 0.9\n", diff);
 }
 
 test "the log action and query return filtered entries" {

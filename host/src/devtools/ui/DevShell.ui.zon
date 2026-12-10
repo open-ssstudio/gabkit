@@ -71,6 +71,7 @@
                     .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "input" } },
                 } },
                 .{ .name = "Thumb", .size = .{ .w = 4, .h = 30 }, .mount = "Body", .visible = false, .sprite = .{ .tex = "white.png", .tint = "track" } },
+                .{ .name = "Hints", .size = .{ .w = .{ .percent = 100 }, .h = 16 }, .mount = "Body", .offset = .{ 0, 100 }, .visible = false, .clip = true },
                 .{ .name = "Bar", .size = .{ .w = .{ .percent = 100 }, .h = 28 }, .mount = "Body", .offset = .{ 0, 200 }, .children = .{
                     .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .sprite = .{ .tex = "white.png", .tint = "panel" } },
                     .{ .name = "Prompt", .instance = "EkField", .overrides = .{ .x = 26, .y = 3, .w = 560, .h = 22, .@"Placeholder.text" = "Enter a command or type help" } },

@@ -1052,6 +1052,17 @@ pub const Agent = struct {
         return a.shot_buf[0..written.len :0];
     }
 
+    /// `requestShot` for a path under `captureDir()`, the folder the history repro files and play-test marks go in: `rel` is
+    /// relative with no `..`, as for `requestShot`.
+    pub fn requestCaptureShot(a: *Agent, rel: []const u8) ?[:0]const u8 {
+        if (!shotPathOk(rel)) return null;
+        const written = std.fmt.bufPrint(a.shot_buf[0..a.shot_buf.len], "{s}/{s}", .{ a.captureDir(), rel }) catch return null;
+        a.shot_buf[written.len] = 0;
+        a.shot_len = written.len;
+        a.shot_pending = true;
+        return a.shot_buf[0..written.len :0];
+    }
+
     /// `path` as a shot would resolve it: absolute, or under `--gk-out`.
     fn outPath(a: *const Agent, buf: []u8, path: []const u8) ?[]const u8 {
         if (std.fs.path.isAbsolute(path) or std.mem.eql(u8, a.out_dir, ".")) {

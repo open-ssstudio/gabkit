@@ -879,10 +879,17 @@ pub fn Ops(comptime Loop: type) type {
         pub fn attach(self: *Loop, hc: *host.app.Context) !void {
             hc.agent.history = .{ .userdata = self, .in_history = hookInHistory, .branch = hookBranch };
             self.app.history_query = .{ .userdata = self, .write = writeQuery };
+            try attachDevtools(self);
+        }
+
+        /// Gives the dev tools their view of the history: the Back and Live buttons, the status line, the cut after a game
+        /// command and the `rewind` and `replay` console commands. `attach` calls it; a headless test calls it to run a
+        /// game command with history on.
+        pub fn attachDevtools(self: *Loop) !void {
             if (comptime host.devtools.enabled) if (self.app.get(@import("defaults.zig").devtools)) |state| if (state.initialised) {
                 const dev = &state.dev;
                 const world: [*]const u8 = @ptrCast(self.core.world);
-                dev.history = .{ .userdata = self, .back = hookBack, .live = hookLive, .status = hookStatus, .before = hookBefore, .written = hookWritten, .world = world[0..@sizeOf(World)], .in_history = hookHeld };
+                dev.history = .{ .userdata = self, .back = hookBack, .live = hookLive, .status = hookStatus, .before = hookBefore, .written = hookWritten, .world = world[0..@sizeOf(World)], .in_history = hookHeld, .save = hookSave };
                 try dev.commands.add(.{ .name = "rewind", .doc = "Rewind to tick T (or -N ticks), paused in history; Play branches", .example = "rewind -60", .args = &.{.{ .name = "tick", .type = "i64" }}, .context = self, .invoke = cmdRewind });
                 try dev.commands.add(.{ .name = "replay", .doc = "Replay the history to tick T, or to the head with no argument", .example = "replay", .args = &.{.{ .name = "tick", .type = "u64" }}, .context = self, .invoke = cmdReplay });
             };
@@ -922,6 +929,18 @@ pub fn Ops(comptime Loop: type) type {
             const self = loopOf(userdata);
             self.hist.no_cut = false;
             self.hist.dev_hash = gk_world.snapshot.hash(self.core.world);
+        }
+
+        /// A play-test mark's state: the history as a repro file at `file`, like `history save`. Returns the tick the game is at: the
+        /// cursor, which is the head while live.
+        fn hookSave(userdata: *anyopaque, file: []const u8) anyerror!u64 {
+            const self = loopOf(userdata);
+            const gpa = self.app.gpa;
+            const bytes = try reproAlloc(self, gpa);
+            defer gpa.free(bytes);
+            const io = std.Io.Threaded.global_single_threaded.io();
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = bytes });
+            return self.hist.cursor_tick;
         }
 
         fn hookHeld(userdata: *anyopaque) bool {

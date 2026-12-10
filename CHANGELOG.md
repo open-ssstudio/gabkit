@@ -12,6 +12,7 @@
 - A transform that moves from `px`/`py` to `pivot` now turns about that point too, not about the node's authored pivot. In the battle-result demo the hero sways about its feet instead of its top left corner, so it sits about 10 to 17 px differently while it sways.
 - A locale blob without plural keys is unchanged: still version 1, the same bytes. A blob with them is version 2, which a reader from before this release refuses.
 - A key ending in `#zero`, `#one`, `#two`, `#few`, `#many` or `#other` is now a plural key. See `docs/migrations/0.3.0.md`.
+- In a dev build the dev tools take F8 for the play-test mark. A game that uses F8 sets `.mark_key = null` or another key in `dev.init(gpa, .{ ... })` ([migrations/0.3.0.md](docs/migrations/0.3.0.md)).
 
 ### Removed
 
@@ -30,6 +31,10 @@
 - The Vulkan pipeline cache is now also saved once it is warm: after 120 frames with no new pipeline, a worker thread writes `pipeline-cache.bin` (temporary file, then rename), so an app killed in the foreground keeps what it compiled. Before, only background and quit wrote it. The frame thread pays one atomic load per frame and nothing else. The log line reads `saved N bytes in T ms`. The patched SDL gains `GK_GetVulkanPipelinesCreated`; `docs/host.md` "Pipeline cache" has the rule and the prior art.
 
 - **Plural forms in `gk_loc`** (F1). A key can have a form per CLDR plural category (`zero`, `one`, `two`, `few`, `many`, `other`). In the Lokate sheet a plural key is rows named `key#one`, `key#other` and so on. The baker knows the CLDR cardinal rules of every language by its code (`"plural"` in a `languages.json` locale picks another language's), checks that each language has the rows it needs, and writes them into a locale blob version 2. `Catalog.format` and `textArgs` pick the form their count argument selects, with no allocation. New: `Catalog.pluralText`, `category`, `isPlural`, `countArg`, `pluralMarkup`, `pluralPlain`, `pluralRules` and the `gk_loc.plural` module. In `dynamic.json` a param can say `"plural": true`. The generated `text_args` of a plural key returns the form, which `NodeHandle.setTextArgsForm` passes on so rich text shows it, and `LocBridge` keeps one wire per form. See `docs/loc.md` "Plurals" and `docs/formats/loc.md`.
+
+- **A better console prompt.** The console ranks command names, tunable paths, enum values and the arguments of game commands by a fuzzy, case-insensitive match and lists them above the prompt. Tab takes the choice and Up and Down move it while you type. A game command's enum and bool arguments complete too (`Arg.choices`), and the usage of the command shows on top of the list. A line that fails with an unknown command, path or value logs `Did you mean: ...` with the nearest known word put in place. `Dev.commands.hints` and `didYouMean` do the matching with fixed buffers (`docs/devtools.md` "Console completion").
+- **Play-test mark.** F8, the console command `mark NOTE`, `gk-ctl mark NOTE` and `Dev.mark` save a note, a screenshot, the rewind history as a repro file and the changed tunables into one folder, `artifacts/playtest/<time>-<note>/` (`docs/devtools.md` "Play-test mark"). The new action is `playtest.mark`. `console.Command.passive` marks a command that writes no game state, so the touch hooks do not run for it.
+- **A play-test recipe.** `docs/devtools.md` "Cheats for play-testing" and the `gabkit` skill (rule 12, recipe 19) say which cheats and tunables a game registers with each mechanic, with code that the engine tests compile, run with the rewind history on, and replay. A cheat writes the World in its command, so the history cuts and a replay or a mark's state keeps it.
 
 ## 0.2.2 (2026-12-09)
 

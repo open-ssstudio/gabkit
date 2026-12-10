@@ -905,3 +905,89 @@ Draw from `world.pad.visual(&layout)` (pixels). To keep the system back gesture 
 `pad.controlRegions(&layout, &buf)` to `host.gestures.setExclusion` after each `.resized` (it takes the slice as it is; only 200 dp per side edge, from the bottom, is honoured, see `host.gestures.applied()`). Proof: `zig build test` for the
 rules (feed `Finger` values to `pad.feed` in a headless test) and a script with `finger_down`, `finger_move` and
 `finger_up` steps plus `expect world` on the hero.
+
+## 19. Cheats and tunables for play-testing a mechanic
+
+Engine game. Do this in the same change as the mechanic, so the owner and other agents can reach it without playing ten
+minutes first. Register: `give_gold N`, `set_level N`, `skip_time SECONDS`, `spawn KIND N` (an enum argument, so the
+console lists the names), `win`, `lose`, and the tunables `god_mode`, `damage_taken`, `gold_gain`. Everything vanishes
+without `agent-control` (the `dev.command` and `register` calls are empty stubs).
+
+**Write the World in the command handler, and keep the switches in the World.** The handler runs at the frame boundary; the
+rewind history compares the World's hash around it and cuts when it changed, so rewind, replay, `history verify` and the
+`state.gkimg` of a play-test mark all include the cheat. A command that only records a request in plugin state for the tick
+to apply leaves no trace the history can log, and a replay then loses the cheat. A multiplier is a tunable registered on a
+World field (`&world.knobs`): a change is a cut too, it shows in the Tunables window, persists in `tune/overrides.json` and
+appears in a mark's `tunables.txt`.
+
+The example's World has `gold`, `level`, `clock`, `foes`, `outcome` and `knobs` fields.
+
+```zig
+const engine = host.engine;
+
+pub const Kind = enum { grunt, brute, boss };
+
+/// Switches and multipliers the rules read as `world.knobs`: they show in the Tunables window.
+pub const Knobs = struct {
+    god_mode: bool = false,
+    damage_taken: f32 = 1,
+    gold_gain: f32 = 1,
+    pub const tune = .{
+        .damage_taken = .{ .min = 0, .max = 10, .step = 0.1, .doc = "Damage the player takes." },
+        .gold_gain = .{ .min = 0, .max = 100, .step = 0.5, .doc = "Gold earned." },
+    };
+};
+
+pub const World = struct {
+    gold: u32 = 0,
+    level: u8 = 1,
+    clock: f32 = 0,
+    foes: u16 = 0,
+    outcome: enum { playing, won, lost } = .playing,
+    knobs: Knobs = .{},
+};
+
+/// A plugin: add it after `engine.defaults`. The commands write the World at the frame boundary.
+pub const Cheats = struct {
+    pub const State = struct { world: *World = undefined };
+
+    pub fn start(s: *State, ctx: *engine.Ctx) !void {
+        s.world = ctx.world(World);
+        const dev = &ctx.get(engine.devtools).?.dev;
+        try host.tune.register(dev, "cheat", &s.world.knobs);
+        try dev.command("give_gold", giveGold, s, .{ .doc = "Add gold", .args = &.{"amount"} });
+        try dev.command("set_level", setLevel, s, .{ .doc = "Jump to a level", .args = &.{"level"} });
+        try dev.command("skip_time", skipTime, s, .{ .doc = "Move the clock on", .args = &.{"seconds"} });
+        try dev.command("spawn_foe", spawnFoe, s, .{ .doc = "Add foes", .args = &.{ "kind", "count" } });
+        try dev.command("win", win, s, .{ .doc = "Win this fight" });
+        try dev.command("lose", lose, s, .{ .doc = "Lose this fight" });
+    }
+
+    fn giveGold(s: *State, amount: u32) void {
+        s.world.gold +|= amount;
+    }
+    fn setLevel(s: *State, level: u8) void {
+        s.world.level = level;
+    }
+    fn skipTime(s: *State, seconds: f32) void {
+        s.world.clock += seconds;
+    }
+    fn spawnFoe(s: *State, kind: Kind, count: u16) void {
+        _ = kind;
+        s.world.foes +|= count; // the game's own spawn call goes here
+    }
+    fn win(s: *State) void {
+        s.world.outcome = .won;
+    }
+    fn lose(s: *State) void {
+        s.world.outcome = .lost;
+    }
+};
+```
+
+In the game: `pub fn plugins(app) !void { try app.add(engine.defaults); try app.add(Cheats); }`. Rules read `w.knobs`
+(`god_mode`, `damage_taken`, `gold_gain`). Proof: in the console, `spawn_foe ` lists the kinds, `spawn_foe gurnt 1` logs
+`Did you mean: spawn_foe grunt 1`, and `host/src/engine/headless_test.zig` ("play-test cheats") compiles and runs this code,
+including a run with the history on that verifies, rewinds, replays and marks after the cheats. Then F8 saves a mark of the
+moment (`docs/devtools.md` "Play-test mark"); after `--gk-restore state.gkimg`, `gk-ctl replay-to TICK` with the mark's
+`tick` reaches it.

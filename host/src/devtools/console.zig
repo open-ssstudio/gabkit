@@ -1,6 +1,7 @@
 //! Bounded console history, log and command queue. The host drains the queue at the frame boundary.
 const std = @import("std");
 const tune = @import("tune.zig");
+const fuzzy = @import("fuzzy.zig");
 const overrides = @import("overrides.zig");
 const log_ring = @import("log.zig");
 const world_source = @import("world_source.zig");
@@ -8,7 +9,12 @@ const world_source = @import("world_source.zig");
 pub const line_bytes = 192;
 const whitespace = " \t\r\n";
 
-pub const Arg = struct { name: []const u8, type: []const u8 };
+pub const Arg = struct {
+    name: []const u8,
+    type: []const u8,
+    /// The values the console offers for this argument: an enum's names, or `true` and `false` for a bool.
+    choices: []const []const u8 = &.{},
+};
 pub const Command = struct {
     name: []const u8,
     doc: []const u8,
@@ -17,6 +23,8 @@ pub const Command = struct {
     /// The game's registered context, passed back to the handler as its first argument.
     context: ?*anyopaque = null,
     invoke: *const fn (context: ?*anyopaque, args: []const u8) anyerror!void,
+    /// The command writes no game state, so the touch hooks (the history's cut, the game's `onTouch`) do not run for it.
+    passive: bool = false,
 };
 
 /// A command handler is `fn (context: *T, ...arguments) !void`: the first parameter is the pointer the game registers
@@ -55,6 +63,20 @@ pub fn ContextOf(comptime function: anytype) type {
     return T;
 }
 
+const bool_choices: []const []const u8 = &.{ "true", "false" };
+
+fn choicesOf(comptime T: type) []const []const u8 {
+    return switch (@typeInfo(T)) {
+        .bool => bool_choices,
+        .@"enum" => |info| blk: {
+            var names: []const []const u8 = &.{};
+            for (info.field_names) |name| names = names ++ &[_][]const u8{name};
+            break :blk names;
+        },
+        else => &.{},
+    };
+}
+
 /// Reflects a handler into a Command with no context yet; `dev.command` fills it in.
 pub fn reflect(comptime name: []const u8, comptime function: anytype, comptime options: Options) Command {
     const Fn = @TypeOf(function);
@@ -76,7 +98,7 @@ pub fn reflect(comptime name: []const u8, comptime function: anytype, comptime o
             for (info[0..i]) |other| {
                 if (std.mem.eql(u8, other.name, arg_name)) @compileError("duplicate console argument: " ++ arg_name);
             }
-            info[i] = .{ .name = arg_name, .type = if (T == []const u8) "string" else @typeName(T) };
+            info[i] = .{ .name = arg_name, .type = if (T == []const u8) "string" else @typeName(T), .choices = choicesOf(T) };
         }
         const frozen = info;
         break :blk &frozen;
@@ -277,6 +299,13 @@ pub const State = struct {
             const touched = state.execute(registry, line, &out, save) catch |err| {
                 if (touch) |notify| if (notify.failed) |failed| failed(notify.context);
                 state.logAs(.@"error", .cmd, if (err == error.OverridesChanged) "OverridesChanged: file edited on disk. Wait for reload before saving again." else @errorName(err));
+                var corrected: [line_bytes]u8 = undefined;
+                // A World path failure is logged by `worldEdit`, not thrown, so no tunable is suggested for one.
+                const typo = err == error.UnknownCommand or err == error.UnknownPath or err == error.InvalidEnumTag or err == error.InvalidValue;
+                if (if (typo) state.didYouMean(registry, line, &corrected) else null) |better| {
+                    var hint: [line_bytes + 16]u8 = undefined;
+                    state.logAs(.info, .cmd, std.fmt.bufPrint(&hint, "Did you mean: {s}", .{better}) catch better);
+                }
                 continue;
             };
             if (out.end != 0) state.logAs(.info, .cmd, out.buffered());
@@ -292,7 +321,7 @@ pub const State = struct {
         if (state.find(name)) |command| {
             try command.invoke(command.context, words.rest);
             try writer.writeAll("OK");
-            return true;
+            return !command.passive;
         }
         if (std.mem.eql(u8, name, "save")) {
             if (try words.next() != null) return error.TooManyArguments;
@@ -391,58 +420,219 @@ pub const State = struct {
         if (clamped) try writer.writeAll(" (clamped)");
     }
 
+    /// Ranks what could complete the word under the cursor of `line`: command names, tunable paths, the values of a
+    /// choice tunable, and the typed arguments of a game command (enum names, `true` and `false`). Matching is fuzzy and
+    /// ignores case. Fills `out` and allocates nothing, so the prompt can call it as the text changes.
+    pub fn hints(state: *State, registry: *tune.Registry, line: []const u8, out: *Hints) void {
+        out.* = .{};
+        const parsed = tokenize(line) orelse return;
+        const current: []const u8 = if (parsed.trailing_space) "" else parsed.items[parsed.count - 1];
+        const before = parsed.items[0 .. parsed.count - @intFromBool(!parsed.trailing_space)];
+        const start = if (parsed.trailing_space) line.len else @intFromPtr(current.ptr) - @intFromPtr(line.ptr);
+        out.token_start = start;
+        out.token = current;
+        const which = slotFor(state, registry, before);
+        if (before.len != 0) out.usage_len = @intCast(state.usageLine(before[0], &out.usage_buf).len);
+        var sink: HintSink = .{ .out = out, .query = current };
+        state.feed(registry, which, &sink);
+    }
+
+    /// Tab: completes the word under the cursor to the best match.
     pub fn complete(state: *State, registry: *tune.Registry, line: []const u8, output: *[line_bytes]u8) ?[]const u8 {
-        var words = std.mem.tokenizeAny(u8, line, whitespace);
-        var result: Completion = .{ .prefix = "" };
-        var start: usize = 0;
-        const first = words.next() orelse "";
-        if (first.len == line.len) {
-            result.prefix = first;
-            for (&builtins) |cmd| result.add(cmd);
-            for (state.commands[0..state.command_count]) |cmd| result.add(cmd.name);
-        } else if (std.mem.eql(u8, first, "set") or std.mem.eql(u8, first, "get") or std.mem.eql(u8, first, "reset")) {
-            const path = words.next() orelse "";
-            if (path.len == 0 or path.ptr + path.len == line.ptr + line.len) {
-                result.prefix = path;
-                start = if (path.len == 0) line.len else @intFromPtr(path.ptr) - @intFromPtr(line.ptr);
-                for (registry.rows()) |*row| result.add(row.meta.path);
-            } else if (std.mem.eql(u8, first, "set")) {
-                const row = registry.find(path) orelse return null;
-                if (row.meta.kind != .choice) return null;
-                const value = words.next() orelse "";
-                if (value.len != 0 and value.ptr + value.len != line.ptr + line.len) return null;
-                result.prefix = value;
-                start = if (value.len == 0) line.len else @intFromPtr(value.ptr) - @intFromPtr(line.ptr);
-                for (row.meta.choices) |choice| result.add(choice);
+        var found: Hints = .{};
+        state.hints(registry, line, &found);
+        return found.accept(line, 0, output);
+    }
+
+    /// For a line that failed: the same line with the first word the console does not know (a command, a path or a value
+    /// from a fixed list) replaced by the nearest known one. Null when every word is fine or none is close to anything.
+    pub fn didYouMean(state: *State, registry: *tune.Registry, line: []const u8, output: *[line_bytes]u8) ?[]const u8 {
+        const parsed = tokenize(line) orelse return null;
+        for (0..parsed.count) |i| {
+            const word = parsed.items[i];
+            if (word[0] == '{' or word[0] == '[') return null;
+            const bare = if (word.len > 1 and word[0] == '"' and word[word.len - 1] == '"') word[1 .. word.len - 1] else word;
+            const which = slotFor(state, registry, parsed.items[0..i]);
+            if (which == .none or which == .arguments) continue;
+            var nearest: Nearest = .{ .query = bare };
+            state.feed(registry, which, &nearest);
+            if (nearest.exact) continue;
+            const better = nearest.best() orelse return null;
+            const offset = @intFromPtr(word.ptr) - @intFromPtr(line.ptr);
+            return std.fmt.bufPrint(output, "{s}{s}{s}", .{ line[0..offset], better, line[offset + word.len ..] }) catch null;
+        }
+        return null;
+    }
+
+    fn feed(state: *const State, registry: *tune.Registry, which: Slot, sink: anytype) void {
+        switch (which) {
+            .none, .arguments => {},
+            .game_commands => for (state.commands[0..state.command_count]) |cmd| sink.add(cmd.name),
+            .commands => {
+                for (&builtins) |name| sink.add(name);
+                if (state.world != null) for ([_][]const u8{ "spawn", "despawn" }) |name| sink.add(name);
+                for (state.commands[0..state.command_count]) |cmd| sink.add(cmd.name);
+            },
+            .paths => for (registry.rows()) |*row| sink.add(row.meta.path),
+            .choices => |list| for (list) |name| sink.add(name),
+        }
+    }
+
+    /// One line for a command's arguments: `give_gold n:u32  Grant gold`.
+    fn usageLine(state: *const State, name: []const u8, buffer: *[usage_bytes]u8) []const u8 {
+        const cmd = state.find(name) orelse return "";
+        var out: std.Io.Writer = .fixed(buffer);
+        out.writeAll(cmd.name) catch return out.buffered();
+        for (cmd.args) |arg| out.print(" {s}:{s}", .{ arg.name, arg.type }) catch return out.buffered();
+        if (cmd.doc.len != 0) out.print("  {s}", .{cmd.doc}) catch {};
+        return out.buffered();
+    }
+};
+
+pub const usage_bytes = 160;
+/// How many ranked completions `State.hints` keeps.
+pub const max_hints = 8;
+const max_words = 16;
+
+/// What the word under the cursor can be.
+const Slot = union(enum) {
+    none,
+    /// A game command's argument with no fixed values: only the usage line helps.
+    arguments,
+    commands,
+    /// What `help NAME` takes: the game's own commands.
+    game_commands,
+    paths,
+    choices: []const []const u8,
+};
+
+/// The ranked completions of `State.hints`. The strings point at command names, tunable paths and enum names, which live as
+/// long as the registrations.
+pub const Hints = struct {
+    items: [max_hints][]const u8 = undefined,
+    scores: [max_hints]i32 = undefined,
+    count: usize = 0,
+    /// Every match, including the ones past the list.
+    total: usize = 0,
+    /// Where the word being completed starts in the line, and what has been typed of it.
+    token_start: usize = 0,
+    token: []const u8 = "",
+    usage_len: u8 = 0,
+    usage_buf: [usage_bytes]u8 = undefined,
+
+    /// The usage of the command being typed, once its name is complete: `give_gold n:u32  Grant gold`. Empty otherwise.
+    pub fn usage(h: *const Hints) []const u8 {
+        return h.usage_buf[0..h.usage_len];
+    }
+
+    /// `line` with the word under the cursor replaced by hint `index`, and a space after it. Null when there is no such hint.
+    pub fn accept(h: *const Hints, line: []const u8, index: usize, output: *[line_bytes]u8) ?[]const u8 {
+        if (index >= h.count) return null;
+        return std.fmt.bufPrint(output, "{s}{s} ", .{ line[0..h.token_start], h.items[index] }) catch null;
+    }
+
+    fn insert(h: *Hints, candidate: []const u8, points: i32) void {
+        h.total += 1;
+        var at = h.count;
+        while (at > 0) : (at -= 1) {
+            const better = points > h.scores[at - 1] or (points == h.scores[at - 1] and candidate.len < h.items[at - 1].len);
+            if (!better) break;
+        }
+        if (at == max_hints) return;
+        const last = if (h.count == max_hints) max_hints - 1 else h.count;
+        var i = last;
+        while (i > at) : (i -= 1) {
+            h.items[i] = h.items[i - 1];
+            h.scores[i] = h.scores[i - 1];
+        }
+        h.items[at] = candidate;
+        h.scores[at] = points;
+        if (h.count < max_hints) h.count += 1;
+    }
+};
+
+const HintSink = struct {
+    out: *Hints,
+    query: []const u8,
+
+    fn add(s: *HintSink, candidate: []const u8) void {
+        if (fuzzy.score(s.query, candidate)) |points| s.out.insert(candidate, points);
+    }
+};
+
+/// The best "did you mean" for one word: the best fuzzy match when the word is at least three characters long, else the
+/// candidate a few edits away.
+const Nearest = struct {
+    query: []const u8,
+    exact: bool = false,
+    fuzzy_best: ?[]const u8 = null,
+    fuzzy_score: i32 = 0,
+    edit_best: ?[]const u8 = null,
+    edit_distance: usize = 0,
+
+    fn add(n: *Nearest, candidate: []const u8) void {
+        if (std.mem.eql(u8, n.query, candidate)) n.exact = true;
+        if (n.query.len >= 3) if (fuzzy.score(n.query, candidate)) |points| {
+            if (n.fuzzy_best == null or points > n.fuzzy_score) {
+                n.fuzzy_best = candidate;
+                n.fuzzy_score = points;
             }
-        }
-        const matched = result.common orelse return null;
-        const suffix = if (result.matches == 1) " " else "";
-        if (matched.len == result.prefix.len and result.matches > 1) {
-            for (result.examples[0..@min(result.matches, result.examples.len)]) |example| state.logAs(.info, .cmd, example);
-            return null;
-        }
-        return std.fmt.bufPrint(output, "{s}{s}{s}", .{ line[0..start], matched, suffix }) catch null;
+        };
+        const allowed = @max(1, @min(3, n.query.len / 3));
+        if (fuzzy.distance(n.query, candidate)) |d| if (d <= allowed and (n.edit_best == null or d < n.edit_distance)) {
+            n.edit_best = candidate;
+            n.edit_distance = d;
+        };
+    }
+
+    fn best(n: *const Nearest) ?[]const u8 {
+        return n.fuzzy_best orelse n.edit_best;
     }
 };
 
-const Completion = struct {
-    prefix: []const u8,
-    common: ?[]const u8 = null,
-    matches: usize = 0,
-    examples: [8][]const u8 = undefined,
-
-    fn add(c: *Completion, candidate: []const u8) void {
-        if (!std.mem.startsWith(u8, candidate, c.prefix)) return;
-        if (c.matches < c.examples.len) c.examples[c.matches] = candidate;
-        c.matches += 1;
-        if (c.common) |prev| {
-            var count: usize = c.prefix.len;
-            while (count < @min(prev.len, candidate.len) and prev[count] == candidate[count]) count += 1;
-            c.common = prev[0..count];
-        } else c.common = candidate;
-    }
+const Tokens = struct {
+    items: [max_words][]const u8 = undefined,
+    count: usize = 0,
+    /// The line ends in a space (or is empty): the next word has not started.
+    trailing_space: bool = true,
 };
+
+/// Splits a prompt line like the command parser does. Null when a quote or bracket is open or there are too many words.
+fn tokenize(line: []const u8) ?Tokens {
+    var out: Tokens = .{};
+    var words: Words = .{ .rest = line };
+    while (true) {
+        const word = (words.next() catch return null) orelse break;
+        if (out.count == max_words) return null;
+        out.items[out.count] = word;
+        out.count += 1;
+    }
+    out.trailing_space = line.len == 0 or std.mem.indexOfScalar(u8, whitespace, line[line.len - 1]) != null;
+    return out;
+}
+
+/// What the word after `before` may be.
+fn slotFor(state: *const State, registry: *tune.Registry, before: []const []const u8) Slot {
+    if (before.len == 0) return .commands;
+    const is = std.mem.eql;
+    const first = before[0];
+    if (is(u8, first, "set") or is(u8, first, "get") or is(u8, first, "reset")) {
+        if (before.len == 1) return .paths;
+        if (before.len != 2 or !is(u8, first, "set")) return .none;
+        const row = registry.find(before[1]) orelse return .none;
+        return switch (row.meta.kind) {
+            .choice => .{ .choices = row.meta.choices },
+            .bool => .{ .choices = bool_choices },
+            else => .none,
+        };
+    }
+    if (is(u8, first, "help")) return if (before.len == 1) .game_commands else .none;
+    const cmd = state.find(first) orelse return .none;
+    const index = before.len - 1;
+    if (index >= cmd.args.len) return .none;
+    const choices = cmd.args[index].choices;
+    return if (choices.len != 0) .{ .choices = choices } else .arguments;
+}
 
 test "devtools console reflects types and rejects invalid typed invocations" {
     const CommandState = struct {
@@ -586,4 +776,92 @@ test "devtools console reads and writes the World by path when the engine instal
             return error.TestExpectedEqual;
         }
     }
+}
+
+test "devtools console ranks fuzzy hints for commands, paths and argument values, ignoring case" {
+    const Mode = enum { warm, cold };
+    const Game = struct {
+        fn giveGold(_: *@This(), _: u32) void {}
+        fn setLevel(_: *@This(), _: u8) void {}
+        fn spawnFoe(_: *@This(), _: Mode, _: bool) void {}
+    };
+    var game: Game = .{};
+    var state: State = .{};
+    inline for (.{ .{ "give_gold", Game.giveGold }, .{ "set_level", Game.setLevel }, .{ "spawn_foe", Game.spawnFoe } }) |entry| {
+        var cmd = comptime reflect(entry[0], entry[1], .{ .doc = "Does it." });
+        cmd.context = &game;
+        try state.add(cmd);
+    }
+    var settings: struct { density: f32 = 0.5, mode: enum { low, high } = .low } = .{};
+    var rows: [tune.Registry.default_capacity]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
+    try tune.register(&registry, "fog", &settings);
+    var found: Hints = .{};
+
+    state.hints(&registry, "GG", &found);
+    try std.testing.expectEqualStrings("give_gold", found.items[0]);
+    state.hints(&registry, "sl", &found);
+    try std.testing.expectEqualStrings("set_level", found.items[0]);
+    // Several matches come best first, and the count says how many there are.
+    state.hints(&registry, "s", &found);
+    try std.testing.expect(found.total >= 4);
+    try std.testing.expectEqualStrings("set", found.items[0]);
+
+    state.hints(&registry, "get FDen", &found);
+    try std.testing.expectEqualStrings("fog.density", found.items[0]);
+    try std.testing.expectEqual(@as(usize, 4), found.token_start);
+
+    state.hints(&registry, "spawn_foe ", &found);
+    try std.testing.expectEqual(@as(usize, 2), found.count);
+    try std.testing.expectEqualStrings("warm", found.items[0]);
+    try std.testing.expect(std.mem.startsWith(u8, found.usage(), "spawn_foe arg1:"));
+    state.hints(&registry, "spawn_foe COL", &found);
+    try std.testing.expectEqualStrings("cold", found.items[0]);
+    state.hints(&registry, "spawn_foe cold T", &found);
+    try std.testing.expectEqualStrings("true", found.items[0]);
+    state.hints(&registry, "give_gold ", &found);
+    try std.testing.expectEqual(@as(usize, 0), found.count);
+    try std.testing.expect(found.usage().len != 0);
+    state.hints(&registry, "set fog.mode H", &found);
+    try std.testing.expectEqualStrings("high", found.items[0]);
+
+    var scratch: [line_bytes]u8 = undefined;
+    state.hints(&registry, "spawn_foe c", &found);
+    try std.testing.expectEqualStrings("spawn_foe cold ", found.accept("spawn_foe c", 0, &scratch).?);
+    try std.testing.expect(found.accept("spawn_foe c", 5, &scratch) == null);
+    state.hints(&registry, "give \"unterminated", &found);
+    try std.testing.expectEqual(@as(usize, 0), found.count);
+}
+
+test "devtools console suggests the nearest name for an unknown command, path or value" {
+    const Mode = enum { warm, cold };
+    const Game = struct {
+        fn spawnFoe(_: *@This(), _: Mode) void {}
+    };
+    var game: Game = .{};
+    var state: State = .{};
+    var cmd = comptime reflect("spawn_foe", Game.spawnFoe, .{});
+    cmd.context = &game;
+    try state.add(cmd);
+    var settings: struct { density: f32 = 0.5, mode: enum { low, high } = .low } = .{};
+    var rows: [tune.Registry.default_capacity]tune.Row = undefined;
+    var registry: tune.Registry = .init(&rows);
+    try tune.register(&registry, "fog", &settings);
+    var scratch: [line_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("spawn_foe cold", state.didYouMean(&registry, "spwan_foe cold", &scratch).?);
+    try std.testing.expectEqualStrings("spawn_foe cold", state.didYouMean(&registry, "spawn_foe colt", &scratch).?);
+    try std.testing.expectEqualStrings("spawn_foe cold", state.didYouMean(&registry, "spawn_foe \"Cold\"", &scratch).?);
+    try std.testing.expectEqualStrings("get fog.density", state.didYouMean(&registry, "get fog.densty", &scratch).?);
+    try std.testing.expectEqualStrings("set fog.mode high", state.didYouMean(&registry, "set fog.mode hgih", &scratch).?);
+    try std.testing.expectEqualStrings("help spawn_foe", state.didYouMean(&registry, "help spwn", &scratch).?);
+    try std.testing.expect(state.didYouMean(&registry, "spawn_foe cold", &scratch) == null);
+    try std.testing.expect(state.didYouMean(&registry, "zzzzzz", &scratch) == null);
+
+    try state.submit("spwan_foe cold");
+    try state.submit("spawn_foe colt");
+    state.drain(&registry, null);
+    try std.testing.expectEqualStrings("Did you mean: spawn_foe cold", state.recent(0));
+    try std.testing.expectEqualStrings("InvalidEnumTag", state.recent(1));
+    try std.testing.expectEqualStrings("Did you mean: spawn_foe cold", state.recent(3));
+    try std.testing.expectEqualStrings("UnknownCommand", state.recent(4));
 }

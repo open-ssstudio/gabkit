@@ -34,7 +34,7 @@ This file routes. Each topic has a reference file under `reference/`; its first 
 | Common pitfalls: mistakes games on GabKit have made, and the right way | [reference/pitfalls.md](reference/pitfalls.md) |
 | Profiler zones, Work and Wait, hardware counters, budgets, captures, the combat bench | [reference/performance.md](reference/performance.md) |
 | Agent loop: `zig build dev`, `gk-dev wait`, live restart, rewind and replay, gk-ctl, scripts, capture, dev UI windows, tunables, console, shots, effect gallery (preview scenes, scrub the clock, stills), live reload | [reference/workflow.md](reference/workflow.md) |
-| Copy-ready code (17 recipes): new game, rules and tests, World table, save, engine plugin, UI screen, tunable, zone, shot, asset, material, text prewarm, sprite writer, baked glyphs, run resume, rewind and replay | [reference/recipes.md](reference/recipes.md) |
+| Copy-ready code (19 recipes): new game, rules and tests, World table, save, engine plugin, UI screen, tunable, zone, shot, asset, material, text prewarm, sprite writer, baked glyphs, run resume, rewind and replay, touch controls, play-test cheats and tunables | [reference/recipes.md](reference/recipes.md) |
 | GabKit UI: `.ui.zon`, bake, screens, text, controls, rect lists, windows, motion, tooltips | [reference/ui.md](reference/ui.md) |
 | Turn a design mockup (Claude Design board, HTML/CSS) into `.ui.zon` screens and prove it matches (board render, `ui-shot --rects`, rectangle diff): the separate skill [mockup-to-gk-ui](../mockup-to-gk-ui/SKILL.md) | [../mockup-to-gk-ui/SKILL.md](../mockup-to-gk-ui/SKILL.md) |
 | Drawing: sprites and the sharp pixel-art filter, particles, Effekseer, materials, post effects and their hooks, lighting, 3D, graphics presets, impostor crowds | [reference/rendering.md](reference/rendering.md) |
@@ -88,6 +88,11 @@ These hold everywhere. [reference/conventions.md](reference/conventions.md) has 
     ([reference/performance.md](reference/performance.md)).
 11. **Live restart keeps the World.** Build World-derived state and ids into restored containers in a plugin's `ready`
     hook, never in `start` ([reference/world.md](reference/world.md)).
+12. **Wire the cheats when you build a mechanic.** Register the console commands and tunables that reach it (give, set
+    level, skip time, spawn, win, lose, god mode, multipliers) in the same change, so it can be play-tested at once
+    (recipe 19; `docs/devtools.md` "Cheats for play-testing"). A command writes the World itself and the switches live
+    in the World, or the history loses the cheat on replay. F8 or `gk-ctl mark NOTE` then saves a note, shot, state and
+    changed tunables in one folder.
 
 ## Verify in the game
 
