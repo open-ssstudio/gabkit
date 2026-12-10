@@ -175,7 +175,7 @@ test "diff between the gate and its jungle variant: one added object, the re-dre
     const base = try load(ids.Scene.beacon_gate.id());
     const v = try load(ids.Scene.beacon_gate_jungle.id());
     var buf: [64]gk_scene.Change = undefined;
-    const changes = try gk_scene.diff(base, v, &buf);
+    const changes = try gk_scene.diff(base, v, types.components, &buf);
     var added: u32 = 0;
     for (changes) |c| {
         if (c.old == null) {
@@ -183,11 +183,11 @@ test "diff between the gate and its jungle variant: one added object, the re-dre
             try testing.expectEqual(gk_scene.keyOf("Keep1/Vines"), c.key);
         } else if (c.key == gk_scene.keyOf("Wall1")) {
             try testing.expect(c.switched and !c.changed and !c.moved);
-        } else if (c.key == gk_scene.keyOf("Keep1") or c.key == gk_scene.keyOf("Brazier1/Glow") or c.key == gk_scene.keyOf("")) {
-            // The root's landmark holds an `ObjectRef` (an index): the added object moved the spawn's index.
-            try testing.expect(c.changed and !c.switched);
+        } else if (c.key == gk_scene.keyOf("Keep1") or c.key == gk_scene.keyOf("Brazier1/Glow")) {
+            try testing.expect(c.changed and !c.switched and !c.moved);
         } else return error.UnexpectedChange;
     }
+    // The root's landmark points at BossSpawn, whose index the added object moved: by key it is the same reference.
     try testing.expectEqual(@as(u32, 1), added);
-    try testing.expectEqual(@as(usize, 5), changes.len);
+    try testing.expectEqual(@as(usize, 4), changes.len);
 }

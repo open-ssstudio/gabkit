@@ -316,8 +316,8 @@ test "diff lists added, removed, moved, changed and switched objects by key" {
     const old = try scene.Scene.parse(try sample(a));
     const new = try scene.Scene.parse(try edited(a));
     var buf: [9]scene.Change = undefined;
-    try testing.expectEqual(@as(usize, 0), (try scene.diff(old, old, &buf)).len);
-    const changes = try scene.diff(old, new, &buf);
+    try testing.expectEqual(@as(usize, 0), (try scene.diff(old, old, .{}, &buf)).len);
+    const changes = try scene.diff(old, new, .{}, &buf);
     try testing.expectEqual(@as(usize, 4), changes.len);
     for (changes, 1..) |c, k| if (k < changes.len) try testing.expect(c.key < changes[k].key);
     const find = struct {
@@ -327,10 +327,92 @@ test "diff lists added, removed, moved, changed and switched objects by key" {
         }
     }.f;
     try testing.expectEqual(scene.Change{ .key = scene.keyOf("A"), .old = 1, .new = 1, .moved = true }, find(changes, "A"));
-    try testing.expectEqual(scene.Change{ .key = scene.keyOf("A/B"), .old = 2, .new = 2, .changed = true }, find(changes, "A/B"));
+    // B's light changed, and B moved with its parent.
+    try testing.expectEqual(scene.Change{ .key = scene.keyOf("A/B"), .old = 2, .new = 2, .moved = true, .changed = true }, find(changes, "A/B"));
     try testing.expectEqual(scene.Change{ .key = scene.keyOf("C"), .old = 3, .new = 3, .switched = true }, find(changes, "C"));
     try testing.expectEqual(scene.Change{ .key = scene.keyOf("D"), .old = null, .new = 4 }, find(changes, "D"));
     // The other way round, D is removed.
-    try testing.expectEqual(scene.Change{ .key = scene.keyOf("D"), .old = 4, .new = null }, find(try scene.diff(new, old, &buf), "D"));
-    try testing.expectError(error.NoSpaceLeft, scene.diff(old, new, buf[0..3]));
+    try testing.expectEqual(scene.Change{ .key = scene.keyOf("D"), .old = 4, .new = null }, find(try scene.diff(new, old, .{}, &buf), "D"));
+    try testing.expectError(error.NoSpaceLeft, scene.diff(old, new, .{}, buf[0..3]));
+}
+
+/// `sample` with A's transform, A's flags and the door's target chosen, and optionally an object X inserted before A, which
+/// moves A, A/B and C one index up.
+fn variant(a: std.mem.Allocator, a_x: f32, a_flags: u32, with_x: bool, door_target: u32) ![]u8 {
+    const shift: u32 = @intFromBool(with_x);
+    var objects: std.ArrayList(format.ObjectRecord) = .empty;
+    try objects.append(a, obj(format.no_parent, 4 + shift, "", 10, format.flag_active));
+    if (with_x) try objects.append(a, obj(0, 2, "X", 7, format.flag_active));
+    try objects.append(a, obj(0, 3 + shift, "A", a_x, a_flags));
+    try objects.append(a, obj(1 + shift, 3 + shift, "A/B", 2, format.flag_active | format.flag_exported));
+    try objects.append(a, obj(0, 4 + shift, "C", 3, 0));
+    var prop_rows: std.ArrayList(u8) = .empty;
+    try prop_rows.appendSlice(a, try row(Prop, .{ .fire = true, .light = .{ .range = 8.5 } }, a));
+    try prop_rows.appendSlice(a, try row(Prop, .{ .block_half = .{ 3, 1 }, .kind = .keep }, a));
+    const tables = [_]format.TableInput{
+        .{ .name_id = scene.nameId("prop"), .schema_id = scene.schemaId(Prop), .stride = @intCast(scene.maxEncodedSize(Prop)), .owners = &.{ 1 + shift, 3 + shift }, .rows = prop_rows.items },
+        .{ .name_id = scene.nameId("light"), .schema_id = scene.schemaId(scene.Light), .stride = @intCast(scene.maxEncodedSize(scene.Light)), .owners = &.{2 + shift}, .rows = try row(scene.Light, .{ .range = 6, .color = .{ 255, 90, 24 } }, a) },
+        .{ .name_id = scene.nameId("door"), .schema_id = scene.schemaId(Door), .stride = @intCast(scene.maxEncodedSize(Door)), .owners = &.{3 + shift}, .rows = try row(Door, .{ .target = .{ .index = door_target } }, a) },
+    };
+    return format.write(a, objects.items, &.{0x1234}, &tables, 0xabcd);
+}
+
+test "diff compares object references by their target's key: an index shift is no change, a retarget is" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const old = try scene.Scene.parse(try sample(a));
+    var buf: [10]scene.Change = undefined;
+
+    // X pushes A/B from index 2 to 3; the door still points at A/B.
+    const shifted = try scene.Scene.parse(try variant(a, 1, format.flag_active, true, 3));
+    const same = try scene.diff(old, shifted, game, &buf);
+    try testing.expectEqual(@as(usize, 1), same.len);
+    try testing.expectEqual(scene.Change{ .key = scene.keyOf("X"), .old = null, .new = 1 }, same[0]);
+
+    // The door now points at A, which sits at A/B's old index 2: the bytes are the same, the target is not.
+    const retargeted = try scene.Scene.parse(try variant(a, 1, format.flag_active, true, 2));
+    const changes = try scene.diff(old, retargeted, game, &buf);
+    try testing.expectEqual(@as(usize, 2), changes.len);
+    for (changes) |c| {
+        if (c.key == scene.keyOf("X")) continue;
+        try testing.expectEqual(scene.Change{ .key = scene.keyOf("C"), .old = 3, .new = 4, .changed = true }, c);
+    }
+}
+
+test "diff lists the descendants of a moved or switched object with the same flag" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const old = try scene.Scene.parse(try sample(a));
+    var buf: [8]scene.Change = undefined;
+
+    // Only A moved; A/B is the same object under a moved parent.
+    const moved = try scene.diff(old, try scene.Scene.parse(try variant(a, 1.5, format.flag_active, false, 2)), game, &buf);
+    try testing.expectEqual(@as(usize, 2), moved.len);
+    for (moved) |c| {
+        try testing.expect(c.key == scene.keyOf("A") or c.key == scene.keyOf("A/B"));
+        try testing.expect(c.moved and !c.changed and !c.switched);
+    }
+
+    // A switched off: A/B is no longer active in the scene.
+    const switched = try scene.diff(old, try scene.Scene.parse(try variant(a, 1, 0, false, 2)), game, &buf);
+    try testing.expectEqual(@as(usize, 2), switched.len);
+    for (switched) |c| try testing.expect(c.switched and !c.moved and !c.changed);
+}
+
+test "instantiate hands an object under a switched-off parent active = false" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const s = try scene.Scene.parse(try variant(arena.allocator(), 1, 0, false, 2));
+    const Lights = struct {
+        active: ?bool = null,
+        pub fn light(l: *@This(), at: scene.Placed, _: scene.Light) !void {
+            l.active = at.active;
+        }
+    };
+    var seen: Lights = .{};
+    var transforms: [4]scene.Mat4 = undefined;
+    try scene.instantiate(s, game, Lights, &seen, .{ .scene_id = 1, .transforms = &transforms });
+    try testing.expectEqual(@as(?bool, false), seen.active);
 }
