@@ -1,4 +1,4 @@
-// The bottom panel: bake errors and reload diagnostics.
+// The bottom panel: two tabs. Console lists bake errors and reload diagnostics; Timeline (M7) edits the open document's clips.
 .{
     .kind = .component,
     .name = "EdConsole",
@@ -7,8 +7,19 @@
         .size = .{ .w = .fill, .h = .fill },
         .children = .{
             .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .offset = .{ 0, 0 }, .sprite = .{ .tex = "white.png", .tint = "#23252C" } },
-            .{ .name = "Header", .instance = "EkPanelHeader", .overrides = .{ .@"Title.text" = "Console" } },
+            .{ .name = "tab1", .instance = "EdTab", .overrides = .{ .x = 0, .w = 90, .@"Label.text" = "Console" } },
+            .{ .name = "tab2", .instance = "EdTab", .overrides = .{ .x = 90, .w = 90, .@"Label.text" = "Timeline" } },
+            .{ .name = "Line", .size = .{ .w = .{ .percent = 100 }, .h = 1 }, .offset = .{ 0, 23 }, .sprite = .{ .tex = "white.png", .tint = "#32353E" } },
+            .{ .name = "Marker", .size = .{ .w = 90, .h = 2 }, .offset = .{ 0, 22 }, .sprite = .{ .tex = "white.png", .tint = "#3F88EA" } },
             .{ .name = "Log", .instance = "EkListBox", .overrides = .{ .x = 4, .y = 28, .w = .{ .parent = -8 }, .h = .{ .parent = -32 } } },
+            .{ .name = "Timeline", .instance = "EdTimeline", .overrides = .{ .x = 0, .y = 24, .w = .{ .percent = 100 }, .h = .{ .parent = -24 }, .visible = false } },
+        },
+    },
+    .behaviors = .{"tab_group"},
+    .states = .{
+        .tab_group = .{
+            .tab1 = .{ .{ "Marker", .x, 0 }, .{ "tab1/Label", .tint, "#D6D9E0" }, .{ "tab2/Label", .tint, "#8C92A1" }, .{ "Log", .visible, true }, .{ "Timeline", .visible, false } },
+            .tab2 = .{ .{ "Marker", .x, 90 }, .{ "tab1/Label", .tint, "#8C92A1" }, .{ "tab2/Label", .tint, "#D6D9E0" }, .{ "Log", .visible, false }, .{ "Timeline", .visible, true } },
         },
     },
 }

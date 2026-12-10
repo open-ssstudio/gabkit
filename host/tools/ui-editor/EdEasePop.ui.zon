@@ -1,0 +1,12 @@
+// The timeline's ease picker: every ease as a small curve and its name. A click or Enter picks, Escape closes.
+.{
+    .kind = .component,
+    .name = "EdEasePop",
+    .root = .{
+        .name = "EdEasePop",
+        .size = .{ .w = 190, .h = 300 },
+        .children = .{
+            .{ .name = "List", .instance = "EkListBox", .overrides = .{ .w = 190, .h = 300 } },
+        },
+    },
+}

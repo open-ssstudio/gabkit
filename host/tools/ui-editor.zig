@@ -18,6 +18,7 @@ const max_layout_args = 16;
 const schema = ui.schema;
 const zon_edit = ui.zon_edit;
 const edit = @import("ui-editor-edit.zig");
+const tlm = @import("ui-editor-timeline.zig");
 const ea = @import("ui-editor-assets.zig");
 const gk_loc = @import("gk_loc");
 
@@ -27,7 +28,7 @@ const Allocator = std.mem.Allocator;
 const blob = @embedFile("ui-editor.uib");
 const white_png = @embedFile("white.png");
 const icons_png = @embedFile("icons.png");
-const usage = "usage: zig build ui-editor -- [PROJECT_DIR | FILE.ui.zon] [--doc NAME] [--palette FILE.json] [--loc DIR] [--font-map FILE.zon] [--material-layout NAME.layout.zon]... [--shot FILE.png [--shot-node PATH] [--shot-pick texture|palette|key] [--shot-lang CODE|pseudo|length|keys]] [--check] [--editkit=DIR] [--copy-to DIR] [--scratch DIR]\n";
+const usage = "usage: zig build ui-editor -- [PROJECT_DIR | FILE.ui.zon] [--doc NAME] [--palette FILE.json] [--loc DIR] [--font-map FILE.zon] [--material-layout NAME.layout.zon]... [--shot FILE.png [--shot-node PATH] [--shot-pick texture|palette|key] [--shot-lang CODE|pseudo|length|keys] [--shot-timeline]] [--check] [--editkit=DIR] [--copy-to DIR] [--scratch DIR]\n";
 const text_size: f32 = 13;
 const wheel_step: f32 = 48;
 const bg: ui.draw.Color = .{ .r = 22, .g = 23, .b = 27, .a = 255 };
@@ -64,6 +65,8 @@ const Options = struct {
     shot_node: ?[]const u8 = null,
     shot_pick: ?PickKind = null,
     shot_lang: ?[]const u8 = null,
+    /// For `--shot`: show the Timeline tab with the first clip, a block selected, the playhead part way and Rec on.
+    shot_timeline: bool = false,
     check: bool = false,
     /// The editkit project with its generated icon atlas (the build passes its staged copy; `tools/editkit` alone does not
     /// bake): `--check` works on a copy of it.
@@ -90,6 +93,8 @@ const Options = struct {
                 i += 1;
                 if (i >= args.len) return error.InvalidArguments;
                 o.shot = args[i];
+            } else if (std.mem.eql(u8, arg, "--shot-timeline")) {
+                o.shot_timeline = true;
             } else if (std.mem.eql(u8, arg, "--shot-node")) {
                 i += 1;
                 if (i >= args.len) return error.InvalidArguments;
@@ -676,6 +681,14 @@ const Editor = struct {
     t_arena: std.heap.ArenaAllocator,
     scrub: Scrub = .{},
 
+    // The timeline dock (M7).
+    tl: tlm.Dock,
+    tl_time: Label = undefined,
+    tl_play: Label = undefined,
+    /// The Timeline tab was showing at the last step, and the lanes' width then.
+    tl_shown: bool = false,
+    tl_lanes_w: f32 = 0,
+
     fn create(a: Allocator, io: std.Io, device: kit.controls.Device, o: Options) !*Editor {
         const e = try a.create(Editor);
         errdefer a.destroy(e);
@@ -705,10 +718,12 @@ const Editor = struct {
             .layout_count = o.layout_count,
             .st = .{ .{ .arena = .init(a) }, .{ .arena = .init(a) } },
             .t_arena = .init(a),
+            .tl = .init(a),
         };
         e.menu.init();
         errdefer e.styles.deinit();
         errdefer e.t_arena.deinit();
+        errdefer e.tl.deinit();
         errdefer for (&e.st) |*m| m.arena.deinit();
         errdefer e.docs_arena.deinit();
         errdefer e.pick_arena.deinit();
@@ -778,6 +793,7 @@ const Editor = struct {
         }
         e.t_props.deinit(a);
         e.t_arena.deinit();
+        e.tl.deinit();
         if (e.st_fresh) |n| a.free(n);
         if (e.snapshot) |t| a.free(t);
         e.prop_input.deinit();
@@ -904,6 +920,7 @@ const Editor = struct {
         e.border_input = try kit.TextInput.init(e.a, textConfig(&e.screen, e.pn.border, 16));
         errdefer e.border_input.deinit();
         try c.setTooltipNode(e.find("Tip"));
+        try e.tlBind();
         // The canvas image: a runtime texture the drawer fills with the offscreen target.
         e.canvas_tex = try e.screen.registerTexture("doc-canvas", @intFromFloat(default_canvas[0]), @intFromFloat(default_canvas[1]), null);
         e.tex_size = .{ @intFromFloat(default_canvas[0]), @intFromFloat(default_canvas[1]) };
@@ -1002,6 +1019,7 @@ const Editor = struct {
         if (e.reload) |*r| {
             if (e.doc_live) {
                 r.remove(&e.doc);
+                e.tl.handle = null;
                 e.doc.deinit();
                 e.doc_live = false;
             }
@@ -1135,6 +1153,7 @@ const Editor = struct {
         if (e.doc_live) {
             e.detachDoc();
             rl.remove(&e.doc);
+            e.tl.handle = null;
             e.doc.deinit();
             e.doc_live = false;
         }
@@ -1179,6 +1198,7 @@ const Editor = struct {
         e.scanKeys();
         try e.rebuildStates();
         try e.syncStatesUi();
+        e.tlRebuild() catch |err| e.report("timeline", err);
         if (e.sel_path.items.len != 0) if (e.findPath(e.sel_path.items)) |s| {
             try e.selectEx(s, false, false);
             return e.syncOverlay(true);
@@ -1555,6 +1575,12 @@ const Editor = struct {
             q.overridden = true;
             q.desc = "overridden on this instance; reset removes the override and the component's value shows again";
         };
+        if (e.tlDrives(prop) != null) {
+            // The timeline's clip has a track for it: the canvas shows the clip's value at the playhead, the row the authored
+            // one (Rec off) or the pose (Rec on).
+            q.driven = true;
+            if (!q.overridden) q.desc = if (e.tlRecording()) "animated by the clip in the timeline: an edit keys it at the playhead" else "animated by the clip in the timeline: the row shows the authored value, which an edit changes; turn Rec on to key it";
+        }
         try e.props.append(e.a, q);
         try e.binds.append(e.a, prop);
     }
@@ -1712,6 +1738,18 @@ const Editor = struct {
 
     /// A failure while listing leaves the grid empty, never half a list.
     fn rebuildProps(e: *Editor) !void {
+        // With Rec off the rows show and edit the authored values, not the timeline's pose: the clip lets go of the node
+        // while the rows read it (a property track writes the node itself), and takes the playhead again after.
+        if (e.tl.handle != null and !e.tlRecording()) {
+            if (e.doc_live) _ = e.doc.stop(e.tl.handle.?, true);
+            e.tl.handle = null;
+            defer e.tlEngage() catch |err| e.say("cannot preview clip {s}: {s}", .{ e.tl.clip_name.items, @errorName(err) });
+            return e.rebuildPropsNow();
+        }
+        return e.rebuildPropsNow();
+    }
+
+    fn rebuildPropsNow(e: *Editor) !void {
         _ = e.prop_arena.reset(.retain_capacity);
         e.props.clearRetainingCapacity();
         e.binds.clearRetainingCapacity();
@@ -2218,7 +2256,26 @@ const Editor = struct {
         if (!e.doc_live or e.pv.items.len == 0) return 0;
         const p = e.pv.items[e.pv.items.len - 1];
         const tr = e.transitionOf(p.cat, p.name) orelse return 0;
+        if (tr.clip.len != 0) return e.stateClipLength(tr.clip) orelse 0;
         return (tr.delay_ms + tr.duration_ms) / 1000;
+    }
+
+    /// Seconds of clip `name` of the document that declares the root's states, or of a document it extends.
+    fn stateClipLength(e: *Editor, name: []const u8) ?f32 {
+        const rt = &e.doc.runtime;
+        var current: ?u32 = rt.nodes[0].state_doc;
+        while (current) |di| {
+            const d = rt.model.documents[di];
+            for (d.clip_names, d.clips(rt.model)) |n, c| if (std.mem.eql(u8, n, name)) return c.length;
+            current = d.base orelse rt.model.nodes[d.root].component;
+        }
+        return null;
+    }
+
+    /// The clip selecting a state of `cat` played waits at its start (the document is never stepped): show its end, as
+    /// `finishTransitions` does for a tween.
+    fn finishStateClip(e: *Editor, cat: []const u8) void {
+        if (e.doc.stateClip(cat)) |h| e.doc.seek(h, 1e9, .{}) catch {};
     }
 
     /// After the runtime tree is new or reloaded: the previewed states that still exist are selected again (a reload carries
@@ -2243,6 +2300,7 @@ const Editor = struct {
             i += 1;
         }
         e.doc.finishTransitions(null);
+        for (e.pv.items) |p| e.finishStateClip(p.cat);
     }
 
     /// Previews state `name` of `cat`: the runtime selects it, the canvas and the inspector show it. Nothing is written.
@@ -2253,6 +2311,7 @@ const Editor = struct {
         const from: ?[]const u8 = if (e.pvLive(cat)) |i| (if (std.mem.eql(u8, e.pv.items[i].name, name)) e.pv.items[i].from else e.pv.items[i].name) else null;
         rt.setState(rt.publicId(0), cat, name) catch |err| return e.refuse("Preview", err);
         e.doc.finishTransitions(null);
+        e.finishStateClip(cat);
         try e.pvSet(cat, name, from);
         // Gone states of other categories were only kept to explain a refused edit: the new pick is the target now.
         var k: usize = 0;
@@ -2490,6 +2549,7 @@ const Editor = struct {
         }
         if (from_ok) {
             e.doc.finishTransitions(null);
+            e.finishStateClip(cat);
         } else {
             // The authored default: only a new runtime tree shows it.
             e.pvRemove(cat);
@@ -2514,6 +2574,8 @@ const Editor = struct {
     fn scrubSeek(e: *Editor, t: f32) !void {
         e.scrub.t = std.math.clamp(t, 0, 1);
         e.doc.seekTransitions(e.scrub.t * e.scrub.span);
+        // A transition that names a clip plays it: the scrub moves the clip.
+        if (e.pv.items.len != 0) if (e.doc.stateClip(e.pv.items[e.pv.items.len - 1].cat)) |h| e.doc.seek(h, e.scrub.t * e.scrub.span, .{}) catch {};
         try e.putScrubTime();
     }
 
@@ -2528,6 +2590,7 @@ const Editor = struct {
     fn scrubFinish(e: *Editor) !void {
         if (!e.scrub.active) return;
         e.doc.finishTransitions(null);
+        if (e.pv.items.len != 0) e.finishStateClip(e.pv.items[e.pv.items.len - 1].cat);
         e.scrub = .{};
         try e.controls.setValue(e.ids.st_slider, 1);
         try e.putScrubTime();
@@ -2933,6 +2996,8 @@ const Editor = struct {
         rename: []const u8,
         /// An edit of the document's states or transitions (U6b); applies to the document, not to node `s`.
         state: StateEdit,
+        /// An edit `apply` makes to the source (the timeline's clip edits); applies to the document, not to node `s`.
+        custom: struct { ctx: *anyopaque, apply: *const fn (*anyopaque, *zon_edit.Source) anyerror!void },
     };
 
     // ── structure: add, duplicate, delete, rename, move ──────────────────────────────────────
@@ -3220,6 +3285,7 @@ const Editor = struct {
     }
 
     fn commit(e: *Editor, s: u32, ops: []const Op, label: []const u8) !bool {
+        if (e.tlRecording()) return e.tlRecord(s, ops, label);
         return e.commitChange(s, .{ .props = ops }, label);
     }
 
@@ -3269,6 +3335,7 @@ const Editor = struct {
                 }
             },
             .state => |st| try e.applyStateEdit(&src, st),
+            .custom => |cu| try cu.apply(cu.ctx, &src),
             .add => |a| {
                 after = (try src.insertChild(ref, a.index, a.new)).ordinal;
                 undo_path = node_path;
@@ -3559,7 +3626,7 @@ const Editor = struct {
     /// Opens the text editor over the value of row `index` (a string, a colour, one field of a number row).
     fn beginPropEdit(e: *Editor, grid: Id, index: u32, field: u32) !void {
         if (grid == e.ids.grid and try e.scrubLocked(true)) return;
-        const list = if (grid == e.ids.tgrid) e.t_props.items else e.props.items;
+        const list = if (grid == e.ids.tgrid) e.t_props.items else if (grid == e.tl.ids.grid) e.tl.props.items else e.props.items;
         if (index >= list.len or e.editing != null or e.renaming != null or e.st_renaming != null) return;
         const p = &list[index];
         const row = e.controls.propRowNode(grid, index) orelse return;
@@ -3614,6 +3681,15 @@ const Editor = struct {
             };
             return e.commitTransition(ed.index, v);
         }
+        if (ed.grid == e.tl.ids.grid) {
+            if (!commit_it or ed.index >= e.tl.props.items.len) return e.tlGrid();
+            const text = e.prop_input.value();
+            const v = editedValue(text, &e.tl.props.items[ed.index], ed.field) orelse {
+                e.say("not a valid value: {s}", .{text});
+                return e.tlGrid();
+            };
+            return e.tlGridCommit(ed.index, v);
+        }
         if (!commit_it) {
             e.endPreview(true);
             return e.rebuildProps();
@@ -3631,7 +3707,7 @@ const Editor = struct {
     /// Typing shows on the canvas as it is typed.
     fn previewEdit(e: *Editor) !void {
         const ed = e.editing orelse return;
-        if (ed.grid == e.ids.tgrid) return;
+        if (ed.grid != e.ids.grid) return;
         if (ed.index >= e.props.items.len or ed.index >= e.binds.items.len) return;
         const bind = e.binds.items[ed.index] orelse return;
         const s = e.sel orelse return;
@@ -3709,7 +3785,8 @@ const Editor = struct {
     }
 
     fn modalOpen(e: *Editor) bool {
-        return e.controls.isMenuOpen() or e.controls.isPopupOpen(e.ids.open_pop) or e.controls.isPopupOpen(e.ids.drop_pop) or e.controls.isPopupOpen(e.ids.pick_pop) or e.controls.isPopupOpen(e.ids.ease_pop) or e.controls.isPopupOpen(e.pn.pop);
+        return e.controls.isMenuOpen() or e.controls.isPopupOpen(e.ids.open_pop) or e.controls.isPopupOpen(e.ids.drop_pop) or e.controls.isPopupOpen(e.ids.pick_pop) or e.controls.isPopupOpen(e.ids.ease_pop) or e.controls.isPopupOpen(e.pn.pop) or
+            e.controls.isPopupOpen(e.tl.ids.ease_pop) or e.controls.isPopupOpen(e.tl.ids.clip_pop) or e.controls.isPopupOpen(e.tl.ids.speed_pop);
     }
 
     /// A press on the selection's body or a handle starts a drag (and is the drag's, not a click's); false for any other press.
@@ -4519,6 +4596,7 @@ const Editor = struct {
     }
 
     fn onEvent(e: *Editor, ev: kit.controls.Event) !void {
+        if (try e.tlEvent(ev)) return;
         switch (ev.kind) {
             .focus_changed => if (e.inputFor(ev.node)) |input| {
                 input.setFocus(ev.focused);
@@ -4648,23 +4726,1057 @@ const Editor = struct {
             try e.screen.node(rt.findFrom(row.node, "Label").?).set(.text, .{ .literal = d.name });
             try e.screen.node(rt.findFrom(row.node, "Icon").?).set(.region, .{ if (d.screen) 0 else 16, 0, 16, 16 });
         }
+        try e.tlFillRows();
+    }
+
+    // ── timeline dock (M7) ───────────────────────────────────────────────────────────────────
+    // The bottom panel's Timeline tab: the open document's clips as bars on a ruler (`ui-editor-timeline.zig` reads the
+    // source and plans the writes; this section routes the input and plays the clip on the document's screen). The clip is
+    // never stepped: the dock seeks it, events off, so the canvas shows the pose at the playhead.
+
+    const p_tl = p_mid ++ "/Second/Bottom";
+    const fade_names = [_][]const u8{ "none", "in", "out" };
+
+    fn tlBind(e: *Editor) !void {
+        const d = &e.tl;
+        const r = p_tl ++ "/Timeline/";
+        d.ids = .{
+            .root = e.find(p_tl ++ "/Timeline"),
+            .tabs = e.find(p_tl),
+            .clip_dd = e.find(r ++ "Bar/Clip"),
+            .clip_pop = e.find("TlClipPop"),
+            .speed_dd = e.find(r ++ "Bar/Speed"),
+            .speed_pop = e.find("TlSpeedPop"),
+            .play = e.find(r ++ "Bar/Play"),
+            .start = e.find(r ++ "Bar/Start"),
+            .loop = e.find(r ++ "Bar/Loop"),
+            .rec = e.find(r ++ "Bar/Rec"),
+            .split = e.find(r ++ "Bar/Split"),
+            .copy = e.find(r ++ "Bar/Copy"),
+            .paste = e.find(r ++ "Bar/Paste"),
+            .del = e.find(r ++ "Bar/Del"),
+            .time = e.find(r ++ "Bar/Time"),
+            .ruler = e.find(r ++ "Ruler"),
+            .lanes = e.find(r ++ "Lanes"),
+            .names = e.find(r ++ "Names"),
+            .grid = e.find(r ++ "Block"),
+            .curve = e.find(r ++ "Curve"),
+            .ease_pop = e.find("TlEasePop"),
+            .ease_list = e.find("TlEasePop/List"),
+        };
+        var nb: [128]u8 = undefined;
+        var labels: [24]Id = undefined;
+        for (&labels, 0..) |*id, i| id.* = e.find(std.fmt.bufPrint(&nb, r ++ "Ruler/L{d}", .{i}) catch unreachable);
+        var flags: [12]Id = undefined;
+        for (&flags, 0..) |*id, i| id.* = e.find(std.fmt.bufPrint(&nb, r ++ "Ruler/F{d}", .{i}) catch unreachable);
+        var names: [16]Id = undefined;
+        for (&names, 0..) |*id, i| id.* = e.find(std.fmt.bufPrint(&nb, r ++ "Names/N{d}", .{i}) catch unreachable);
+        d.ruler = try kit.timeline.TimeRuler.init(&e.screen, d.ids.ruler, &labels, &flags, e.find(r ++ "Ruler/Head"));
+        d.names = try kit.timeline.TrackList.init(&e.screen, d.ids.names, &names, tlm.row_h);
+        d.rows = kit.timeline.KeyRows.init(&e.screen, d.ids.lanes, e.find(r ++ "Lanes/Line"), tlm.row_h);
+        const c = &e.controls;
+        try c.setRows(e.find("TlClipPop/List"), "EkListRowPlain", .{ .viewport = 168, .label_bytes = 64 });
+        try c.setRows(e.find("TlSpeedPop/List"), "EkListRowPlain", .{ .viewport = 168 });
+        try c.setDropdown(d.ids.clip_dd, d.ids.clip_pop, &.{});
+        try c.setDropdown(d.ids.speed_dd, d.ids.speed_pop, &tlm.speed_names);
+        try c.setDropdownSelected(d.ids.speed_dd, d.speed);
+        try c.setChecked(d.ids.loop, d.loop);
+        try c.setChecked(d.ids.rec, false);
+        try c.setRows(d.ids.grid, "EdPropRow", .{ .viewport = 600, .label_bytes = 64 });
+        try c.setNameWidth(d.ids.grid, 64);
+        try c.setRows(d.ids.ease_list, "EdEaseRow", .{ .viewport = 300 });
+        try c.setCount(d.ids.ease_list, tlm.eases.len);
+        d.drawEases(.{ .x = 3, .y = 3, .w = 38, .h = 20 });
+        e.tl_time = .{ .id = d.ids.time };
+        try e.screen.node(d.ids.time).reserveText(48, null);
+        e.tl_play = .{ .id = e.find(r ++ "Bar/Play/Label") };
+        try e.screen.node(e.tl_play.id).reserveText(8, null);
+    }
+
+    fn tlActive(e: *Editor) bool {
+        return e.controls.selectedTab(e.tl.ids.tabs) == 1;
+    }
+
+    /// Whether an inspector or canvas edit becomes a key of the shown clip.
+    fn tlRecording(e: *Editor) bool {
+        return e.tl.rec and e.doc_live and e.tlActive() and e.tl.model.clip != null;
+    }
+
+    /// Reads the clip again from the source (after a write, a reload, another document or clip) and shows it.
+    fn tlRebuild(e: *Editor) !void {
+        const d = &e.tl;
+        d.drag = null;
+        if (d.handle) |h| _ = e.doc.stop(h, true);
+        d.handle = null;
+        if (e.doc_live) {
+            var ds = e.readDocSrc() orelse return error.NoDocumentFile;
+            defer ds.deinit();
+            try d.model.load(ds.text, d.clip_name.items);
+        } else d.model.reset();
+        if (d.model.currentClip()) |cl| if (!std.mem.eql(u8, cl.name, d.clip_name.items)) {
+            d.clip_name.clearRetainingCapacity();
+            try d.clip_name.appendSlice(e.a, cl.name);
+            d.fit = true;
+            d.sel.clearRetainingCapacity();
+        };
+        if (d.model.problem.len != 0) e.logf("timeline: {s}", .{d.model.problem});
+        d.markSelection();
+        d.playhead = tlm.clampTo(d.playhead, 0, d.model.length);
+        d.rows.first = @min(d.rows.first, d.model.rows.items.len -| 1);
+        try e.controls.setDropdown(d.ids.clip_dd, d.ids.clip_pop, d.model.clip_names.items);
+        try e.controls.setDropdownSelected(d.ids.clip_dd, if (d.model.clip) |i| @intCast(i) else null);
+        const has = d.model.clip != null;
+        for ([_]Id{ d.ids.play, d.ids.start, d.ids.split, d.ids.copy, d.ids.paste, d.ids.del }) |id| try e.controls.setEnabled(id, has);
+        if (!has) d.playing = false;
+        try e.tlPlayLabel();
+        if (e.tlActive()) try e.tlEngage();
+        try e.tlDraw();
+        try e.tlGrid();
+    }
+
+    /// Plays the shown clip on the document's screen, paused at the playhead.
+    fn tlEngage(e: *Editor) !void {
+        const d = &e.tl;
+        if (!e.doc_live) return;
+        const cl = d.model.currentClip() orelse return;
+        if (d.handle) |h| if (e.doc.clipStatus(h) != null) return e.tlSeek(d.playhead);
+        d.handle = null;
+        const h = e.doc.playNamed(cl.name, .{}) catch |err| {
+            e.say("cannot preview clip {s}: {s}", .{ cl.name, @errorName(err) });
+            return;
+        };
+        try e.doc.pause(h);
+        d.handle = h;
+        try e.tlSeek(d.playhead);
+    }
+
+    /// Stops the preview: the document shows its authored values again.
+    fn tlDisengage(e: *Editor) !void {
+        const d = &e.tl;
+        d.playing = false;
+        d.drag = null;
+        if (d.handle) |h| if (e.doc_live) {
+            _ = e.doc.stop(h, true);
+        };
+        d.handle = null;
+        try e.tlPlayLabel();
+    }
+
+    /// Moves the playhead and shows the clip's pose there (events off). Allocation-free: the per-frame path of Play.
+    fn tlSeek(e: *Editor, t: f32) !void {
+        const d = &e.tl;
+        d.playhead = tlm.clampTo(t, 0, d.model.length);
+        if (d.handle) |h| e.doc.seek(h, d.playhead, .{}) catch {
+            d.handle = null;
+        };
+        try d.ruler.setPlayhead(d.playhead);
+        try d.rows.setPlayhead(d.playhead);
+        var buf: [48]u8 = undefined;
+        try e.tl_time.put(e, std.fmt.bufPrint(&buf, "{d:.3} / {d:.3} s", .{ d.playhead, d.model.length }) catch "");
+    }
+
+    fn tlPlayLabel(e: *Editor) !void {
+        try e.tl_play.put(e, if (e.tl.playing) "Pause" else "Play");
+    }
+
+    fn tlTogglePlay(e: *Editor) !void {
+        const d = &e.tl;
+        if (d.model.clip == null) return;
+        if (d.playing) {
+            d.playing = false;
+        } else {
+            try e.tlEngage();
+            if (d.playhead >= d.model.length) try e.tlSeek(0);
+            d.playing = true;
+        }
+        try e.tlPlayLabel();
+    }
+
+    /// One frame: the tab shown or hidden, a resized dock, Play.
+    fn tlStep(e: *Editor, dt: f32) !void {
+        const d = &e.tl;
+        const active = e.tlActive();
+        if (active != e.tl_shown) {
+            e.tl_shown = active;
+            if (active) try e.tlShow() else {
+                try e.tlDisengage();
+                d.focused = false;
+                if (e.doc_live) try e.rebuildProps();
+            }
+        }
+        if (!active) return;
+        const w = (try e.screen.read(d.ids.lanes)).rect.w;
+        if (w != e.tl_lanes_w) {
+            e.tl_lanes_w = w;
+            try e.tlDraw();
+        }
+        if (!d.playing) return;
+        const len = d.model.length;
+        var t = d.playhead + dt * d.speedValue();
+        if (t >= len) {
+            if (d.loop and len > 0) t = @mod(t, len) else {
+                t = len;
+                d.playing = false;
+                try e.tlPlayLabel();
+            }
+        }
+        try e.tlSeek(t);
+    }
+
+    /// The Timeline tab was selected: room for the rows, the clip shown at the playhead, the inspector marks what it drives.
+    fn tlShow(e: *Editor) !void {
+        if ((try e.screen.read(e.tl.ids.tabs)).rect.h < 220) {
+            try e.controls.setSplitter(e.ids.mid, .{ .mode = .fixed_second, .value = 240, .min_first = 120, .min_second = 50 });
+        }
+        e.tl.fit = true;
+        try e.tlRebuild();
+        if (e.doc_live) try e.rebuildProps();
+    }
+
+    fn tlDraw(e: *Editor) !void {
+        const d = &e.tl;
+        if (!e.tlActive()) return;
+        const lanes = (try e.screen.read(d.ids.lanes)).rect;
+        if (d.fit and lanes.w > 1 and d.model.length > 0) {
+            d.rows.ruler.fit(d.model.length, lanes.w);
+            d.fit = false;
+        }
+        d.ruler.ruler = d.rows.ruler;
+        var hot: ?usize = null;
+        var snap: ?f32 = null;
+        var box: ?ui.draw.Rect = null;
+        if (d.drag) |g| switch (g.kind) {
+            .mark => {
+                hot = g.mark;
+                snap = g.snap;
+            },
+            .bars => snap = g.snap,
+            .box => box = .{ .x = @min(g.x0, g.x), .y = @min(g.y0, g.y), .w = @abs(g.x - g.x0), .h = @abs(g.y - g.y0) },
+            .scrub => {},
+        };
+        try d.ruler.draw(d.model.length, d.model.marks.items, hot);
+        try d.names.draw(d.model.labels.items, d.rows.first, d.model.row_sel.items);
+        try d.rows.draw(d.model.views.items, .{ .marks = d.model.mark_times.items, .length = d.model.length, .snap = snap, .box = box });
+        try e.tlSeek(d.playhead);
+    }
+
+    fn tlLocal(e: *Editor, id: Id, x: f32, y: f32) !?[2]f32 {
+        const r = (try e.screen.read(id)).rect;
+        if (x < r.x or y < r.y or x >= r.x + r.w or y >= r.y + r.h) return null;
+        return .{ x - r.x, y - r.y };
+    }
+
+    /// A press on the ruler (scrub, or drag a mark), the track names (select a row) or the lanes (select, move, trim, or a
+    /// box selection). True when the dock took it.
+    fn tlDown(e: *Editor, x: f32, y: f32) !bool {
+        const d = &e.tl;
+        if (!e.tlActive() or e.modalOpen() or !e.doc_live) {
+            d.focused = false;
+            return false;
+        }
+        d.focused = (try e.tlLocal(d.ids.root, x, y)) != null;
+        if (d.model.clip == null) return false;
+        // A press the dock takes never reaches the controls, so the value editor would keep its focus and its row, and
+        // Enter would then write into whatever block the grid shows by then. Leaving it cancels it, as a press elsewhere does.
+        if ((try e.tlLocal(d.ids.ruler, x, y)) != null or (try e.tlLocal(d.ids.names, x, y)) != null or (try e.tlLocal(d.ids.lanes, x, y)) != null) {
+            if (e.renaming != null) try e.endRename(false) else if (e.st_renaming != null) try e.endStateRename(false) else if (e.editing != null) try e.endPropEdit(false);
+        }
+        const shift = e.controls.mods.shift;
+        if (try e.tlLocal(d.ids.ruler, x, y)) |p| {
+            if (d.ruler.markAt(p[0])) |mi| {
+                var g: tlm.Drag = .{ .kind = .mark, .x0 = p[0], .y0 = p[1], .mark = mi, .mark_t0 = d.model.marks.items[mi].t };
+                var wanted: usize = 0;
+                for (d.model.srcs.items, d.model.bars.items, 0..) |s, b, i| {
+                    if (!std.mem.eql(u8, s.mark, d.model.marks.items[mi].name)) continue;
+                    wanted += 1;
+                    if (g.len == tlm.max_drag) continue;
+                    g.origs[g.len] = .{ .item = s.item, .bar = @intCast(i), .start = b.start, .dur = b.dur };
+                    g.len += 1;
+                }
+                if (wanted > g.len) e.say("only {d} of the {d} items on mark {s} follow it on screen", .{ g.len, wanted, d.model.marks.items[mi].name });
+                d.drag = g;
+                try e.tlDraw();
+            } else {
+                d.playing = false;
+                try e.tlPlayLabel();
+                d.drag = .{ .kind = .scrub, .x0 = p[0], .y0 = p[1] };
+                try e.tlEngage();
+                try e.tlSeek(d.rows.ruler.time(p[0]));
+            }
+            return true;
+        }
+        if (try e.tlLocal(d.ids.names, x, y)) |p| {
+            if (!shift) d.sel.clearRetainingCapacity();
+            if (d.names.rowAt(p[1], d.rows.first, d.model.rows.items.len)) |row| {
+                const r = d.model.rows.items[row];
+                for (d.model.srcs.items[r.first..][0..r.count]) |s| try d.select(s.item, true);
+            }
+            try e.tlSelChanged();
+            return true;
+        }
+        const p = (try e.tlLocal(d.ids.lanes, x, y)) orelse return false;
+        var g: tlm.Drag = .{ .kind = .box, .x0 = p[0], .y0 = p[1], .x = p[0], .y = p[1], .shift = shift };
+        if (d.rows.hit(d.model.views.items, p[0], p[1])) |h| {
+            const bar = d.model.rows.items[h.row].first + h.bar;
+            const hit_item = d.model.srcs.items[bar].item;
+            g.kind = .bars;
+            g.part = h.part;
+            g.hit = bar;
+            if (shift) {
+                if (d.isSelected(hit_item)) g.toggle_off = true else try d.select(hit_item, true);
+            } else if (!d.isSelected(hit_item)) {
+                d.sel.clearRetainingCapacity();
+                try d.select(hit_item, true);
+            }
+            d.markSelection();
+            // A trim changes only the bar it grabbed; a move takes the whole selection.
+            var wanted: usize = 0;
+            for (d.model.bars.items, d.model.srcs.items, 0..) |b, s, i| {
+                const take = if (h.part == .body) b.selected else i == bar;
+                if (!take) continue;
+                wanted += 1;
+                if (g.len == tlm.max_drag) continue;
+                g.origs[g.len] = .{ .item = s.item, .bar = @intCast(i), .start = b.start, .dur = b.dur };
+                g.len += 1;
+            }
+            if (wanted > g.len) e.say("a drag moves at most {d} items: {d} of the {d} selected stay", .{ tlm.max_drag, wanted - g.len, wanted });
+        }
+        d.drag = g;
+        try e.tlSelChanged();
+        return true;
+    }
+
+    fn tlMove(e: *Editor, x: f32, y: f32) !bool {
+        const d = &e.tl;
+        const g = if (d.drag) |*g| g else return false;
+        switch (g.kind) {
+            .scrub => {
+                const r = (try e.screen.read(d.ids.ruler)).rect;
+                try e.tlSeek(d.rows.ruler.time(x - r.x));
+                return true;
+            },
+            .box => {
+                const r = (try e.screen.read(d.ids.lanes)).rect;
+                g.x = x - r.x;
+                g.y = y - r.y;
+            },
+            .mark => {
+                const r = (try e.screen.read(d.ids.ruler)).rect;
+                const lx = x - r.x;
+                if (!g.moved and @abs(lx - g.x0) < 3) return true;
+                g.moved = true;
+                const raw = tlm.clampTo(d.rows.ruler.time(lx), 0, d.model.length) - g.mark_t0;
+                // Snaps to the playhead, the ends, the other marks and the bars that do not ride on this mark.
+                var buf: [256]f32 = undefined;
+                var n: usize = 0;
+                for ([_]f32{ 0, d.model.length, d.playhead }) |t| {
+                    buf[n] = t;
+                    n += 1;
+                }
+                for (d.model.mark_times.items, 0..) |t, i| if (i != g.mark and n < buf.len) {
+                    buf[n] = t;
+                    n += 1;
+                };
+                bars: for (d.model.bars.items, 0..) |b, i| {
+                    for (g.origs[0..g.len]) |o| if (o.bar == i) continue :bars;
+                    if (n + 2 > buf.len) break;
+                    buf[n] = b.start;
+                    buf[n + 1] = b.end();
+                    n += 2;
+                }
+                const s = if (e.controls.mods.alt) kit.timeline.Snapped{ .delta = raw, .at = null } else kit.timeline.snapDelta(raw, &.{g.mark_t0}, buf[0..n], tlm.snap_px / d.rows.ruler.scale);
+                g.delta = tlm.clampTo(s.delta, -g.mark_t0, d.model.length - g.mark_t0);
+                g.snap = s.at;
+                d.model.marks.items[g.mark].t = g.mark_t0 + g.delta;
+                d.model.mark_times.items[g.mark] = g.mark_t0 + g.delta;
+                for (g.origs[0..g.len]) |o| d.model.bars.items[o.bar].start = o.start + g.delta;
+            },
+            .bars => {
+                if (g.len == 0) return true;
+                const r = (try e.screen.read(d.ids.lanes)).rect;
+                const lx = x - r.x;
+                if (!g.moved and @abs(lx - g.x0) < 3) return true;
+                g.moved = true;
+                const raw = (lx - g.x0) / d.rows.ruler.scale;
+                var edges: [2 * tlm.max_drag]f32 = undefined;
+                var ne: usize = 0;
+                var lo: f32 = std.math.inf(f32);
+                var hi: f32 = -std.math.inf(f32);
+                for (g.origs[0..g.len]) |o| {
+                    lo = @min(lo, o.start);
+                    hi = @max(hi, o.start + o.dur);
+                    if (g.part != .end) {
+                        edges[ne] = o.start;
+                        ne += 1;
+                    }
+                    if (g.part != .start and o.dur > 0) {
+                        edges[ne] = o.start + o.dur;
+                        ne += 1;
+                    }
+                }
+                var buf: [256]f32 = undefined;
+                const s = if (e.controls.mods.alt) kit.timeline.Snapped{ .delta = raw, .at = null } else kit.timeline.snapDelta(raw, edges[0..ne], d.candidates(&buf), tlm.snap_px / d.rows.ruler.scale);
+                g.delta = if (g.part == .body) tlm.clampTo(s.delta, -lo, d.model.length - hi) else s.delta;
+                g.snap = s.at;
+                for (g.origs[0..g.len]) |o| {
+                    const m = kit.timeline.dragBar(g.part, o.start, o.dur, g.delta, d.model.length, tlm.min_dur);
+                    d.model.bars.items[o.bar].start = m.start;
+                    if (g.part != .body) d.model.bars.items[o.bar].dur = m.dur;
+                }
+            },
+        }
+        try e.tlDraw();
+        return true;
+    }
+
+    fn tlUp(e: *Editor) !bool {
+        const d = &e.tl;
+        const g = d.drag orelse return false;
+        d.drag = null;
+        switch (g.kind) {
+            .scrub => {},
+            .box => {
+                if (!g.shift) d.sel.clearRetainingCapacity();
+                const box: ui.draw.Rect = .{ .x = @min(g.x0, g.x), .y = @min(g.y0, g.y), .w = @abs(g.x - g.x0), .h = @abs(g.y - g.y0) };
+                for (d.model.bars.items, d.model.srcs.items) |b, s| {
+                    if (s.row < d.rows.first) continue;
+                    const r = d.rows.barRect(b, @as(f32, @floatFromInt(s.row - d.rows.first)) * tlm.row_h);
+                    if (r.x <= box.x + box.w and r.x + r.w >= box.x and r.y <= box.y + box.h and r.y + r.h >= box.y) try d.select(s.item, true);
+                }
+                try e.tlSelChanged();
+            },
+            .mark => {
+                if (!g.moved) {
+                    try e.tlDraw();
+                    return true;
+                }
+                const cl = d.model.currentClip().?;
+                const mk = cl.marks[g.mark];
+                const t = tlm.round(g.mark_t0 + g.delta);
+                const a = d.begin();
+                const at: schema.ClipTime = if (mk.at.mark.len != 0)
+                    .{ .mark = try a.dupe(u8, mk.at.mark), .offset = tlm.round(t - tlm.Model.resolve(cl, .{ .mark = mk.at.mark })) }
+                else
+                    .{ .offset = t };
+                d.pending = .{ .mark = .{ .name = try a.dupe(u8, mk.name), .at = at } };
+                var lb: [160]u8 = undefined;
+                try e.tlCommit(fitLabel(&lb, "Move mark {s} in {s}", .{ mk.name, cl.name }));
+            },
+            .bars => {
+                if (!g.moved) {
+                    const bar = g.hit orelse return true;
+                    const src = d.model.srcs.items[bar];
+                    if (g.toggle_off) {
+                        try d.select(src.item, false);
+                    } else if (src.item == .use and !g.shift) {
+                        // A click on a use opens the clip it plays.
+                        if (d.model.clipNamed(src.use_clip) != null) {
+                            try e.tlOpenClip(src.use_clip);
+                            return true;
+                        }
+                    }
+                    try e.tlSelChanged();
+                    return true;
+                }
+                const a = d.begin();
+                const list = try a.alloc(tlm.TimeEdit, g.len);
+                for (g.origs[0..g.len], list) |o, *te| {
+                    const b = d.model.bars.items[o.bar];
+                    const src = d.model.srcs.items[o.bar];
+                    // A move keeps `.dur` as written; a trim writes it.
+                    const has_dur = if (src.block) |bl| bl.dur != null else false;
+                    te.* = .{ .item = o.item, .at = try timeAt(a, src, b.start), .dur = if (g.part != .body and has_dur) .{ .seconds = tlm.round(b.dur) } else .keep };
+                }
+                d.pending = .{ .times = list };
+                var lb: [160]u8 = undefined;
+                const verb = if (g.part == .body) "Move" else "Trim";
+                try e.tlCommit(if (g.len == 1) fitLabel(&lb, "{s} a block of {s}", .{ verb, d.clip_name.items }) else fitLabel(&lb, "{s} {d} blocks of {s}", .{ verb, g.len, d.clip_name.items }));
+            },
+        }
+        return true;
+    }
+
+    /// Where a bar that now starts at `start` is written: on the mark it names (only the offset changes), else in seconds.
+    fn timeAt(a: Allocator, src: tlm.BarSrc, start: f32) !schema.ClipTime {
+        if (src.mark.len == 0) return .{ .offset = tlm.round(@max(0, start)) };
+        return .{ .mark = try a.dupe(u8, src.mark), .offset = tlm.round(start - src.mark_t) };
+    }
+
+    fn tlCancel(e: *Editor) !bool {
+        if (e.tl.drag == null) return false;
+        try e.tlRebuild();
+        return true;
+    }
+
+    fn tlSelChanged(e: *Editor) !void {
+        e.tl.markSelection();
+        try e.tlDraw();
+        try e.tlGrid();
+    }
+
+    fn tlOpenClip(e: *Editor, name: []const u8) !void {
+        const d = &e.tl;
+        if (std.mem.eql(u8, name, d.clip_name.items)) return;
+        const owned = try e.a.dupe(u8, name);
+        defer e.a.free(owned);
+        try e.tlDisengage();
+        d.clip_name.clearRetainingCapacity();
+        try d.clip_name.appendSlice(e.a, owned);
+        d.sel.clearRetainingCapacity();
+        d.playhead = 0;
+        d.fit = true;
+        try e.tlRebuild();
+        try e.rebuildProps();
+    }
+
+    /// Writes `e.tl.pending` to the document's file as one undo step.
+    fn tlCommit(e: *Editor, label: []const u8) !void {
+        const d = &e.tl;
+        defer d.pending = .none;
+        const s = e.sel orelse 0;
+        const changed = e.commitChange(s, .{ .custom = .{ .ctx = d, .apply = tlm.Dock.applyPending } }, label) catch |err| {
+            e.refuse(label, err);
+            return e.tlRebuild();
+        };
+        // An unchanged file reloads nothing: show the source again (a drag's preview goes).
+        if (!changed) try e.tlRebuild();
+    }
+
+    // ── timeline commands ──
+
+    fn tlKey(e: *Editor, k: kit.Key) !bool {
+        const d = &e.tl;
+        if (!d.focused or !e.tlActive() or e.focusedInput() != null or e.modalOpen()) return false;
+        switch (k) {
+            .space => try e.tlTogglePlay(),
+            .delete, .backspace => try e.tlDelete(),
+            .home => try e.tlSeek(0),
+            .end => try e.tlSeek(d.model.length),
+            .escape => if (!try e.tlCancel()) return false,
+            else => return false,
+        }
+        return true;
+    }
+
+    fn tlShortcut(e: *Editor, press: kit.menus.Press, mods: kit.Mods) !bool {
+        const d = &e.tl;
+        if (!mods.ctrl or mods.shift or !d.focused or !e.tlActive() or e.focusedInput() != null or e.modalOpen()) return false;
+        switch (press.char) {
+            'k' => try e.tlSplit(),
+            'c' => try e.tlCopy(),
+            'v' => try e.tlPaste(),
+            else => return false,
+        }
+        return true;
+    }
+
+    fn tlDelete(e: *Editor) !void {
+        const d = &e.tl;
+        if (d.sel.items.len == 0) return e.say("select blocks, uses or keys to delete", .{});
+        const a = d.begin();
+        const items = try a.dupe(tlm.Item, d.sel.items);
+        tlm.deleteOrder(items);
+        d.pending = .{ .delete = items };
+        d.sel.clearRetainingCapacity();
+        var lb: [160]u8 = undefined;
+        try e.tlCommit(fitLabel(&lb, "Delete {d} from {s}", .{ items.len, d.clip_name.items }));
+    }
+
+    /// Cuts the selected tweens (or every tween, with nothing selected) at the playhead.
+    fn tlSplit(e: *Editor) !void {
+        const d = &e.tl;
+        const a = d.begin();
+        var reps: std.ArrayList(tlm.Replace) = .empty;
+        var ins: std.ArrayList(tlm.Insert) = .empty;
+        const any = d.sel.items.len != 0;
+        for (d.model.srcs.items, d.model.bars.items, 0..) |s, b, i| {
+            if (s.item != .block or (any and !b.selected)) continue;
+            const buf = try a.create(tlm.ValueBuf);
+            const halves = tlm.split(&d.model, @intCast(i), d.playhead, buf) orelse continue;
+            const blk = s.item.block;
+            try reps.append(a, .{ .track = blk.track, .block = blk.block, .with = halves[0] });
+            try ins.append(a, .{ .track = blk.track, .block = halves[1] });
+        }
+        if (reps.items.len == 0) return e.say("nothing to split: put the playhead inside a tween (oscillations and blocks on a named curve are not cut)", .{});
+        d.pending = .{ .edits = .{ .replaces = reps.items, .inserts = ins.items } };
+        var lb: [160]u8 = undefined;
+        try e.tlCommit(fitLabel(&lb, "Split {d} at {d:.3}s in {s}", .{ reps.items.len, d.playhead, d.clip_name.items }));
+    }
+
+    fn tlCopy(e: *Editor) !void {
+        const d = &e.tl;
+        _ = d.clip_arena.reset(.retain_capacity);
+        d.clipboard.clearRetainingCapacity();
+        const a = d.clip_arena.allocator();
+        var first: f32 = std.math.inf(f32);
+        for (d.model.bars.items, d.model.srcs.items) |b, s| if (b.selected and s.block != null) {
+            first = @min(first, b.start);
+        };
+        for (d.model.bars.items, d.model.srcs.items) |b, s| {
+            if (!b.selected) continue;
+            var blk = s.block orelse continue;
+            const row = d.model.rows.items[s.row];
+            blk.at = .{ .offset = b.start - first };
+            blk.shape = try dupeShape(a, blk.shape);
+            try d.clipboard.append(e.a, .{ .node = try a.dupe(u8, row.node), .target = try a.dupe(u8, row.target), .block = blk });
+        }
+        if (d.clipboard.items.len == 0) return e.say("select blocks to copy", .{});
+        e.say("copied {d} blocks", .{d.clipboard.items.len});
+    }
+
+    fn dupeShape(a: Allocator, shape: @FieldType(schema.ClipBlock, "shape")) !@FieldType(schema.ClipBlock, "shape") {
+        const dupeV = struct {
+            fn f(al: Allocator, v: schema.ClipValue) !schema.ClipValue {
+                return switch (v) {
+                    .color => |c| .{ .color = try al.dupe(u8, c) },
+                    .numbers => |n| .{ .numbers = try al.dupe(f32, n) },
+                    else => v,
+                };
+            }
+        }.f;
+        var out = shape;
+        switch (out) {
+            .tween => |*t| {
+                if (t.from) |f| t.from = try dupeV(a, f);
+                t.to = try dupeV(a, t.to);
+                t.curve = try a.dupe(u8, t.curve);
+            },
+            .ring => |*r| r.amount = try dupeV(a, r.amount),
+            .shake => |*s| s.amount = try dupeV(a, s.amount),
+            .wobble => |*w| w.amount = try dupeV(a, w.amount),
+        }
+        return out;
+    }
+
+    /// Pastes the copied blocks at the playhead, each on its node and target's track (made when the clip has none).
+    fn tlPaste(e: *Editor) !void {
+        const d = &e.tl;
+        if (d.clipboard.items.len == 0) return e.say("nothing copied", .{});
+        if (d.model.clip == null) return;
+        const a = d.begin();
+        var ins: std.ArrayList(tlm.Insert) = .empty;
+        var fresh: std.ArrayList(tlm.Copied) = .empty;
+        for (d.clipboard.items) |c| {
+            var blk = c.block;
+            blk.at = .{ .offset = tlm.round(d.playhead + c.block.at.offset) };
+            if (d.model.trackRow(c.node, c.target)) |row| {
+                try ins.append(a, .{ .track = row.track, .block = blk });
+            } else try fresh.append(a, .{ .node = c.node, .target = c.target, .block = blk });
+        }
+        d.pending = .{ .edits = .{ .inserts = ins.items, .fresh = fresh.items } };
+        var lb: [160]u8 = undefined;
+        try e.tlCommit(fitLabel(&lb, "Paste {d} at {d:.3}s in {s}", .{ d.clipboard.items.len, d.playhead, d.clip_name.items }));
+    }
+
+    /// Record: the edit `ops` of source node `s` becomes keys of the shown clip at the playhead (see `tlm.planKey`). A
+    /// position or a turn is keyed as the change from the authored value, added to what the clip shows there. The edit's
+    /// preview ends whatever happens: written as keys, refused or failed, the node shows its authored values again.
+    fn tlRecord(e: *Editor, s: u32, ops: []const Op, label: []const u8) !bool {
+        const planned = e.tlPlanRecord(s, ops) catch |err| {
+            e.endPreview(true);
+            return err;
+        };
+        e.endPreview(true);
+        if (!planned) return false;
+        const d = &e.tl;
+        defer d.pending = .none;
+        var lb: [200]u8 = undefined;
+        const key_label = fitLabel(&lb, "{s} (key at {d:.3}s in {s})", .{ label, d.playhead, d.clip_name.items });
+        return e.commitChange(s, .{ .custom = .{ .ctx = d, .apply = tlm.Dock.applyPending } }, key_label);
+    }
+
+    /// Plans the keys of `tlRecord` into `e.tl.pending`; false (and a console line) when the edit cannot be keyed. Reads
+    /// the preview, so it runs before the preview ends.
+    fn tlPlanRecord(e: *Editor, s: u32, ops: []const Op) !bool {
+        const d = &e.tl;
+        const rt_i = e.src.items[s].rt;
+        if (rt_i == none) return error.NodeNotFound;
+        var kb: [512]u8 = undefined;
+        const rel: []const u8 = if (s == 0) "" else e.relPath(&kb, 0, s, true) orelse return error.InvalidName;
+        const a = d.begin();
+        const node = try a.dupe(u8, rel);
+        const paint = e.doc.runtime.nodes[rt_i].paint;
+        const pair = d.model.trackRow(node, "offset") != null;
+        var keys: std.ArrayList(struct { target: []const u8, value: schema.ClipValue }) = .empty;
+        var moved: [2]?f32 = .{ null, null };
+        for (ops) |op| {
+            const target = tlm.keyTarget(op.prop) orelse {
+                e.say("cannot record {s}: no clip track animates it (turn Rec off to edit the node)", .{@tagName(op.prop)});
+                return false;
+            };
+            const v = op.value orelse {
+                e.say("cannot record a reset: delete the key in the timeline instead", .{});
+                return false;
+            };
+            const value: schema.ClipValue = switch (op.prop) {
+                .x, .y, .rotation => blk: {
+                    const now = numberOf(v) orelse return error.InvalidValue;
+                    const base = numberOf(e.baseValue(rt_i, op.prop) orelse return error.InvalidValue) orelse return error.InvalidValue;
+                    const shown = switch (op.prop) {
+                        .x => paint.dx,
+                        .y => paint.dy,
+                        else => paint.rotation,
+                    };
+                    const k = tlm.round(shown + now - base);
+                    if (pair and op.prop != .rotation) {
+                        moved[@intFromBool(op.prop == .y)] = k;
+                        continue;
+                    }
+                    break :blk .{ .number = k };
+                },
+                .visible => .{ .boolean = v == .boolean and v.boolean },
+                .tile_offset => switch (v) {
+                    .pair => |p| .{ .pair = .{ tlm.round(p[0]), tlm.round(p[1]) } },
+                    else => return error.InvalidValue,
+                },
+                else => .{ .number = numberOf(v) orelse return error.InvalidValue },
+            };
+            try keys.append(a, .{ .target = target, .value = value });
+        }
+        if (moved[0] != null or moved[1] != null) {
+            // The node has an `.offset` track (a pair): x and y go there, the axis not edited keeps what the clip shows.
+            try keys.append(a, .{ .target = "offset", .value = .{ .pair = .{ moved[0] orelse tlm.round(paint.dx), moved[1] orelse tlm.round(paint.dy) } } });
+        }
+        var reps: std.ArrayList(tlm.Replace) = .empty;
+        var ins: std.ArrayList(tlm.Insert) = .empty;
+        var fresh: std.ArrayList(tlm.Copied) = .empty;
+        for (keys.items) |k| {
+            const plan = tlm.planKey(&d.model, node, k.target, d.playhead, k.value);
+            const track = plan.track orelse {
+                try fresh.append(a, .{ .node = node, .target = k.target, .block = plan.insert.? });
+                continue;
+            };
+            if (plan.replace) |r| try reps.append(a, .{ .track = track, .block = r.block, .with = r.with });
+            if (plan.insert) |b| try ins.append(a, .{ .track = track, .block = b });
+        }
+        d.pending = .{ .edits = .{ .replaces = reps.items, .inserts = ins.items, .fresh = fresh.items } };
+        return true;
+    }
+
+    /// The value of `prop` on runtime node `rt_i` before the edit being previewed.
+    fn baseValue(e: *Editor, rt_i: u32, prop: schema.Property) ?schema.Value {
+        if (e.preview.rt == rt_i) for (e.preview.origs.items) |o| if (o.prop == prop) return o.value;
+        return schema.property(e.doc.runtime.nodes[rt_i].p, prop);
+    }
+
+    fn numberOf(v: schema.Value) ?f32 {
+        return switch (v) {
+            .number => |n| n,
+            .byte => |b| @floatFromInt(b),
+            .size => |sz| if (sz == .px) sz.px else null,
+            else => null,
+        };
+    }
+
+    /// Whether the shown clip drives `prop` of the selected node (the inspector marks the row).
+    fn tlDrives(e: *Editor, prop: schema.Property) ?[]const u8 {
+        const d = &e.tl;
+        if (!e.tl_shown or d.model.clip == null) return null;
+        const s = e.sel orelse return null;
+        var kb: [512]u8 = undefined;
+        const rel: []const u8 = if (s == 0) "" else e.relPath(&kb, 0, s, true) orelse return null;
+        const targets: []const []const u8 = switch (prop) {
+            .x => &.{ "offset_x", "offset" },
+            .y => &.{ "offset_y", "offset" },
+            .rotation => &.{"rotation"},
+            .alpha => &.{"alpha"},
+            .visible => &.{"visible"},
+            .fill_amount => &.{"fill_amount"},
+            .tile_offset => &.{"tile_offset"},
+            .w => &.{"w"},
+            .h => &.{"h"},
+            .tint => &.{"tint"},
+            else => return null,
+        };
+        for (targets) |t| if (d.model.trackRow(rel, t) != null) return t;
+        return null;
+    }
+
+    // ── the block grid ──
+
+    fn tlRow(e: *Editor, f: tlm.Field, p: kit.props.Prop) !void {
+        try e.tl.props.append(e.a, p);
+        try e.tl.fields.append(e.a, f);
+    }
+
+    fn tlNum(e: *Editor, f: tlm.Field, name: []const u8, v: f32, desc: []const u8) !void {
+        try e.tlRow(f, .{ .name = name, .kind = .float, .value = .{ .float = v }, .min = 0, .max = 3600, .step = 0.01, .decimals = 3, .desc = desc });
+    }
+
+    fn tlValueRow(e: *Editor, f: tlm.Field, name: []const u8, v: ?schema.ClipValue, desc: []const u8) !void {
+        const a = e.tl.prop_arena.allocator();
+        const val = v orelse return e.tlRow(.none, .{ .name = name, .kind = .string, .value = .{ .string = "the value before" }, .read_only = true, .desc = desc });
+        switch (val) {
+            .number => |n| try e.tlRow(f, .{ .name = name, .kind = .float, .value = .{ .float = n }, .step = 0.1, .decimals = 3, .desc = desc }),
+            .pair => |p| try e.tlRow(f, .{ .name = name, .kind = .vec2, .value = .{ .vec2 = p }, .step = 0.1, .decimals = 2, .desc = desc }),
+            .boolean => |b| try e.tlRow(f, .{ .name = name, .kind = .bool, .value = .{ .bool = b }, .desc = desc }),
+            .color => |c| try e.tlRow(.none, .{ .name = name, .kind = .string, .value = .{ .string = try a.dupe(u8, c) }, .read_only = true, .desc = "a colour: record it from the inspector, or edit the .ui.zon" }),
+            .numbers => |n| try e.tlRow(.none, .{ .name = name, .kind = .string, .value = .{ .string = try std.fmt.allocPrint(a, "{any}", .{n}) }, .read_only = true, .desc = "a material vector: edit the .ui.zon" }),
+        }
+    }
+
+    /// The rows of the selected block (or use, or key), or of the clip when nothing is selected.
+    fn tlGrid(e: *Editor) !void {
+        const d = &e.tl;
+        _ = d.prop_arena.reset(.retain_capacity);
+        d.props.clearRetainingCapacity();
+        d.fields.clearRetainingCapacity();
+        const a = d.prop_arena.allocator();
+        var curve: ?tlm.Ease = null;
+        if (d.model.currentClip()) |cl| {
+            if (d.sel.items.len == 1) {
+                const bar = d.model.barOf(d.sel.items[0]).?;
+                const s = d.model.srcs.items[bar];
+                const b = d.model.bars.items[bar];
+                const at_desc = if (s.mark.len != 0) try std.fmt.allocPrint(a, "seconds from the clip's start; written as an offset from mark {s}", .{s.mark}) else "seconds from the clip's start";
+                switch (s.item) {
+                    .block => {
+                        const blk = s.block.?;
+                        try e.tlRow(.none, .{ .name = d.model.rows.items[s.row].label, .kind = .section });
+                        try e.tlNum(.at, "At", b.start, at_desc);
+                        if (blk.dur) |du| try e.tlNum(.dur, "Dur", du, "seconds");
+                        switch (blk.shape) {
+                            .tween => |tw| {
+                                try e.tlValueRow(.from, "From", tw.from, "left out: from the tween before, or the node's value");
+                                try e.tlValueRow(.to, "To", tw.to, "");
+                                if (tw.curve.len != 0) {
+                                    try e.tlRow(.none, .{ .name = "Curve", .kind = .string, .value = .{ .string = tw.curve }, .read_only = true });
+                                } else if (blk.dur != null) {
+                                    try e.tlRow(.ease, .{ .name = "Ease", .kind = .string, .value = .{ .string = @tagName(tw.ease) }, .pick = true, .desc = "pick from the curves" });
+                                    curve = tw.ease;
+                                }
+                            },
+                            .ring => |r| {
+                                try e.tlValueRow(.amount, "Amount", r.amount, "a ring");
+                                try e.tlRow(.hz, .{ .name = "Hz", .kind = .float, .value = .{ .float = r.hz }, .min = 0, .max = 100, .step = 0.1, .decimals = 2 });
+                                try e.tlRow(.decay, .{ .name = "Decay", .kind = .float, .value = .{ .float = r.decay }, .min = 0, .max = 100, .step = 0.01, .decimals = 3 });
+                            },
+                            .shake => |sh| {
+                                try e.tlValueRow(.amount, "Amount", sh.amount, "a shake");
+                                try e.tlRow(.hz, .{ .name = "Hz", .kind = .float, .value = .{ .float = sh.hz }, .min = 0, .max = 100, .step = 0.1, .decimals = 2 });
+                            },
+                            .wobble => |w| {
+                                try e.tlValueRow(.amount, "Amount", w.amount, "a wobble");
+                                try e.tlRow(.hz, .{ .name = "Hz", .kind = .float, .value = .{ .float = w.hz }, .min = 0, .max = 100, .step = 0.1, .decimals = 2 });
+                                try e.tlRow(.fade, .{ .name = "Fade", .kind = .choice, .value = .{ .choice = @intFromEnum(w.fade) }, .items = &fade_names, .desc = "the wobble fades in or out over its block" });
+                            },
+                        }
+                    },
+                    .use => {
+                        try e.tlRow(.none, .{ .name = d.model.rows.items[s.row].label, .kind = .section });
+                        try e.tlNum(.at, "At", b.start, at_desc);
+                        try e.tlRow(.open, .{ .name = try std.fmt.allocPrint(a, "Open {s}", .{s.use_clip}), .kind = .string, .button = true });
+                    },
+                    .key => {
+                        try e.tlRow(.none, .{ .name = "Key", .kind = .section });
+                        try e.tlNum(.at, "At", b.start, at_desc);
+                        try e.tlRow(.none, .{ .name = "Event", .kind = .string, .value = .{ .string = s.event }, .read_only = true });
+                    },
+                }
+            } else if (d.sel.items.len > 1) {
+                try e.tlRow(.none, .{ .name = "Selection", .kind = .section });
+                try e.tlRow(.none, .{ .name = "Items", .kind = .string, .value = .{ .string = try std.fmt.allocPrint(a, "{d} selected", .{d.sel.items.len}) }, .read_only = true });
+            }
+            if (d.sel.items.len == 0) {
+                try e.tlRow(.none, .{ .name = try std.fmt.allocPrint(a, "Clip {s}", .{cl.name}), .kind = .section });
+                try e.tlNum(.length, "Length", cl.length, "seconds");
+                try e.tlRow(.loop, .{ .name = "Loop", .kind = .bool, .value = .{ .bool = cl.loop } });
+                try e.tlRow(.none, .{ .name = "Tracks", .kind = .string, .value = .{ .string = try std.fmt.allocPrint(a, "{d}, {d} uses, {d} keys", .{ cl.tracks.len, cl.uses.len, cl.keys.len }) }, .read_only = true });
+            }
+        } else {
+            try e.tlRow(.none, .{ .name = "No clip", .kind = .section });
+            try e.tlRow(.none, .{ .name = "Clips", .kind = .string, .value = .{ .string = "this document has no .clips" }, .read_only = true, .wide = true });
+        }
+        try e.controls.setProps(d.ids.grid, d.props.items, null);
+        const cn = e.screen.node(d.ids.curve);
+        if (curve) |ease| {
+            const n = kit.timeline.easeCurve(ease, .{ .x = 4, .y = 4, .w = 52, .h = 26 }, .{ .r = 230, .g = 238, .b = 255, .a = 230 }, &d.curve_rects);
+            try cn.setRects(d.curve_rects[0..n]);
+            try cn.set(.visible, true);
+        } else try cn.set(.visible, false);
+    }
+
+    fn fmtNum(a: Allocator, v: f64) ![]const u8 {
+        return std.fmt.allocPrint(a, "{d}", .{tlm.round(@floatCast(v))});
+    }
+
+    /// Row `index` of the block grid was edited to `v`.
+    fn tlGridCommit(e: *Editor, index: u32, v: kit.props.Value) !void {
+        const d = &e.tl;
+        if (index >= d.fields.items.len) return;
+        const f = d.fields.items[index];
+        const name = d.props.items[index].name;
+        const a = d.begin();
+        if (d.sel.items.len == 0) {
+            d.pending = switch (f) {
+                .length => .{ .clip_field = .{ .name = "length", .value = try fmtNum(a, v.float) } },
+                .loop => .{ .clip_field = .{ .name = "loop", .value = if (v.bool) "true" else null } },
+                else => return,
+            };
+        } else {
+            const bar = d.model.barOf(d.sel.items[0]) orelse return;
+            const s = d.model.srcs.items[bar];
+            const b = d.model.bars.items[bar];
+            switch (f) {
+                .at, .dur => {
+                    const start: f32 = if (f == .at) @floatCast(v.float) else b.start;
+                    const dur: zon_edit.Source.ClipDur = if (f == .dur) .{ .seconds = tlm.round(@floatCast(v.float)) } else .keep;
+                    const one = try a.alloc(tlm.TimeEdit, 1);
+                    one[0] = .{ .item = s.item, .at = try timeAt(a, s, start), .dur = dur };
+                    d.pending = .{ .times = one };
+                },
+                .from, .to, .amount, .hz, .decay, .fade => {
+                    const blk = s.item.block;
+                    const shape = s.block.?.shape;
+                    const kind: []const u8 = @tagName(shape);
+                    const field: []const u8 = @tagName(f);
+                    const path: []const []const u8 = if (shape == .tween) try a.dupe([]const u8, &.{field}) else try a.dupe([]const u8, &.{ kind, field });
+                    const text: []const u8 = switch (v) {
+                        .float => |x| try fmtNum(a, x),
+                        .vec2 => |p| try std.fmt.allocPrint(a, ".{{ {d}, {d} }}", .{ tlm.round(p[0]), tlm.round(p[1]) }),
+                        .bool => |x| if (x) "true" else "false",
+                        .choice => |i| try std.fmt.allocPrint(a, ".{s}", .{fade_names[@min(i, fade_names.len - 1)]}),
+                        else => return,
+                    };
+                    d.pending = .{ .field = .{ .track = blk.track, .block = blk.block, .path = path, .value = text } };
+                },
+                else => return,
+            }
+        }
+        var lb: [160]u8 = undefined;
+        try e.tlCommit(fitLabel(&lb, "Set {s} in {s}", .{ name, d.clip_name.items }));
+    }
+
+    /// The pick button of row `index`: the ease picker, or a use's clip.
+    fn tlPick(e: *Editor, index: u32) !void {
+        const d = &e.tl;
+        if (index >= d.fields.items.len) return;
+        switch (d.fields.items[index]) {
+            .ease => {
+                const row = e.controls.propRowNode(d.ids.grid, index) orelse return;
+                const r = (try e.screen.read(row)).rect;
+                const bar = d.model.barOf(d.sel.items[0]) orelse return;
+                const cur = d.model.bars.items[bar].ease;
+                try e.controls.openPopup(d.ids.ease_pop, .{ .at = .{ @max(8, r.x + r.w - 190), @max(8, r.y - 300) }, .focus = d.ids.ease_list });
+                try e.controls.select(d.ids.ease_list, tlm.Dock.easeIndex(cur));
+                try e.controls.scrollToIndex(d.ids.ease_list, tlm.Dock.easeIndex(cur));
+            },
+            .open => {
+                const bar = d.model.barOf(d.sel.items[0]) orelse return;
+                const name = d.model.srcs.items[bar].use_clip;
+                if (d.model.clipNamed(name) == null) return e.say("{s} is not a clip of this document: a library or another document's clip does not open here", .{name});
+                try e.tlOpenClip(name);
+            },
+            else => {},
+        }
+    }
+
+    fn tlPickEase(e: *Editor, index: u32) !void {
+        const d = &e.tl;
+        try e.controls.closePopup(d.ids.ease_pop);
+        if (index >= tlm.eases.len or d.sel.items.len != 1) return;
+        const bar = d.model.barOf(d.sel.items[0]) orelse return;
+        const s = d.model.srcs.items[bar];
+        if (s.item != .block) return;
+        const a = d.begin();
+        const ease = tlm.eases[index];
+        d.pending = .{ .field = .{
+            .track = s.item.block.track,
+            .block = s.item.block.block,
+            .path = try a.dupe([]const u8, &.{"ease"}),
+            .value = if (ease == .linear) null else try std.fmt.allocPrint(a, ".{s}", .{@tagName(ease)}),
+        } };
+        var lb: [160]u8 = undefined;
+        try e.tlCommit(fitLabel(&lb, "Set ease {s} in {s}", .{ @tagName(ease), d.clip_name.items }));
+    }
+
+    /// Fills the ease picker's rows: the name and the curve.
+    fn tlFillRows(e: *Editor) !void {
+        const d = &e.tl;
+        const rt = &e.screen.runtime;
+        while (try e.controls.pollRow(d.ids.ease_list)) |row| {
+            if (row.index >= tlm.eases.len) continue;
+            try e.screen.node(rt.findFrom(row.node, "Label").?).set(.text, .{ .literal = tlm.ease_names[row.index] });
+            try e.screen.node(rt.findFrom(row.node, "Curve").?).setRects(d.ease_rects[row.index][0..d.ease_len[row.index]]);
+        }
+    }
+
+    /// The dock's own events; true when it took `ev`.
+    fn tlEvent(e: *Editor, ev: kit.controls.Event) !bool {
+        const d = &e.tl;
+        switch (ev.kind) {
+            // Keyboard focus that moves out of the dock (Tab, a field) takes the dock's keys with it.
+            .focus_changed => {
+                if (ev.focused and d.focused) {
+                    const r = (try e.screen.read(ev.node)).rect;
+                    if ((try e.tlLocal(d.ids.root, r.x + r.w / 2, r.y + r.h / 2)) == null) d.focused = false;
+                }
+                return false;
+            },
+            .clicked => {
+                if (ev.node == d.ids.play) try e.tlTogglePlay() else if (ev.node == d.ids.start) {
+                    d.playing = false;
+                    try e.tlPlayLabel();
+                    try e.tlEngage();
+                    try e.tlSeek(0);
+                } else if (ev.node == d.ids.split) try e.tlSplit() else if (ev.node == d.ids.copy) try e.tlCopy() else if (ev.node == d.ids.paste) try e.tlPaste() else if (ev.node == d.ids.del) try e.tlDelete() else if (ev.node == d.ids.ease_list) try e.tlPickEase(ev.index) else return false;
+            },
+            .toggled => {
+                if (ev.node == d.ids.loop) d.loop = ev.checked orelse false else if (ev.node == d.ids.rec) {
+                    d.rec = ev.checked orelse false;
+                    if (d.rec) e.say("recording keys into {s}: inspector and canvas edits key the playhead", .{d.clip_name.items});
+                    // The rows switch between the authored values (Rec off) and the pose at the playhead (Rec on).
+                    if (e.doc_live) try e.rebuildProps();
+                } else return false;
+            },
+            .selected => {
+                if (ev.node == d.ids.speed_dd) d.speed = ev.index else if (ev.node == d.ids.clip_dd) {
+                    if (ev.index < d.model.clip_names.items.len) try e.tlOpenClip(d.model.clip_names.items[ev.index]);
+                } else return false;
+            },
+            .prop_committed => if (ev.node == d.ids.grid) try e.tlGridCommit(ev.index, ev.prop) else return false,
+            .pick_request => if (ev.node == d.ids.grid) try e.tlPick(ev.index) else return false,
+            .edit_request => if (ev.node == d.ids.grid) try e.beginPropEdit(ev.node, ev.index, ev.aux) else return false,
+            else => return false,
+        }
+        return true;
+    }
+
+    /// The pointer wheel over the lanes or ruler: Ctrl zooms about the pointer, Shift pans, else the rows scroll.
+    fn tlWheel(e: *Editor, x: f32, y: f32, dx: f32, dy: f32, ctrl: bool) !bool {
+        const d = &e.tl;
+        if (!e.tlActive() or e.modalOpen() or d.model.clip == null) return false;
+        const p = (try e.tlLocal(d.ids.lanes, x, y)) orelse (try e.tlLocal(d.ids.ruler, x, y)) orelse return false;
+        if (ctrl) {
+            d.rows.ruler.zoom(if (dy > 0) 1.25 else 0.8, p[0]);
+        } else if (e.controls.mods.shift or dx != 0) {
+            d.rows.ruler.pan((if (dx != 0) dx else dy) * -wheel_step);
+        } else {
+            const rows = d.model.rows.items.len;
+            if (dy < 0 and d.rows.first + 1 < rows) d.rows.first += 1 else if (dy > 0 and d.rows.first > 0) d.rows.first -= 1;
+        }
+        try e.tlDraw();
+        return true;
     }
 
     // ── input ────────────────────────────────────────────────────────────────────────────────
 
     fn down(e: *Editor, x: f32, y: f32) !void {
+        if (try e.tlDown(x, y)) return e.handleEvents();
         if (try e.dragStart(x, y)) return;
         try e.controls.pointerDown(1, x, y);
         try e.handleEvents();
     }
 
     fn move(e: *Editor, x: f32, y: f32) !void {
+        if (try e.tlMove(x, y)) return;
         if (e.drag != null) return e.dragMove(x, y);
         try e.controls.pointerMove(1, x, y);
         try e.handleEvents();
     }
 
     fn up(e: *Editor, x: f32, y: f32) !void {
+        if (try e.tlUp()) return e.handleEvents();
         if (e.drag != null) {
             try e.dragUp(x, y);
             return e.handleEvents();
@@ -4674,6 +5786,7 @@ const Editor = struct {
     }
 
     fn cancel(e: *Editor) !void {
+        if (try e.tlCancel()) return;
         if (e.drag != null) return e.dragCancel();
         try e.controls.pointerCancel(1);
         try e.handleEvents();
@@ -4718,6 +5831,7 @@ const Editor = struct {
 
     /// The wheel scrolls; with Ctrl over the canvas it zooms.
     fn wheel(e: *Editor, x: f32, y: f32, dx: f32, dy: f32, ctrl: bool) !void {
+        if (try e.tlWheel(x, y, dx, dy, ctrl)) return e.handleEvents();
         if (ctrl and try e.overCanvas(x, y)) {
             if (dy != 0) try e.zoomStep(if (dy > 0) 1 else -1);
         } else try e.controls.wheel(x, y, -dx * wheel_step, -dy * wheel_step);
@@ -4730,6 +5844,7 @@ const Editor = struct {
             try e.dragCancel();
             return e.handleEvents();
         }
+        if (try e.tlKey(k)) return e.handleEvents();
         if (e.focusedInput() == null and !e.modalOpen()) switch (k) {
             // Rename and delete act on the selection wherever the focus is; the tree's own F2 would ask for the same rename.
             // With the States tab showing they act on its tree's selection.
@@ -4763,6 +5878,10 @@ const Editor = struct {
     fn shortcut(e: *Editor, press: kit.menus.Press, mods: kit.Mods) !bool {
         // Undo, redo and duplicate belong to the text being typed while a value editor is open.
         if (e.focusedInput() != null and (press.char == 'z' or press.char == 'y' or press.char == 'd')) return false;
+        if (try e.tlShortcut(press, mods)) {
+            try e.handleEvents();
+            return true;
+        }
         const hit = try e.controls.shortcut(press, mods);
         try e.handleEvents();
         return hit;
@@ -4783,6 +5902,7 @@ const Editor = struct {
         try e.border_input.step(dt);
         if (e.flash_ttl > 0) e.flash_ttl -= dt;
         if (e.doc_live) try e.scrubStep(dt);
+        try e.tlStep(dt);
         // The tree carries every property written through its public path across a reload: an uncommitted preview must not.
         e.releaseWritten();
         if (e.reload) |*r| _ = try e.afterReload(r.update(dt));
@@ -5147,7 +6267,7 @@ fn runShot(init: std.process.Init, o: Options, path: []const u8) !void {
         // An edit shows in the inspector and the status bar; a px-sized selection shows its handles. A previewed state records it.
         try ed.step(0.1);
         // An asset shot (--shot-node) shows the inspector as it is: no state, no edit.
-        const plain = o.shot_node != null;
+        const plain = o.shot_node != null or o.shot_timeline;
         if (!plain) try ed.stateAdd();
         if (!plain) try ed.controls.selectTab(ed.ids.tabs, 1);
         if (!plain) if (ed.sel) |sel| if (ed.src.items[sel].rt != none) {
@@ -5163,6 +6283,19 @@ fn runShot(init: std.process.Init, o: Options, path: []const u8) !void {
         try ed.step(0.1);
         if (o.shot_lang) |name| try ed.shotLanguage(name);
         if (o.shot_pick) |kind| if (ed.sel) |sel| try ed.openAssetPop(kind, sel);
+        if (o.shot_timeline) {
+            try ed.controls.selectTab(ed.tl.ids.tabs, 1);
+            try ed.step(0.1);
+            const first: tlm.Item = .{ .block = .{ .track = 0, .block = 0 } };
+            if (ed.tl.model.barOf(first) != null) {
+                try ed.tl.select(first, true);
+                try ed.tlSelChanged();
+            }
+            try ed.tlSeek(ed.tl.model.length * 0.3);
+            ed.tl.rec = true;
+            try ed.controls.setChecked(ed.tl.ids.rec, true);
+            try ed.rebuildProps();
+        }
         try ed.step(0.1);
         try ed.step(0.1);
         gfx.syncMaterials(&drawer, ed);
@@ -5459,6 +6592,395 @@ const Check = struct {
         const info = try ed.doc.read(ed.doc.runtime.publicId(ed.src.items[s].rt));
         const d = ui.layout.canvasToDevice(&ed.doc.runtime, .{ info.rect.x + info.rect.w / 2, info.rect.y + info.rect.h / 2 });
         return d;
+    }
+
+    // ── the timeline dock (M7) ──
+
+    /// The editor pixel at `frac` (0 to 1) along bar `bar` of the dock, `dx` pixels further.
+    fn barPoint(c: *Check, bar: u32, frac: f32, dx: f32) ![2]f32 {
+        const d = &c.ed.tl;
+        const lanes = try c.rect(d.ids.lanes);
+        const row = d.model.srcs.items[bar].row;
+        const r = d.rows.barRect(d.model.bars.items[bar], @as(f32, @floatFromInt(row - d.rows.first)) * tlm.row_h);
+        return ui.layout.canvasToDevice(&c.ed.screen.runtime, .{ lanes.x + r.x + r.w * frac + dx, lanes.y + r.y + r.h / 2 });
+    }
+
+    /// The bar of block `block` of track `track`.
+    fn blockBar(c: *Check, track: u32, block: u32) !u32 {
+        return c.ed.tl.model.barOf(.{ .block = .{ .track = track, .block = block } }) orelse error.NoSuchBar;
+    }
+
+    /// A press at `from`, moves to `dx` pixels right of it in steps, and a release: one drag in the dock.
+    fn tlDrag(c: *Check, from: [2]f32, dx: f32, alt: bool) !void {
+        const ed = c.ed;
+        ed.controls.setPointerMods(.{ .alt = alt });
+        defer ed.controls.setPointerMods(.{});
+        try ed.down(from[0], from[1]);
+        for (1..5) |k| {
+            try ed.move(from[0] + dx * @as(f32, @floatFromInt(k)) / 4, from[1]);
+            try c.frame(0.016);
+        }
+        try ed.up(from[0] + dx, from[1]);
+        try c.frame(0.016);
+    }
+
+    /// The clip `open` as the file holds it now.
+    fn openClip(c: *Check, file: []const u8, model: *tlm.Model) ![]u8 {
+        const text = try c.fileNow(file);
+        try model.load(text, "open");
+        return text;
+    }
+
+    fn timeline(c: *Check, file: []const u8) !void {
+        const ed = c.ed;
+        const d = &ed.tl;
+        var m = tlm.Model.init(c.a);
+        defer m.deinit();
+        try ed.controls.selectTab(d.ids.tabs, 1);
+        try c.frame(0.1);
+        try c.frame(0.1);
+        c.expect(ed.tlActive() and d.handle != null, "the Timeline tab shows and plays the clip paused", .{});
+        c.expect(std.mem.eql(u8, d.clip_name.items, "open") and d.model.rows.items.len == 6, "clip open: 4 tracks, a use and the events ({d} rows)", .{d.model.rows.items.len});
+        c.expect(d.model.bars.items.len == 10, "10 bars ({d})", .{d.model.bars.items.len});
+        c.expect(d.model.rows.items[4].kind == .use and std.mem.eql(u8, d.model.labels.items[4], "use pop on Item"), "the use is one grouped row ({s})", .{d.model.labels.items[4]});
+        c.nearf(0.9, d.model.bars.items[c.blockBar(1, 0) catch 0].start, "the lid's wobble starts on mark burst (land + 0.5)");
+        const scale = d.rows.ruler.scale;
+        c.expect(scale > 50, "the ruler fits the clip ({d} px/s)", .{scale});
+
+        // Scrub on the ruler: the canvas shows the pose there.
+        {
+            const ruler = try c.rect(d.ids.ruler);
+            const at = ui.layout.canvasToDevice(&ed.screen.runtime, .{ ruler.x + d.rows.ruler.x(0.2), ruler.y + 10 });
+            try ed.down(at[0], at[1]);
+            try ed.up(at[0], at[1]);
+            try c.frame(0.016);
+            c.nearf(0.2, d.playhead, "a press on the ruler moves the playhead");
+            const chest = ed.doc.runtime.nodes[ed.doc.runtime.slot(ed.doc.runtime.find("Chest").?).?].paint.dy;
+            c.nearf(-105, chest, "the chest is part way down at 0.2 s (in_quad from -140)");
+        }
+
+        // Move: Glow's second block (at 1.5) 0.2 s left, snapping off (Alt).
+        const glow2 = try c.blockBar(2, 1);
+        try c.tlDrag(try c.barPoint(glow2, 0.5, 0), -0.2 * scale, true);
+        var text = try c.openClip(file, &m);
+        c.expect(std.mem.indexOf(u8, text, ".{ .at = 1.3, .dur = 0.5, .to = 120 }") != null, "a dragged block is written at its new time", .{});
+        c.a.free(text);
+        // Snap: dragged to 3 px past the end of the block before it, it lands on that end.
+        try c.tlDrag(try c.barPoint(try c.blockBar(2, 1), 0.5, 0), -0.1 * scale + 3, false);
+        text = try c.openClip(file, &m);
+        c.expect(std.mem.indexOf(u8, text, ".{ .at = 1.2, .dur = 0.5, .to = 120 }") != null, "a drag near an edge snaps to it", .{});
+        c.a.free(text);
+        // Trim the end: the start stays.
+        const before_trim = try c.fileNow(file);
+        defer c.a.free(before_trim);
+        try c.tlDrag(try c.barPoint(try c.blockBar(2, 1), 1, -2), 0.1 * scale, true);
+        text = try c.openClip(file, &m);
+        c.expect(std.mem.indexOf(u8, text, ".{ .at = 1.2, .dur = 0.6, .to = 120 }") != null, "trimming the end changes only the duration", .{});
+        c.a.free(text);
+        // Undo and redo the trim.
+        try ed.stepHistory(true);
+        text = try c.fileNow(file);
+        c.expect(std.mem.eql(u8, text, before_trim), "undo takes the trim back", .{});
+        c.a.free(text);
+        try ed.stepHistory(false);
+        text = try c.openClip(file, &m);
+        c.expect(std.mem.indexOf(u8, text, ".dur = 0.6, .to = 120") != null, "redo trims again", .{});
+        c.a.free(text);
+        // A block on a mark keeps it: only the offset changes.
+        try c.tlDrag(try c.barPoint(try c.blockBar(0, 2), 0.5, 0), 0.05 * scale, true);
+        text = try c.openClip(file, &m);
+        c.expect(std.mem.indexOf(u8, text, ".{ .at = .{ \"land\", 0.25 }, .dur = 0.3, .to = 0, .ease = .out_back }") != null, "a block on a mark moves its offset", .{});
+        c.a.free(text);
+        // Dragging a mark moves what is on it; a mark set from another keeps that one.
+        {
+            const ruler = try c.rect(d.ids.ruler);
+            const at = ui.layout.canvasToDevice(&ed.screen.runtime, .{ ruler.x + d.rows.ruler.x(0.9), ruler.y + 10 });
+            ed.controls.setPointerMods(.{ .alt = true });
+            try ed.down(at[0], at[1]);
+            try ed.move(at[0] - 0.1 * scale, at[1]);
+            try ed.up(at[0] - 0.1 * scale, at[1]);
+            ed.controls.setPointerMods(.{});
+            try c.frame(0.016);
+            text = try c.openClip(file, &m);
+            c.expect(std.mem.indexOf(u8, text, ".burst = .{ \"land\", 0.4 }") != null, "a dragged mark is written", .{});
+            c.a.free(text);
+            c.nearf(0.8, d.model.bars.items[try c.blockBar(1, 0)].start, "what sits on a mark after it moves with it");
+            try ed.stepHistory(true);
+            try c.frame(0.016);
+            c.nearf(0.9, d.model.bars.items[try c.blockBar(1, 0)].start, "undo puts the mark back");
+        }
+
+        // Split the drop at 0.2 s: both halves keep the ease, the cut is on the value there.
+        {
+            const drop = try c.blockBar(0, 0);
+            try ed.click((try c.barPoint(drop, 0.5, 0))[0], (try c.barPoint(drop, 0.5, 0))[1]);
+            try c.frame(0.016);
+            try ed.tlSeek(0.2);
+            c.expect(try ed.shortcut(.{ .char = 'k' }, .{ .ctrl = true }), "Ctrl+K splits in the dock", .{});
+            try c.frame(0.016);
+            text = try c.openClip(file, &m);
+            c.expect(std.mem.indexOf(u8, text, ".{ .dur = 0.2, .from = -140, .to = -105, .ease = .in_quad }") != null and
+                std.mem.indexOf(u8, text, ".{ .at = 0.2, .dur = 0.2, .from = -105, .to = 0, .ease = .in_quad }") != null, "a split writes two halves", .{});
+            c.expect(m.rows.items[0].count == 4, "the track has one more block ({d})", .{m.rows.items[0].count});
+            c.a.free(text);
+        }
+
+        // Copy Glow's first block, paste it at 0 on the same track, delete it.
+        {
+            const g1 = try c.blockBar(2, 0);
+            const p = try c.barPoint(g1, 0.5, 0);
+            try ed.click(p[0], p[1]);
+            try c.frame(0.016);
+            c.expect(try ed.shortcut(.{ .char = 'c' }, .{ .ctrl = true }), "Ctrl+C copies in the dock", .{});
+            try ed.tlSeek(0);
+            c.expect(try ed.shortcut(.{ .char = 'v' }, .{ .ctrl = true }), "Ctrl+V pastes in the dock", .{});
+            try c.frame(0.016);
+            text = try c.openClip(file, &m);
+            const glow = m.trackRow("Glow", "alpha").?;
+            c.expect(glow.count == 3 and m.bars.items[glow.first + 2].start == 0 and m.bars.items[glow.first + 2].dur == 0.3, "the paste lands at the playhead on its track", .{});
+            c.expect(std.mem.indexOf(u8, text, ".{ .dur = 0.3, .to = 200, .ease = .out_quad }") != null, "the pasted block is written with its fields", .{});
+            c.a.free(text);
+            const pasted = try c.blockBar(2, 2);
+            const q = try c.barPoint(pasted, 0.5, 0);
+            try ed.click(q[0], q[1]);
+            try ed.key(.delete, .{});
+            try c.frame(0.016);
+            text = try c.openClip(file, &m);
+            c.expect(m.trackRow("Glow", "alpha").?.count == 2, "Delete removes the selected block", .{});
+            c.a.free(text);
+        }
+
+        // Shift-click and box selection.
+        {
+            d.sel.clearRetainingCapacity();
+            const a1 = try c.barPoint(try c.blockBar(2, 0), 0.5, 0);
+            const a2 = try c.barPoint(try c.blockBar(2, 1), 0.5, 0);
+            try ed.click(a1[0], a1[1]);
+            ed.controls.setPointerMods(.{ .shift = true });
+            try ed.click(a2[0], a2[1]);
+            ed.controls.setPointerMods(.{});
+            c.expect(d.sel.items.len == 2, "Shift-click adds to the selection ({d})", .{d.sel.items.len});
+            const lanes = try c.rect(d.ids.lanes);
+            // From empty time on the first row, back across two rows.
+            const from = ui.layout.canvasToDevice(&ed.screen.runtime, .{ lanes.x + d.rows.ruler.x(1.9), lanes.y + 1 });
+            const to = ui.layout.canvasToDevice(&ed.screen.runtime, .{ lanes.x + d.rows.ruler.x(0.45), lanes.y + 2 * tlm.row_h - 4 });
+            try ed.down(from[0], from[1]);
+            try ed.move(to[0], to[1]);
+            try ed.up(to[0], to[1]);
+            c.expect(d.sel.items.len == 3 and d.isSelected(.{ .block = .{ .track = 0, .block = 1 } }) and d.isSelected(.{ .block = .{ .track = 1, .block = 0 } }), "a box selects the bars it touches ({d})", .{d.sel.items.len});
+            d.sel.clearRetainingCapacity();
+            try ed.tlSelChanged();
+        }
+
+        // Record: inspector edits of Item key the clip at the playhead.
+        {
+            const before = try c.fileNow(file);
+            defer c.a.free(before);
+            d.rec = true;
+            _ = try ed.selectPath("Item");
+            const s = ed.sel.?;
+            const x0 = ed.doc.runtime.nodes[ed.src.items[s].rt].p.offset[0];
+            try ed.tlSeek(1);
+            const ops1 = [_]Op{.{ .prop = .x, .value = .{ .number = x0 + 15 } }};
+            _ = try ed.commit(s, &ops1, "Set X");
+            try c.frame(0.016);
+            text = try c.openClip(file, &m);
+            const ix = m.trackRow("Item", "offset_x");
+            c.expect(ix != null and ix.?.count == 1 and m.bars.items[ix.?.first].start == 0 and m.bars.items[ix.?.first].dur == 1 and
+                m.srcs.items[ix.?.first].block.?.shape.tween.to.number == 15, "a key on a new track tweens from the start to the playhead", .{});
+            c.a.free(text);
+            c.nearf(x0, ed.doc.runtime.nodes[ed.src.items[ed.sel.?].rt].p.offset[0], "the authored X does not change while recording");
+            try ed.tlSeek(1.5);
+            const x1 = ed.doc.runtime.nodes[ed.src.items[ed.sel.?].rt].p.offset[0];
+            const ops2 = [_]Op{.{ .prop = .x, .value = .{ .number = x1 + 15 } }};
+            _ = try ed.commit(ed.sel.?, &ops2, "Set X");
+            try c.frame(0.016);
+            text = try c.openClip(file, &m);
+            c.expect(std.mem.indexOf(u8, text, ".{ .at = 1, .dur = 0.5, .to = 30 }") != null, "a later key adds a tween from the last one", .{});
+            c.a.free(text);
+            // Inside a tween: it is cut at the playhead, on the shown value plus the change.
+            try ed.tlSeek(1.2);
+            const shown = ed.doc.runtime.nodes[ed.src.items[ed.sel.?].rt].paint.dx;
+            c.nearf(21, shown, "the clip shows 21 px at 1.2 s");
+            const ops3 = [_]Op{.{ .prop = .x, .value = .{ .number = x1 + 5 } }};
+            _ = try ed.commit(ed.sel.?, &ops3, "Set X");
+            try c.frame(0.016);
+            text = try c.openClip(file, &m);
+            c.expect(std.mem.indexOf(u8, text, ".{ .at = 1, .dur = 0.2, .to = 26 }") != null and std.mem.indexOf(u8, text, ".{ .at = 1.2, .dur = 0.3, .to = 30 }") != null, "a key inside a tween cuts it", .{});
+            c.a.free(text);
+            // A key at the end of a block sets its `to`.
+            _ = try ed.selectPath("Glow");
+            try ed.tlSeek(1.2);
+            const ops4 = [_]Op{.{ .prop = .alpha, .value = .{ .byte = 150 } }};
+            _ = try ed.commit(ed.sel.?, &ops4, "Set Alpha");
+            try c.frame(0.016);
+            text = try c.openClip(file, &m);
+            c.expect(std.mem.indexOf(u8, text, ".{ .at = \"burst\", .dur = 0.3, .to = 150, .ease = .out_quad }") != null, "a key at a block's end sets its to", .{});
+            c.a.free(text);
+            for (0..4) |_| try ed.stepHistory(true);
+            text = try c.fileNow(file);
+            c.expect(std.mem.eql(u8, text, before), "undo takes every recorded key back", .{});
+            c.a.free(text);
+            d.rec = false;
+            try c.frame(0.016);
+        }
+
+        // Play: no allocation per frame once warm.
+        {
+            try ed.tlSeek(0);
+            try ed.tlTogglePlay();
+            for (0..90) |_| try c.frame(0.016);
+            c.phase = "timeline play";
+            c.measure(.begin);
+            for (0..120) |_| try c.frame(0.016);
+            c.measure(.end);
+            c.expect(d.playing and d.loop, "the clip plays in a loop", .{});
+            c.expect(c.measured_bytes == 0 and c.measured_calls == 0, "playing allocates nothing per frame ({d} bytes in {d} calls)", .{ c.measured_bytes, c.measured_calls });
+            try ed.tlTogglePlay();
+        }
+
+        // The States tab: a transition that names a clip plays it when scrubbed.
+        {
+            try ed.controls.selectTab(d.ids.tabs, 0);
+            try c.frame(0.016);
+            c.expect(d.handle == null, "leaving the Timeline tab stops the preview", .{});
+            try ed.pickState("look", "opened");
+            try c.frame(0.016);
+            c.nearf(2, ed.scrubSpan(), "the scrub spans the clip");
+            const chest = ed.doc.runtime.slot(ed.doc.runtime.find("Chest").?).?;
+            c.nearf(0, ed.doc.runtime.nodes[chest].paint.dy, "the previewed state shows the clip's end");
+            try ed.onSlider(0.1);
+            c.expect(ed.doc.runtime.nodes[chest].paint.dy < -50, "scrubbing a state plays its clip ({d})", .{ed.doc.runtime.nodes[chest].paint.dy});
+            try ed.scrubEnd();
+            c.nearf(0, ed.doc.runtime.nodes[chest].paint.dy, "the end of the scrub shows the clip's end");
+        }
+
+        // A row the clip drives is marked, not overridden, and shows the authored value while Rec is off.
+        {
+            try ed.controls.selectTab(d.ids.tabs, 1);
+            try c.frame(0.016);
+            _ = try ed.selectPath("Glow");
+            try ed.tlSeek(1.2);
+            try ed.rebuildProps();
+            const glow = ed.doc.runtime.slot(ed.doc.runtime.find("Glow").?).?;
+            c.expect(ed.doc.runtime.nodes[glow].p.alpha > 100, "the canvas shows the clip's alpha ({d})", .{ed.doc.runtime.nodes[glow].p.alpha});
+            const row = for (ed.props.items) |p| {
+                if (std.mem.eql(u8, p.name, "Alpha")) break p;
+            } else null;
+            c.expect(row != null and row.?.driven and !row.?.overridden and row.?.value.int == 0, "the Alpha row is driven, not overridden, and shows the authored 0", .{});
+        }
+
+        // Clip glint: material parameters, a sub-millisecond split, a named curve, a press while a grid field is open.
+        {
+            try ed.tlOpenClip("glint");
+            try c.frame(0.016);
+            c.expect(d.model.rows.items.len == 3 and std.mem.eql(u8, d.model.labels.items[0], "Glow material.amount") and
+                d.model.trackRow("Glow", "material.core") != null, "each material parameter is a row of its own, spelled material.NAME ({d} rows)", .{d.model.rows.items.len});
+            const sc = d.rows.ruler.scale;
+            // A move keeps `.dur` as written.
+            try c.tlDrag(try c.barPoint(try c.blockBar(0, 0), 0.5, 0), 0.1 * sc, true);
+            text = try c.fileNow(file);
+            c.expect(std.mem.indexOf(u8, text, ".{ .dur = 0.50, .from = 0, .to = 1, .at = 0.1 }") != null, "a move leaves .dur as written", .{});
+            c.a.free(text);
+            try ed.stepHistory(true);
+            try c.frame(0.016);
+            // Copy and paste stay on the parameter's own track.
+            const amount = try c.barPoint(try c.blockBar(0, 0), 0.5, 0);
+            try ed.click(amount[0], amount[1]);
+            try c.frame(0.016);
+            c.expect(try ed.shortcut(.{ .char = 'c' }, .{ .ctrl = true }), "Ctrl+C copies a material block", .{});
+            try ed.tlSeek(0.5);
+            c.expect(try ed.shortcut(.{ .char = 'v' }, .{ .ctrl = true }), "Ctrl+V pastes it", .{});
+            try c.frame(0.016);
+            c.expect(d.model.trackRow("Glow", "material.amount").?.count == 2 and d.model.trackRow("Glow", "material.core").?.count == 1, "the paste lands on material.amount only", .{});
+            text = try c.fileNow(file);
+            c.expect(std.mem.indexOf(u8, text, ".{ .at = 0.5, .dur = 0.5, .from = 0, .to = 1 }") != null, "the pasted material block is written", .{});
+            c.a.free(text);
+            try ed.stepHistory(true);
+            try c.frame(0.016);
+            // A block at a sub-millisecond time splits into halves that meet, which the bake takes.
+            const core = try c.barPoint(try c.blockBar(1, 0), 0.5, 0);
+            try ed.click(core[0], core[1]);
+            try ed.tlSeek(0.25);
+            c.expect(try ed.shortcut(.{ .char = 'k' }, .{ .ctrl = true }), "Ctrl+K splits the sub-millisecond block", .{});
+            try c.frame(0.016);
+            const core_row = d.model.trackRow("Glow", "material.core").?;
+            c.expect(core_row.count == 2, "the split is written and bakes ({d} blocks)", .{core_row.count});
+            if (core_row.count == 2) {
+                const b0 = d.model.bars.items[core_row.first];
+                const b1 = d.model.bars.items[core_row.first + 1];
+                c.expect(b0.end() <= b1.start and b1.start == 0.25, "the halves meet at the rounded cut ({d} to {d})", .{ b0.end(), b1.start });
+            }
+            try ed.stepHistory(true);
+            try c.frame(0.016);
+            // A block on a named curve is not cut.
+            const before = try c.fileNow(file);
+            defer c.a.free(before);
+            const soft = try c.barPoint(try c.blockBar(2, 0), 0.5, 0);
+            try ed.click(soft[0], soft[1]);
+            try ed.tlSeek(0.5);
+            _ = try ed.shortcut(.{ .char = 'k' }, .{ .ctrl = true });
+            text = try c.fileNow(file);
+            c.expect(std.mem.eql(u8, text, before) and c.logHas("nothing to split"), "a block on a named curve is not split", .{});
+            c.a.free(text);
+            // A press in the lanes cancels an open value editor of the block grid: Enter then writes nothing.
+            const amount2 = try c.barPoint(try c.blockBar(0, 0), 0.5, 0);
+            try ed.click(amount2[0], amount2[1]);
+            try c.frame(0.016);
+            const to_row: ?u32 = for (d.props.items, 0..) |p, i| {
+                if (std.mem.eql(u8, p.name, "To")) break @intCast(i);
+            } else null;
+            c.expect(to_row != null, "the grid has a To row", .{});
+            if (to_row) |ti| {
+                try ed.beginPropEdit(d.ids.grid, ti, 0);
+                c.expect(ed.editing != null, "the To field opens its editor", .{});
+                ed.prop_input.setValue("7");
+                const other = try c.barPoint(try c.blockBar(1, 0), 0.5, 0);
+                try ed.click(other[0], other[1]);
+                try c.frame(0.016);
+                c.expect(ed.editing == null, "a press in the lanes closes the editor", .{});
+                try ed.key(.enter, .{});
+                try c.frame(0.016);
+                text = try c.fileNow(file);
+                c.expect(std.mem.eql(u8, text, before), "Enter after the press writes nothing", .{});
+                c.a.free(text);
+            }
+        }
+
+        // Record a flag and a tile offset: a flag is always a step, a tile offset a pair.
+        {
+            const before = try c.fileNow(file);
+            defer c.a.free(before);
+            d.rec = true;
+            _ = try ed.selectPath("Floor");
+            try ed.tlSeek(0.5);
+            const tile = [_]Op{.{ .prop = .tile_offset, .value = .{ .pair = .{ 0.25, 0 } } }};
+            _ = try ed.commit(ed.sel.?, &tile, "Set Offset");
+            try c.frame(0.016);
+            var row = d.model.trackRow("Floor", "tile_offset");
+            c.expect(row != null and row.?.count == 1 and d.model.srcs.items[row.?.first].block.?.shape.tween.to.pair[0] == 0.25, "a tile offset is keyed as a pair", .{});
+            _ = try ed.selectPath("Item");
+            try ed.tlSeek(0.25);
+            const hide = [_]Op{.{ .prop = .visible, .value = .{ .boolean = false } }};
+            _ = try ed.commit(ed.sel.?, &hide, "Set Visible");
+            try c.frame(0.016);
+            const show = [_]Op{.{ .prop = .visible, .value = .{ .boolean = true } }};
+            _ = try ed.commit(ed.sel.?, &show, "Set Visible");
+            try c.frame(0.016);
+            row = d.model.trackRow("Item", "visible");
+            c.expect(row != null and row.?.count == 1 and d.model.bars.items[row.?.first].kind == .step and d.model.srcs.items[row.?.first].block.?.shape.tween.to.boolean, "a flag keyed twice at one time is one step with the last value", .{});
+            try ed.tlSeek(0.75);
+            _ = try ed.commit(ed.sel.?, &hide, "Set Visible");
+            try c.frame(0.016);
+            row = d.model.trackRow("Item", "visible");
+            c.expect(row != null and row.?.count == 2 and d.model.bars.items[row.?.first + 1].kind == .step and d.model.bars.items[row.?.first + 1].start == 0.75, "a later flag key is a step at the playhead", .{});
+            for (0..4) |_| try ed.stepHistory(true);
+            text = try c.fileNow(file);
+            c.expect(std.mem.eql(u8, text, before), "undo takes the flag and tile keys back", .{});
+            c.a.free(text);
+            d.rec = false;
+            try c.frame(0.016);
+        }
     }
 
     fn script(c: *Check, project: []const u8, other: []const u8) !void {
@@ -8167,6 +9689,36 @@ fn statesCheck(init: std.process.Init, root: []const u8, check: *Check) !void {
     check.failed += sc.failed;
 }
 
+const timeline_testdata = "tools/ui-editor-testdata/timeline";
+
+/// The timeline dock (M7) on the chest sample: moves, a snap, a trim, a move that keeps its mark, a split, copy and paste,
+/// delete, undo, recorded keys landing in the source, the States scrub playing a clip, and no allocation while playing.
+fn timelineCheck(init: std.process.Init, root: []const u8, check: *Check) !void {
+    const io = init.io;
+    const dir = try std.fs.path.join(init.gpa, &.{ root, "timeline" });
+    defer init.gpa.free(dir);
+    try std.Io.Dir.cwd().deleteTree(io, dir);
+    var probe = Check{ .a = init.gpa, .io = io, .ed = undefined, .root = root };
+    try probe.copyDir(timeline_testdata, dir);
+    var counter = std.testing.FailingAllocator.init(init.gpa, .{});
+    const ed = try Editor.create(counter.allocator(), io, .mouse, .{ .project = dir });
+    defer ed.destroy();
+    ed.setView(.{ 1280, 720 }, 1);
+    var sc: Check = .{ .a = init.gpa, .io = io, .ed = ed, .root = root, .counter = &counter };
+    try ed.step(0.1);
+    tlm.selfCheck(init.gpa) catch |err| sc.expect(false, "the timeline model's own checks: {s}", .{@errorName(err)});
+    const file = try std.fs.path.join(init.gpa, &.{ dir, "Main.ui.zon" });
+    defer init.gpa.free(file);
+    sc.timeline(file) catch |err| {
+        std.debug.print("ui-editor check: timeline script error {s}\n", .{@errorName(err)});
+        for (ed.log.items) |l| std.debug.print("  console: {s}\n", .{l});
+        return err;
+    };
+    std.debug.print("ui-editor timeline check: {d} checks passed, {d} failed, playing allocation {d} bytes in {d} calls\n", .{ sc.passed, sc.failed, sc.measured_bytes, sc.measured_calls });
+    check.passed += sc.passed;
+    check.failed += sc.failed;
+}
+
 fn assetsCheck(init: std.process.Init, root: []const u8, check: *Check) !void {
     const io = init.io;
     const cwd = std.Io.Dir.cwd();
@@ -8369,6 +9921,7 @@ fn runCheck(init: std.process.Init, o: Options) !void {
     try inspectCheck(init, root, &check);
     try structureCheck(init, root, &check);
     try statesCheck(init, root, &check);
+    try timelineCheck(init, root, &check);
     try assetsCheck(init, root, &check);
     try assetsScratchCheck(init, root, &check);
     try assetsLocalesCheck(init, root, &check);
@@ -8536,7 +10089,7 @@ const Window = struct {
         w.view(ctx);
         const held = sdl.SDL_GetModState();
         const ctrl = held & sdl.SDL_KMOD_CTRL != 0;
-        ed.controls.setPointerMods(.{ .shift = held & sdl.SDL_KMOD_SHIFT != 0, .ctrl = ctrl });
+        ed.controls.setPointerMods(.{ .shift = held & sdl.SDL_KMOD_SHIFT != 0, .ctrl = ctrl, .alt = held & sdl.SDL_KMOD_ALT != 0 });
         switch (e) {
             .back => ctx.stop = true,
             .pointer_down => |p| try ed.down(p.x, p.y),

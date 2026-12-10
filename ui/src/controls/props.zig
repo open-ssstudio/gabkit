@@ -195,6 +195,10 @@ pub const Prop = struct {
     /// The caller overrides the value (an instance's override of its component): the reset affordance shows whatever
     /// the value, and says it removes the override. On a section it offers a group reset.
     overridden: bool = false,
+    /// Something other than the row animates the value (a clip in the editor's timeline). The row sets its `row_driven`
+    /// state to `on` (else `off`), so a template can mark it; a template without that state ignores it. Unlike
+    /// `overridden`, it leaves the reset affordance alone.
+    driven: bool = false,
     /// Number fields (int, float, vec2, vec3, rotation and rect).
     min: f32 = -100_000,
     max: f32 = 100_000,
@@ -472,6 +476,7 @@ pub fn fillRow(c: *Controls, ci: u32, slot: usize) Error!void {
     const text_shown = !section and !action and (p.kind == .string or p.kind == .asset or p.read_only or (mixed and p.kind == .color) or (p.kind == .color and p.label.len != 0));
 
     _ = try c.setState(row.id, "row_kind", if (section) "section" else "prop");
+    _ = try c.setState(row.id, "row_driven", if (p.driven and !section) "on" else "off");
     try setText(c, parts.name, p.name);
     try setVisible(c, parts.name, !wide and !action);
     if (parts.name) |n| try c.screen.node(n).set(.w, if (section) .fill else .{ .px = st.name_w });

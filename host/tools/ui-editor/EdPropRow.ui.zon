@@ -9,6 +9,8 @@
         .layout = .{ .row = .{ .gap = 4, .align_cross = .center } },
         .children = .{
             .{ .name = "Bg", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .ignore_layout = true, .sprite = .{ .tex = "white.png", .tint = "#16171B" } },
+            // A gold bar at the left edge: the timeline's clip animates the value (`row_driven`).
+            .{ .name = "Driven", .size = .{ .w = 2, .h = 14 }, .offset = .{ 0, 4 }, .ignore_layout = true, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#E0C47C" } },
             .{ .name = "Head", .size = .{ .w = .{ .percent = 100 }, .h = .{ .percent = 100 } }, .ignore_layout = true, .visible = false, .sprite = .{ .tex = "white.png", .tint = "#2A2D35" } },
             .{ .name = "Expander", .instance = "EdExp" },
             .{ .name = "Name", .size = .{ .w = 96, .h = 22 }, .text = .{ .style = "ui", .str = "", .halign = .start, .valign = .center, .wrap = .none, .tint = "#8C92A1" } },
@@ -31,6 +33,10 @@
         .row_kind = .{
             .section = .{ .{ "Head", .visible, true }, .{ "Name", .tint, "#D6D9E0" } },
             .prop = .{ .{ "Head", .visible, false }, .{ "Name", .tint, "#8C92A1" } },
+        },
+        .row_driven = .{
+            .off = .{.{ "Driven", .visible, false }},
+            .on = .{.{ "Driven", .visible, true }},
         },
     },
 }

@@ -1192,6 +1192,216 @@ pub const Source = struct {
         try s.insertField(s.getPath(s.docNode(), &.{ "transitions", category, "states" }).?, state, rendered, false);
     }
 
+    // ---- clips (the editor's timeline dock) ----
+    //
+    // A clip is named by its key in `.clips`, and its items by their place in the source: block `b` of track `t` of `.tracks`,
+    // entry `u` of `.uses`, key `k` of `.keys`. A missing clip or mark is `error.NodeNotFound` and a place past the end is
+    // `error.BadIndex`. The values are checked by the bake that follows an edit, as for every other edit.
+
+    /// Something in a clip that starts at a time.
+    pub const ClipItem = union(enum) {
+        block: struct { track: u32, block: u32 },
+        use: u32,
+        key: u32,
+    };
+
+    /// What `setClipTime` does to a block's `.dur`.
+    pub const ClipDur = union(enum) {
+        /// The field stays as written (a move).
+        keep,
+        /// The field goes: the block becomes a step.
+        step,
+        /// The field is written with this many seconds (a trim).
+        seconds: f32,
+    };
+
+    /// Moves an item: `.at` is written as a number, a mark name or `.{ "mark", offset }`, and left out at 0. For a block,
+    /// `dur` says what happens to its `.dur`; it is ignored for a use or a key.
+    pub fn setClipTime(s: *Source, clip: []const u8, it: ClipItem, at: schema.ClipTime, dur: ClipDur) Error!void {
+        defer s.commit();
+        errdefer s.rollback();
+        if (!std.math.isFinite(at.offset)) return error.InvalidValue;
+        if (at.mark.len == 0 and at.offset == 0) {
+            try s.removeRecordField(try s.clipItemNode(clip, it), "at");
+        } else {
+            const text_ = try renderClip(s.gpa, at);
+            defer s.gpa.free(text_);
+            try s.putRecordField(try s.clipItemNode(clip, it), "at", text_);
+        }
+        if (it != .block) return;
+        switch (dur) {
+            .keep => {},
+            .step => try s.removeRecordField(try s.clipItemNode(clip, it), "dur"),
+            .seconds => |d| {
+                if (!std.math.isFinite(d) or d < 0) return error.InvalidValue;
+                var buf: [64]u8 = undefined;
+                const text_ = std.fmt.bufPrint(&buf, "{d}", .{d}) catch unreachable;
+                try s.putRecordField(try s.clipItemNode(clip, it), "dur", text_);
+            },
+        }
+    }
+
+    /// Sets a field of a block to ZON text, or removes it (null): `path` is one name (`from`, `to`, `ease`, `curve`) or a
+    /// shape and one of its fields (`ring`, `amount`).
+    pub fn setClipBlockField(s: *Source, clip: []const u8, track: u32, block: u32, path: []const []const u8, value: ?[]const u8) Error!void {
+        defer s.commit();
+        errdefer s.rollback();
+        if (path.len == 0 or path.len > 2) return error.InvalidValue;
+        const it: ClipItem = .{ .block = .{ .track = track, .block = block } };
+        var rec = try s.clipItemNode(clip, it);
+        if (path.len == 2) rec = s.get(rec, path[0]) orelse return error.NotARecord;
+        const name = path[path.len - 1];
+        if (value) |v| try s.putRecordField(rec, name, v) else try s.removeRecordField(rec, name);
+    }
+
+    /// Writes block `block` of track `track` again as `with` (its fields in the format's order; a comment inside the block
+    /// goes).
+    pub fn replaceClipBlock(s: *Source, clip: []const u8, track: u32, block: u32, with: schema.ClipBlock) Error!void {
+        defer s.commit();
+        errdefer s.rollback();
+        const text_ = try renderClip(s.gpa, with);
+        defer s.gpa.free(text_);
+        const old = try s.clipItemNode(clip, .{ .block = .{ .track = track, .block = block } });
+        try s.splice(s.nodeStart(old), s.nodeEnd(old), text_);
+    }
+
+    /// Appends a block to track `track`; returns its place.
+    pub fn insertClipBlock(s: *Source, clip: []const u8, track: u32, block: schema.ClipBlock) Error!u32 {
+        defer s.commit();
+        errdefer s.rollback();
+        const text_ = try renderClip(s.gpa, block);
+        defer s.gpa.free(text_);
+        const list = try s.trackBlocks(clip, track);
+        var b: [2]Index = undefined;
+        const n = (s.elements(list, &b) orelse return error.NotARecord).len;
+        try s.appendElement(list, text_);
+        return @intCast(n);
+    }
+
+    /// Appends a track of one block on node `node` (a path below the clip's root, "" for the root) and the target spelled
+    /// `target_name` (`offset_y`, `material.phase`); returns its place.
+    pub fn addClipTrack(s: *Source, clip: []const u8, node: []const u8, target_name: []const u8, block: schema.ClipBlock) Error!u32 {
+        defer s.commit();
+        errdefer s.rollback();
+        if (!schema.nodePath(node) or target_name.len == 0) return error.InvalidName;
+        if (s.get(try s.clipNode(clip), "tracks") == null) try s.insertField(try s.clipNode(clip), "tracks", ".{}", false);
+        const list = s.get(try s.clipNode(clip), "tracks").?;
+        var b: [2]Index = undefined;
+        const n = (s.elements(list, &b) orelse return error.NotARecord).len;
+        const block_text = try renderClip(s.gpa, block);
+        defer s.gpa.free(block_text);
+        const quoted = try quote(s.gpa, node);
+        defer s.gpa.free(quoted);
+        const entry = try std.fmt.allocPrint(s.gpa, ".{{ {s}, .{f}, .{{ {s} }} }}", .{ quoted, std.zig.fmtIdPU(target_name), block_text });
+        defer s.gpa.free(entry);
+        try s.appendElement(list, entry);
+        return @intCast(n);
+    }
+
+    /// Removes a block (and its track when it was the last block), a use or a key. A list left empty goes with it.
+    pub fn removeClipItem(s: *Source, clip: []const u8, it: ClipItem) Error!void {
+        defer s.commit();
+        errdefer s.rollback();
+        switch (it) {
+            .block => |p| {
+                try s.removeListItem(try s.trackBlocks(clip, p.track), p.block);
+                var b: [2]Index = undefined;
+                if ((s.elements(try s.trackBlocks(clip, p.track), &b) orelse return error.NotARecord).len != 0) return;
+                try s.removeListItem(s.get(try s.clipNode(clip), "tracks").?, p.track);
+                try s.pruneClipList(clip, "tracks");
+            },
+            .use, .key => |i| {
+                const name = if (it == .use) "uses" else "keys";
+                try s.removeListItem(s.get(try s.clipNode(clip), name) orelse return error.BadIndex, i);
+                try s.pruneClipList(clip, name);
+            },
+        }
+    }
+
+    /// Sets when mark `name` is.
+    pub fn setClipMark(s: *Source, clip: []const u8, name: []const u8, at: schema.ClipTime) Error!void {
+        defer s.commit();
+        errdefer s.rollback();
+        if (!std.math.isFinite(at.offset)) return error.InvalidValue;
+        const marks = s.get(try s.clipNode(clip), "marks") orelse return error.NodeNotFound;
+        const old = s.get(marks, name) orelse return error.NodeNotFound;
+        const text_ = try renderClip(s.gpa, at);
+        defer s.gpa.free(text_);
+        try s.splice(s.nodeStart(old), s.nodeEnd(old), text_);
+    }
+
+    /// Sets a field of the clip itself (`length`, `loop`) to ZON text, or removes it (null).
+    pub fn setClipField(s: *Source, clip: []const u8, name: []const u8, value: ?[]const u8) Error!void {
+        defer s.commit();
+        errdefer s.rollback();
+        const c = try s.clipNode(clip);
+        if (value) |v| try s.putRecordField(c, name, v) else try s.removeRecordField(c, name);
+    }
+
+    fn renderClip(gpa: Allocator, v: anytype) Error![]u8 {
+        var w: std.Io.Writer.Allocating = .init(gpa);
+        errdefer w.deinit();
+        zon.writeClip(gpa, v, &w.writer) catch |err| return switch (err) {
+            error.InvalidSourceModel => error.InvalidValue,
+            else => error.OutOfMemory,
+        };
+        return w.toOwnedSlice();
+    }
+
+    fn clipNode(s: *const Source, clip: []const u8) Error!Index {
+        try s.requireDoc();
+        return s.getPath(s.docNode(), &.{ "clips", clip }) orelse error.NodeNotFound;
+    }
+
+    fn nth(s: *const Source, list: Index, i: u32) Error!Index {
+        var b: [2]Index = undefined;
+        const items = s.elements(list, &b) orelse return error.NotARecord;
+        return if (i < items.len) items[i] else error.BadIndex;
+    }
+
+    /// The block list of track `track`, the third item of `.{ "node", .target, .{ ... } }`.
+    fn trackBlocks(s: *const Source, clip: []const u8, track: u32) Error!Index {
+        const t = try s.nth(s.get(try s.clipNode(clip), "tracks") orelse return error.BadIndex, track);
+        var b: [2]Index = undefined;
+        const parts = s.elements(t, &b) orelse return error.NotARecord;
+        return if (parts.len == 3) parts[2] else error.NotARecord;
+    }
+
+    fn clipItemNode(s: *const Source, clip: []const u8, it: ClipItem) Error!Index {
+        return switch (it) {
+            .block => |p| s.nth(try s.trackBlocks(clip, p.track), p.block),
+            .use => |i| s.nth(s.get(try s.clipNode(clip), "uses") orelse return error.BadIndex, i),
+            .key => |i| s.nth(s.get(try s.clipNode(clip), "keys") orelse return error.BadIndex, i),
+        };
+    }
+
+    fn putRecordField(s: *Source, rec: Index, name: []const u8, value: []const u8) Error!void {
+        if (s.get(rec, name)) |old| return s.splice(s.nodeStart(old), s.nodeEnd(old), value);
+        try s.insertField(rec, name, value, false);
+    }
+
+    fn removeRecordField(s: *Source, rec: Index, name: []const u8) Error!void {
+        const old = (try s.findField(rec, name)) orelse return;
+        try s.removeFieldValue(rec, old);
+    }
+
+    fn removeListItem(s: *Source, list: Index, i: u32) Error!void {
+        var b: [2]Index = undefined;
+        const items = s.elements(list, &b) orelse return error.NotARecord;
+        if (i >= items.len) return error.BadIndex;
+        try s.removeEntry(list, items, i, s.nodeStart(items[i]), true);
+    }
+
+    /// Removes the clip's list `name` when nothing is left in it.
+    fn pruneClipList(s: *Source, clip: []const u8, name: []const u8) Error!void {
+        const c = try s.clipNode(clip);
+        const list = s.get(c, name) orelse return;
+        var b: [2]Index = undefined;
+        if ((s.elements(list, &b) orelse return).len != 0) return;
+        if (std.mem.indexOf(u8, s.buf[s.nodeStart(list)..s.nodeEnd(list)], "//") != null) return;
+        try s.removeFieldValue(c, list);
+    }
+
     // ---- atomic calls ----
 
     fn commit(s: *Source) void {

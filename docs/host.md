@@ -206,8 +206,10 @@ selected.
   the font map `--font-map` or `<project>/fonts.zon`, the loc source `--loc DIR` or `<project>/loc/` (a loc-bake source with
   `languages.json` and CSVs, baked in process, or a directory of `.gkloc` files); File > Reload reads them again. A missing
   one leaves its picker off with a console line. `--shot` takes `--shot-node PATH`, `--shot-pick texture|palette|key` and
-  `--shot-lang CODE|pseudo|length|keys` to show a node, a picker and a language. `tools/ui-editor-testdata/assets` is a small
-  sample project (textures, palette, font map, loc source) that the checks and the shots use.
+  `--shot-lang CODE|pseudo|length|keys` to show a node, a picker and a language, and `--shot-timeline` to show the Timeline tab
+  on the first clip with a block selected and Rec on. `tools/ui-editor-testdata/assets` is a small sample project (textures,
+  palette, font map, loc source) that the checks and the shots use; `tools/ui-editor-testdata/timeline` is the timeline's
+  (a chest whose clip drops, opens and reveals an item).
 - **`--copy-to DIR`** edits a copy. Every copy holds a `.ui-editor-copy` marker; an existing DIR is replaced only when it
   holds that marker, an empty directory is reused, and anything else is refused (`CopyDestinationNotEmpty`), as are a
   file, a symlink, a DIR equal to, inside or containing the project, and a DIR equal to or containing the working
