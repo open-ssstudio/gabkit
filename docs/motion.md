@@ -52,7 +52,7 @@ On the development machine (i5-13600KF), with 64,000 motions:
 | Linear f32 tween | 1.0 ns | 1.9 ns |
 | f32 tween with `out_quad` | 1.3 ns | 2.2 ns |
 | vec2 or colour tween | 1.2 ns | 2.3 ns (vec2), 3.8 ns (colour) |
-| Sequence, punch, shake or curve tween | 14.0 ns | 15.4 ns |
+| Sequence, punch, shake or curve tween | 13.0 ns | 14.2 ns |
 
 User instructions per motion and `step` (ReleaseFast, 64,000 motions; with a read of every value in brackets). The
 0.3.0 playback, loop and callback features left the plain path as it was. On the general path they first cost about 26
