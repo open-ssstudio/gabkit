@@ -4,6 +4,7 @@
 
 ### Added
 
+- **Scenes and prefabs.** A `*.scene.zon` file is a tree of named objects with transforms and components. Any scene can be placed in another (`.instance`) or re-dressed by a variant (`.extends`), with overrides addressed by name path (`.@"Brazier1/Glow.light.color"`). The asset bake flattens it into a `GKSC` blob (asset kind 18) and a generated module with the exported objects and the asset ids it uses. Every value is checked against its Zig type, with file, line and field in each error. Built-in components are `mesh`, `sprite`, `light` and `particles`. A game adds its own through `addAssets(.., .scene_components = b.path("src/scene_types.zig"))`. The new `gk_scene` module reads a baked scene headless and allocates nothing: objects, keys, world transforms and typed component rows. `gk-asset-bake scene validate` and `scene inspect` print JSON for agents. Spawning into World rows, host drawing and editor save come later (`docs/scene.md`, `docs/formats/scene.md`, GKIT-22).
 - **Shadow strength.** `Sun.shadow_strength` and `Light3d.shadow_strength` (0 to 1, default 1) lighten the sun's and a shadowed light's shadow toward the lit pixel, so a game no longer has to raise the ambient light to fake it. The default renders the same pixels as before. `crowd-demo --night --shadow-strength S` shows it (`docs/3d.md` "Shadow strength").
 
 ### Changed
@@ -21,6 +22,8 @@
 
 - `PaintTransform.px` and `py`. `pivot` is the only paint pivot: scale and turn both happen about it. When it is null, scale is about the centre of the node as before ([migrations/0.3.0.md](docs/migrations/0.3.0.md)).
 - Names deprecated in 0.2.1 and 0.2.2: `host.connectivity.Connectivity` (use `Tracker`), `ui.schema.Fill.Mode` (use `Fill.Shape`), `host.devtools.windows.max_total` and `max_file_bytes` (use `max_windows` and `max_write_bytes`), `ui.draw.Quad.repeat` (use `tiled`; `ui.emit` no longer sets `repeat`) and `host.surface.setScale` (use `host.app.setSurfaceScale`).
+
+- `gk_assets.Kind` has a new member, `scene` (18). A `switch` over it with no `else` needs a `.scene` branch ([migrations/0.3.0.md](docs/migrations/0.3.0.md)).
 
 ### Fixed
 

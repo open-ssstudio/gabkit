@@ -1,0 +1,14 @@
+.{
+    .root = .{
+        .name = "Lavafall",
+        .landmark = .{ .kind = .lavafall, .boss_spawn = "BossSpawn" },
+        .children = .{
+            .{ .name = "Lavafall1", .instance = "props/lavafall.scene.zon", .rotation = .{ 0, 270, 0 }, .scale = .{ 0.81, 1, 1 } },
+            .{ .name = "Basalt1", .instance = "props/basalt.scene.zon", .position = .{ -2.5, 0, 1.8 }, .rotation = .{ 0, 40, 0 }, .scale = 1.25, .overrides = .{ .@"prop.block_half" = .{ 2, 2 } } },
+            .{ .name = "Basalt2", .instance = "props/basalt.scene.zon", .position = .{ 2.5, 0, -1.8 }, .rotation = .{ 0, 220, 0 }, .scale = 1.25, .overrides = .{ .@"prop.block_half" = .{ 2, 2 } } },
+            .{ .name = "Vent1", .instance = "props/vent.scene.zon", .position = .{ -3.4, 0, -2.3 }, .rotation = .{ 0, 20, 0 }, .scale = 0.95 },
+            .{ .name = "Vent2", .instance = "props/vent.scene.zon", .position = .{ 3.4, 0, 2.3 }, .rotation = .{ 0, 200, 0 }, .scale = 0.95 },
+            .{ .name = "BossSpawn", .position = .{ 0, 0, -6 }, .exported = true },
+        },
+    },
+}

@@ -112,8 +112,9 @@ code)`, a UI bundle's font catalog `subId(ui, "fonts")`, its glyph atlas of one 
 | 15 | `anim3d` | A `GKAN` skeleton and animation container ([anim3d.md](anim3d.md)); its id is `anim3dId(mesh id)`, written only next to a skinned mesh | none |
 | 16 | `vat` | A `GKVT` vertex-animation texture ([vat.md](vat.md)); its id is `vatId(mesh id)`, written only next to a skinned mesh whose `vat` setting is on | none |
 | 17 | `glyph_atlas` | A `GKGA` baked glyph atlas of one locale ([glyph-atlas.md](glyph-atlas.md)); its id is `glyphAtlasId(ui id, code)`, written only when the bundle sets `.glyphs`, in that locale's own pack (`glyphs-<code>`) | bit 0: compressed pages, reserved and always 0 (D91) |
+| 18 | `scene` | A `GKSC` flattened scene ([scene.md](scene.md)) | none |
 
-Unknown kinds fail `Pack.parse` (a reader older than kind 15 rejects only packs that hold a skinned mesh, one older than kind 16 only packs that hold a VAT, and one older than kind 17 only glyph atlas packs). Unknown flag bits are ignored by readers.
+Unknown kinds fail `Pack.parse` (a reader older than kind 15 rejects only packs that hold a skinned mesh, one older than kind 16 only packs that hold a VAT, one older than kind 17 only glyph atlas packs, and one older than kind 18 only packs that hold a scene). Unknown flag bits are ignored by readers.
 
 ### Texture payload (`GKTX`)
 

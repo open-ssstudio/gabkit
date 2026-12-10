@@ -1,0 +1,14 @@
+.{
+    .root = .{
+        .name = "Brazier",
+        .mesh = .{ .asset = "props/cw_brazier.gltf" },
+        .prop = .{ .fire = true },
+        .children = .{
+            .{
+                .name = "Glow",
+                .position = .{ 0, 1.02, 0 },
+                .light = .{ .color = .{ 255, 90, 24 }, .range = 6, .intensity = 20 },
+            },
+        },
+    },
+}

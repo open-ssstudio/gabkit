@@ -11,6 +11,7 @@ const settings = @import("settings.zig");
 const project = @import("project.zig");
 const cache = @import("cache.zig");
 const tables = @import("tables.zig");
+const scene_bake = @import("scene_bake.zig");
 const bake_options = @import("bake_options");
 /// The glTF baker needs cgltf and meshoptimizer; without `-Dmesh` the kind reports that instead (docs/3d.md).
 pub const mesh_bake = if (bake_options.mesh) @import("mesh_bake.zig") else @import("mesh_off.zig");
@@ -41,6 +42,10 @@ pub const Context = struct {
     embed_mesh_images: bool = false,
     /// Baked blobs of the tables this asset depends on, by asset name.
     dep_blobs: []const DepBlob = &.{},
+    /// Every asset of the root: what a scene's asset references resolve against.
+    list: []const project.Asset = &.{},
+    /// The scene bake with the component types this baker was built with.
+    scenes: *const scene_bake.SceneDef = &scene_bake.builtin_only,
 
     pub const DepBlob = struct { name: []const u8, bytes: []const u8 };
 
@@ -92,6 +97,7 @@ pub fn bake(c: *Context) Error!cache.Object {
         .ui => |s| bakeUi(c, s),
         .mesh => |s| mesh_bake.bake(c, s),
         .glyph_atlas => |s| bakeGlyphAtlas(c, s),
+        .scene => c.scenes.bake(c),
     };
 }
 

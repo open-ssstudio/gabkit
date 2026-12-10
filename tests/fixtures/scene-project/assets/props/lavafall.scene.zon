@@ -1,0 +1,14 @@
+.{
+    .root = .{
+        .name = "Lavafall",
+        .mesh = .{ .asset = "props/cw_lavafall.gltf" },
+        .prop = .{ .fire = true },
+        .children = .{
+            .{
+                .name = "Glow",
+                .position = .{ 0, 1.4, 0 },
+                .light = .{ .color = .{ 255, 79, 14 }, .range = 9, .intensity = 36 },
+            },
+        },
+    },
+}
