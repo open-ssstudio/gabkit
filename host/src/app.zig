@@ -12,6 +12,7 @@ const device_presets = @import("device_presets.zig");
 const sdl_android = @import("../sdl_android.zig");
 const sdl_ios = @import("../sdl_ios.zig");
 const hostlog = @import("log.zig");
+const perf_hint = @import("perf_hint.zig");
 const devtools = host.devtools;
 const gk_clock = @import("gk_clock");
 
@@ -1152,7 +1153,7 @@ pub fn Callbacks(comptime Game: type) type {
             if (life.suspended) {
                 host.watchdog.background();
                 host.haptics.suspended();
-                host.power.hint.suspended();
+                perf_hint.suspended();
                 state.clock.reset();
                 ctx.last_frame_ns = null;
                 try cancelPointer(state);
@@ -1183,6 +1184,7 @@ pub fn Callbacks(comptime Game: type) type {
 
         fn advance(state: *State) !void {
             const ctx = &state.ctx;
+            perf_hint.markStart();
             const dev_scope = devtools.builtins.enter(ctx);
             defer dev_scope.leave();
             try drainDeferred(state);
@@ -1207,7 +1209,7 @@ pub fn Callbacks(comptime Game: type) type {
             if (ctx.keyboard_inset != 0 or sdl.SDL_TextInputActive(ctx.window))
                 try setKeyboardInset(state, @floatFromInt(host.keyboard.bottom()));
             if (ctx.stop) return;
-            host.power.hint.beginFrame();
+            perf_hint.ensureSession();
             const now = sdl.SDL_GetTicksNS();
             if (comptime host.gpu.gpu_clock.available) host.gpu.gpu_clock.sync(ctx.device.handle, ctx.window, host.profiler.global.measuring());
             const initial_dev = if (devtools.enabled) ctx.dev else null;
@@ -1291,7 +1293,7 @@ pub fn Callbacks(comptime Game: type) type {
                 try state.game.frame(ctx, alpha);
             }
             ctx.device.tickPipelineCache();
-            host.power.hint.endFrame();
+            perf_hint.endFrame();
             if (ctx.agent.on) {
                 ctx.agent.endFrame();
                 if (ctx.agent.finished()) ctx.stop = true;

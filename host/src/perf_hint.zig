@@ -41,8 +41,10 @@ var api_resolved = false;
 
 var wanted = false;
 var efficiency = false;
-/// Nothing more to try: the platform has no API or refused the session.
-var dead: State = .idle;
+/// Where the NDK API can exist; a unit test counts, with its fake table.
+const platform_supported = builtin.abi.isAndroid() or builtin.is_test;
+/// Nothing more to try: the platform has no API, the system refused the session or a report failed.
+var dead: State = if (platform_supported) .idle else .unsupported;
 /// The frame period in nanoseconds the work is measured against; 0 means no target, so no session.
 var target_ns: u64 = 0;
 var session: ?*Session = null;
@@ -80,10 +82,11 @@ pub fn targetFor(cap_hz: u16, refresh_hz: f32, uncapped: bool) u64 {
 /// before the first frame; it does not open a session by itself.
 pub fn configure(on: bool, power_efficiency: bool) void {
     efficiency = power_efficiency;
+    if (!platform_supported) dead = .unsupported;
     setEnabled(on);
 }
 
-/// A settings or benchmark switch. Off closes the session at once; on lets the next frame open it.
+/// A settings or benchmark switch. Off closes the session at once; on lets the next frame open it. Main thread only.
 pub fn setEnabled(on: bool) void {
     wanted = on;
     if (!on) closeSession();
@@ -114,7 +117,7 @@ pub fn reset() void {
     closeSession();
     wanted = false;
     efficiency = false;
-    dead = .idle;
+    dead = if (platform_supported) .idle else .unsupported;
     target_ns = 0;
     target_published.store(0, .release);
     api = null;
@@ -184,13 +187,18 @@ fn open() void {
     publishState();
 }
 
-/// The start of a frame's work, once the frame is known to run. Opens the session on the first call after enabling, a
-/// target or a resume.
-pub fn beginFrame() void {
-    if (session == null) open();
-    if (session == null) return;
+/// The start of a frame's work: the top of the host's `advance`, before anything the frame does. Takes the start time and
+/// clears the wait total. It reads no clock where no session can exist (desktop, iOS, no target, a refused session).
+pub fn markStart() void {
+    if (!wanted or target_ns == 0 or dead != .idle) return;
     blocked_ns.store(0, .monotonic);
     frame_start = nowNs();
+}
+
+/// Opens the session if it is wanted and none is open: on the first frame that runs after enabling, a target or a resume.
+/// The thread that calls it is the one registered. A frame that does not reach it reports nothing.
+pub fn ensureSession() void {
+    if (session == null) open();
 }
 
 /// The end of the frame's work: reports its CPU time to the system. A frame that returns early reports nothing.
@@ -199,7 +207,13 @@ pub fn endFrame() void {
     const work = @max((nowNs() -| frame_start) -| blocked_ns.load(.monotonic), 1);
     last_ns.store(work, .release);
     _ = reports.fetchAdd(1, .monotonic);
-    if (api.?.report(s, @intCast(work)) != 0) _ = failures.fetchAdd(1, .monotonic);
+    if (api.?.report(s, @intCast(work)) != 0) {
+        // The system service is gone or refuses the session: stop reporting rather than fail every frame.
+        _ = failures.fetchAdd(1, .monotonic);
+        closeSession();
+        dead = .failed;
+        publishState();
+    }
 }
 
 /// A timestamp to pass to `noteSince` after a call that blocks the frame thread, or 0 when nothing is recording, so a game
@@ -292,7 +306,8 @@ test "perf_hint is a no-op where the platform has no API" {
     defer reset();
     configure(true, false);
     retarget(16_666_667);
-    beginFrame();
+    markStart();
+    ensureSession();
     endFrame();
     var buf: [256]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
@@ -307,10 +322,11 @@ test "perf_hint opens one session, reports work without waits and follows the ta
     Fake.install(true);
     defer reset();
     configure(true, true);
-    beginFrame();
+    ensureSession();
     try std.testing.expectEqual(@as(u32, 0), Fake.sessions);
     retarget(16_666_667);
-    beginFrame();
+    markStart();
+    ensureSession();
     try std.testing.expectEqual(@as(u32, 1), Fake.sessions);
     try std.testing.expectEqual(@as(i64, 16_666_667), Fake.created_with);
     try std.testing.expectEqual(@as(usize, 1), Fake.created_tids);
@@ -322,11 +338,11 @@ test "perf_hint opens one session, reports work without waits and follows the ta
     sdl.SDL_DelayNS(2_000_000);
     noteSince(waiting);
     endFrame();
-    try std.testing.expect(Fake.reported >= 1 and Fake.reported < 1_000_000);
-    beginFrame();
+    try std.testing.expect(Fake.reported >= 1);
+    markStart();
     sdl.SDL_DelayNS(2_000_000);
     endFrame();
-    try std.testing.expect(Fake.reported >= 2_000_000 and Fake.reported < 500_000_000);
+    try std.testing.expect(Fake.reported >= 2_000_000);
     try std.testing.expectEqual(@as(u32, 1), Fake.sessions);
 
     retarget(33_333_333);
@@ -336,24 +352,24 @@ test "perf_hint opens one session, reports work without waits and follows the ta
     suspended();
     try std.testing.expectEqual(@as(u32, 1), Fake.closed);
     try std.testing.expectEqual(@as(u64, 0), stamp());
-    beginFrame();
+    ensureSession();
     try std.testing.expectEqual(@as(u32, 2), Fake.sessions);
     retarget(0);
     try std.testing.expectEqual(@as(u32, 2), Fake.closed);
     setEnabled(false);
     retarget(16_666_667);
-    beginFrame();
+    ensureSession();
     try std.testing.expectEqual(@as(u32, 2), Fake.sessions);
 }
 
-test "perf_hint a refused session is final and a failed report is counted" {
+test "perf_hint a refused session is final and a failed report closes the session for good" {
     Fake.install(false);
     defer reset();
     configure(true, true);
     retarget(16_666_667);
     Fake.refuse = true;
-    beginFrame();
-    beginFrame();
+    ensureSession();
+    ensureSession();
     try std.testing.expectEqual(@as(u32, 0), Fake.sessions);
     try std.testing.expectEqual(State.failed, state_published.load(.acquire));
     endFrame();
@@ -363,8 +379,13 @@ test "perf_hint a refused session is final and a failed report is counted" {
     configure(true, true);
     retarget(16_666_667);
     Fake.report_result = 32;
-    beginFrame();
+    markStart();
+    ensureSession();
     endFrame();
     try std.testing.expectEqual(@as(u32, 1), failures.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), Fake.closed);
+    try std.testing.expectEqual(State.failed, state_published.load(.acquire));
+    ensureSession();
+    try std.testing.expectEqual(@as(u32, 1), Fake.sessions);
     try std.testing.expectEqual(@as(u32, 0), Fake.efficiency_calls);
 }

@@ -299,7 +299,7 @@ test {
     _ = shapes;
     _ = profiler;
     _ = power;
-    _ = power.hint;
+    _ = @import("src/perf_hint.zig");
     _ = exit_info;
     _ = surface;
     _ = gestures;

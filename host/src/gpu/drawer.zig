@@ -984,10 +984,7 @@ const Slot = struct {
         if (slot.fence) |fence| {
             slot.observe(device);
             const blocked_from = if (profiler.enabled) profiler.nowNs() else 0;
-            const hint_from = perf_hint.stamp();
-            const signalled = device.waitFence(fence);
-            perf_hint.noteSince(hint_from);
-            if (!signalled) return error.GpuWait;
+            if (!device.waitFence(fence)) return error.GpuWait;
             if (slot.timing) |index| {
                 gpu_timing.collect(index);
                 slot.timing = null;
@@ -7097,9 +7094,7 @@ pub const Drawer = struct {
                         return error.GpuSubmit;
                     };
                     const wait_start = profiler.nowNs();
-                    const hint_from = perf_hint.stamp();
                     const waited = device.waitFence(fence);
-                    perf_hint.noteSince(hint_from);
                     split_zone.end();
                     split_zone_active = false;
                     dev.bump(&dev.counters.fence_wait_ns, profiler.nowNs() -| wait_start);

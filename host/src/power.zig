@@ -9,8 +9,14 @@ const builtin = @import("builtin");
 const host = @import("../root.zig");
 const sdl = host.sdl;
 const android = @import("power_android.zig");
-/// The Android performance hint session (docs/host.md "Performance hint session").
-pub const hint = @import("perf_hint.zig");
+const perf_hint = @import("perf_hint.zig");
+/// The Android performance hint session (docs/host.md "Performance hint session"). The host drives the rest of
+/// `perf_hint.zig` itself.
+pub const hint = struct {
+    pub const State = perf_hint.State;
+    pub const setEnabled = perf_hint.setEnabled;
+    pub const targetFor = perf_hint.targetFor;
+};
 
 /// `PowerManager.THERMAL_STATUS_*`; `.unknown` where the platform gives none (desktop, or a failed read).
 pub const Thermal = enum(i8) { unknown = -1, none, light, moderate, severe, critical, emergency, shutdown };
@@ -216,7 +222,7 @@ pub fn stop() void {
     cap_hz = 0;
     uncapped = false;
     cap_window = null;
-    hint.reset();
+    perf_hint.reset();
     const t = thread orelse return;
     stopping.store(true, .release);
     sdl.SDL_SignalSemaphore(stop_signal);
@@ -237,7 +243,7 @@ pub fn query(_: ?*anyopaque, w: *std.Io.Writer) !void {
     try w.print(",\"battery\":\"{s}\",\"age_ms\":", .{@tagName(s.battery)});
     if (s.age_ms) |a| try w.print("{d}", .{a}) else try w.writeAll("null");
     try w.print(",\"samples\":{d},\"headroom_nan\":{d},\"headroom_asks\":{d},\"hint\":", .{ sample_count.load(.acquire), nan_count.load(.acquire), ask_count.load(.acquire) });
-    try hint.writeJson(w);
+    try perf_hint.writeJson(w);
     try w.writeByte('}');
 }
 
@@ -260,8 +266,8 @@ var frame_rate_resolved = false;
 /// Applies `Config.performance_hints` and `hint_power_efficiency` and sets the first frame target. Call once, after the window and
 /// the frame cap are set.
 pub fn configureHint(cfg: Config) void {
-    hint.configure(cfg.performance_hints, cfg.hint_power_efficiency);
-    hint.retarget(hint.targetFor(cap_hz, windowRefreshHz(), uncapped));
+    perf_hint.configure(cfg.performance_hints, cfg.hint_power_efficiency);
+    perf_hint.retarget(perf_hint.targetFor(cap_hz, windowRefreshHz(), uncapped));
 }
 
 /// The window whose display rate is asked for the cap (Android) and whose refresh rate decides the pacing hint.
@@ -312,7 +318,7 @@ pub fn setFrameCap(hz: u16) void {
 /// change (`SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED`) moves the second.
 pub fn reapplyFrameCap() void {
     applyDisplayRate();
-    hint.retarget(hint.targetFor(cap_hz, windowRefreshHz(), uncapped));
+    perf_hint.retarget(perf_hint.targetFor(cap_hz, windowRefreshHz(), uncapped));
     var buf: [8]u8 = undefined;
     const rate = (if (uncapped) null else callbackRateHint(windowRefreshHz(), cap_hz)) orelse {
         _ = sdl.SDL_SetHint(sdl.SDL_HINT_MAIN_CALLBACK_RATE, null);
