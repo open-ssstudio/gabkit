@@ -25,6 +25,7 @@ The kind of an asset comes from its extension or its folder name.
 | `<name>.loc/` | `loc` | Lokate GabKit output folder (loc-bake input) |
 | `<name>.ui/` | `ui` | `*.ui.zon` and `fonts.zon`; baked with `ui-bake` |
 | `*.gltf`, `*.glb` | `mesh` | Static meshes baked to a `GKMS` blob ([mesh.md](formats/mesh.md), [3d.md](3d.md)); external buffers are inputs, not assets (list `.bin` under `.ignore`); every image must be a standalone `texture` asset, in any pack (load that pack before using the mesh). A package that depends on GabKit builds the baker without mesh support unless it passes `.mesh = true` ([3d.md](3d.md#libraries)) |
+| `*.scene.zon` | `scene` | A scene or prefab, flattened to a `GKSC` blob and `gen/scene_<name>.zig` ([scene.md](scene.md)); its game components need `.scene_components` on `addAssets` |
 | anything else | error | Give it a sidecar `.kind = .raw`, or list it under `.ignore` |
 
 Files starting with a dot are skipped. The asset name is the file stem (`hero.png` gives `hero`, `balance.constants.json`
@@ -107,7 +108,10 @@ Hence an edited file bakes only its own asset even though the step reruns: `1 ba
 
 A game with its own config schemas builds its own baker executable around `gk_asset_bake` (`tools/asset-bake/root.zig`,
 with its `TableDef`s as `main.zig` does) and passes it as `.baker`. The stock executable links the demo schemas of
-`tools/bake/demo_schema.zig`.
+`tools/bake/demo_schema.zig`. A game with scene components passes its types file as `.scene_components` instead, and the
+build compiles the baker with it ([scene.md](scene.md) "Game components"). A game that needs both builds its own baker
+around `cli.main(init, .{ .tables = .., .scenes = &scenes })`, with `const scenes = scene_bake.sceneDef(components)` as
+`tools/asset-bake/scene_main.zig` does.
 
 ## Incremental cache
 
