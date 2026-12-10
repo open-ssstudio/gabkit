@@ -23,6 +23,7 @@ const s3 = @import("scene3d.zig");
 const dev = @import("device.zig");
 const profiler = @import("../profiler.zig");
 const hostlog = @import("../log.zig");
+const perf_hint = @import("../perf_hint.zig");
 
 pub const Device = dev.Device;
 pub const gpu_timing = dev.gpu_timing;
@@ -643,14 +644,21 @@ pub const Profile = struct {
 const PresentWait = struct {
     zone: profiler.Scoped,
     start: u64,
+    /// The performance hint session's own start, 0 without one (`perf_hint.stamp`): the wait is not CPU work.
+    hint: u64,
 
     inline fn begin() PresentWait {
-        return .{ .zone = profiler.zone(profiler.present_wait_zone), .start = if (profiler.enabled) profiler.nowNs() else 0 };
+        return .{
+            .zone = profiler.zone(profiler.present_wait_zone),
+            .start = if (profiler.enabled) profiler.nowNs() else 0,
+            .hint = perf_hint.stamp(),
+        };
     }
 
     inline fn end(wait: PresentWait) void {
         wait.zone.end();
         if (profiler.enabled) dev.bump(&dev.counters.present_wait_ns, profiler.nowNs() -| wait.start);
+        perf_hint.noteSince(wait.hint);
     }
 };
 
@@ -976,7 +984,10 @@ const Slot = struct {
         if (slot.fence) |fence| {
             slot.observe(device);
             const blocked_from = if (profiler.enabled) profiler.nowNs() else 0;
-            if (!device.waitFence(fence)) return error.GpuWait;
+            const hint_from = perf_hint.stamp();
+            const signalled = device.waitFence(fence);
+            perf_hint.noteSince(hint_from);
+            if (!signalled) return error.GpuWait;
             if (slot.timing) |index| {
                 gpu_timing.collect(index);
                 slot.timing = null;
@@ -7086,7 +7097,9 @@ pub const Drawer = struct {
                         return error.GpuSubmit;
                     };
                     const wait_start = profiler.nowNs();
+                    const hint_from = perf_hint.stamp();
                     const waited = device.waitFence(fence);
+                    perf_hint.noteSince(hint_from);
                     split_zone.end();
                     split_zone_active = false;
                     dev.bump(&dev.counters.fence_wait_ns, profiler.nowNs() -| wait_start);

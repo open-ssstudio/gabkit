@@ -1050,6 +1050,7 @@ pub fn Callbacks(comptime Game: type) type {
             host.gpu.gpu_clock.enabled = config.uncap_when_measuring;
             const frame_cap = host.power.resolveFrameCap(config.frame_cap_hz);
             if (frame_cap != 0) host.power.setFrameCap(frame_cap);
+            host.power.configureHint(config.power);
 
             const a = std.heap.c_allocator;
             const mutex = sdl.SDL_CreateMutex() orelse return error.EventQueueInit;
@@ -1151,6 +1152,7 @@ pub fn Callbacks(comptime Game: type) type {
             if (life.suspended) {
                 host.watchdog.background();
                 host.haptics.suspended();
+                host.power.hint.suspended();
                 state.clock.reset();
                 ctx.last_frame_ns = null;
                 try cancelPointer(state);
@@ -1205,6 +1207,7 @@ pub fn Callbacks(comptime Game: type) type {
             if (ctx.keyboard_inset != 0 or sdl.SDL_TextInputActive(ctx.window))
                 try setKeyboardInset(state, @floatFromInt(host.keyboard.bottom()));
             if (ctx.stop) return;
+            host.power.hint.beginFrame();
             const now = sdl.SDL_GetTicksNS();
             if (comptime host.gpu.gpu_clock.available) host.gpu.gpu_clock.sync(ctx.device.handle, ctx.window, host.profiler.global.measuring());
             const initial_dev = if (devtools.enabled) ctx.dev else null;
@@ -1288,6 +1291,7 @@ pub fn Callbacks(comptime Game: type) type {
                 try state.game.frame(ctx, alpha);
             }
             ctx.device.tickPipelineCache();
+            host.power.hint.endFrame();
             if (ctx.agent.on) {
                 ctx.agent.endFrame();
                 if (ctx.agent.finished()) ctx.stop = true;
