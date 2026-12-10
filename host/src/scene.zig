@@ -193,10 +193,12 @@ pub const Draw = struct {
 
     /// Writes the rows of every visible object into `out`, placed by `transforms` (`scene.worldTransforms`, at least
     /// `scene.len()` long). `scene` is the scene as it is now: after a hot reload (another content hash) the ids are
-    /// resolved again first, which allocates; a failure keeps the old rows, sets `missing` and is not retried until the
-    /// scene changes again. `error.NoSpaceLeft` when a list of `out` is full. Allocates nothing otherwise.
+    /// resolved again first, which allocates; on a failure it sets `missing` and returns `error.MissingAsset`, without
+    /// retrying, until the scene changes again. `error.NoSpaceLeft` when a list of `out` is full. Allocates nothing otherwise.
     pub fn append(d: *Draw, scene: gk_scene.Scene, transforms: []const Mat4, out: *Out) (Error || error{NoSpaceLeft})!void {
-        if (scene.contentHash() != d.content_hash and scene.contentHash() != d.failed_hash) {
+        // The old rows name objects of the old scene, so they cannot be placed by the new one's transforms.
+        if (scene.contentHash() == d.failed_hash) return error.MissingAsset;
+        if (scene.contentHash() != d.content_hash) {
             var missing: Missing = undefined;
             if (init(d.gpa, scene, d.resolver, &missing)) |fresh| {
                 d.deinit();
