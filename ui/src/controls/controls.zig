@@ -419,9 +419,20 @@ pub const Config = struct {
     arrow_focus: bool = false,
 };
 
+const NavScore = struct {
+    /// The candidate does not overlap the focused control across the direction. Any overlapping candidate beats it.
+    off_line: bool,
+    distance: f32,
+
+    fn beats(a: NavScore, b: ?NavScore) bool {
+        const o = b orelse return true;
+        return if (a.off_line != o.off_line) !a.off_line else a.distance < o.distance;
+    }
+};
+
 /// How far `to` is from `from` going `dir`, or null when it is not that way: its centre and its far edge must lie
 /// beyond those of `from`. See `Controls.navigate`.
-fn navScore(from: ui.draw.Rect, to: ui.draw.Rect, dir: Dir) ?f32 {
+fn navScore(from: ui.draw.Rect, to: ui.draw.Rect, dir: Dir) ?NavScore {
     const horizontal = dir == .left or dir == .right;
     const forward = dir == .right or dir == .down;
     const a0 = if (horizontal) from.x else from.y;
@@ -439,8 +450,7 @@ fn navScore(from: ui.draw.Rect, to: ui.draw.Rect, dir: Dir) ?f32 {
     const q0 = if (horizontal) to.y else to.x;
     const q1 = q0 + if (horizontal) to.h else to.w;
     const across = @max(@max(p0, q0) - @min(p1, q1), 0);
-    const off_line: f32 = if (across > 0) 1e5 else 0;
-    return off_line + gap + 0.25 * @abs((p0 + p1) / 2 - (q0 + q1) / 2) + across;
+    return .{ .off_line = across > 0, .distance = gap + 0.25 * @abs((p0 + p1) / 2 - (q0 + q1) / 2) + across };
 }
 
 /// The cursor shape a pointer over a splitter's divider asks for (`Controls.cursorHint`).
@@ -1622,6 +1632,13 @@ pub const Controls = struct {
         return n == .activate and try c.keyUp(.enter);
     }
 
+    /// `nav` for an action that came from the keyboard (`host.pad.Step.from_key`): a text input that has the focus owns
+    /// the arrow keys, Enter and Space, so they are not used. `back` still is.
+    pub fn navKey(c: *Controls, n: Nav) Error!bool {
+        if (n != .back) if (c.focus_ctl) |f| if (c.list.items[f].kind == .text_input) return false;
+        return c.nav(n);
+    }
+
     fn navImpl(c: *Controls, n: Nav) Error!bool {
         const k: Key = switch (n) {
             .activate => return c.keyImpl(.enter, .{}),
@@ -1641,8 +1658,13 @@ pub const Controls = struct {
         if (c.focus_ctl) |f| switch (c.list.items[f].kind) {
             // A slider keeps the keys along its own axis; the other two leave it.
             .slider => if (vertical == widgets.isVertical(c, f) and try widgets.valueKey(c, f, k)) return true,
-            .list_view => if (vertical) return lists.listKey(c, f, k, .{}),
-            .tree_view => if (try tree.key(c, f, k, .{})) return true,
+            // A list or tree keeps a key only when it moved, expanded or collapsed something: at the ends, on an empty
+            // list or on a leaf with left or right the focus leaves.
+            .list_view, .tree_view => if (c.list.items[f].kind == .tree_view or vertical) {
+                const before = c.rowState(f);
+                const used = if (c.list.items[f].kind == .tree_view) try tree.key(c, f, k, .{}) else try lists.listKey(c, f, k, .{});
+                if (used and !std.meta.eql(before, c.rowState(f))) return true;
+            },
             else => {},
         };
         return c.navigate(switch (k) {
@@ -1651,6 +1673,12 @@ pub const Controls = struct {
             .left => .left,
             else => .right,
         });
+    }
+
+    /// What a key can change in a list or tree view: the cursor or active row and the number of visible rows.
+    fn rowState(c: *const Controls, f: u32) struct { cursor: ?u32, active: ?u32, count: u32 } {
+        const ctl = &c.list.items[f];
+        return .{ .cursor = ctl.list.cursor, .active = if (ctl.tree) |t| t.active else null, .count = ctl.list.count };
     }
 
     fn navBack(c: *Controls) Error!bool {
@@ -1680,11 +1708,13 @@ pub const Controls = struct {
     /// popup keeps the search inside it. To send a direction somewhere the layout would not, check `focused` and call
     /// `focus` before `nav`.
     pub fn navigate(c: *Controls, dir: Dir) Error!bool {
+        try c.validateFocus();
         const rt = &c.screen.runtime;
-        const scope: Index = if (widgets.modalNode(c)) |m| rt.slot(m) orelse 0 else 0;
+        const modal = widgets.modalNode(c);
+        const scope: Index = if (modal) |m| rt.slot(m) orelse 0 else 0;
         const here: ?ui.draw.Rect = if (c.focus_ctl) |f| (try c.screen.read(c.list.items[f].id)).rect else null;
         var best: ?u32 = null;
-        var best_score = std.math.inf(f32);
+        var best_score: ?NavScore = null;
         var i: ?Index = scope;
         while (i) |index| : (i = nextInSubtree(rt, scope, index)) {
             const ci = c.by_id.get(rt.publicId(index)) orelse continue;
@@ -1694,7 +1724,7 @@ pub const Controls = struct {
                 break;
             };
             const score = navScore(from, (try c.screen.read(c.list.items[ci].id)).rect, dir) orelse continue;
-            if (score < best_score) {
+            if (score.beats(best_score)) {
                 best = ci;
                 best_score = score;
             }
@@ -1754,8 +1784,12 @@ pub const Controls = struct {
         return isFocusKind(ctl.kind) and c.enabled(ctl.id) and c.visible(ctl.id);
     }
 
+    /// Drops a focus that is disabled, hidden or outside the open modal popup, so the next move starts from the first control
+    /// of the popup.
     fn validateFocus(c: *Controls) Error!void {
-        if (c.focus_ctl) |f| if (!c.focusable(f)) try c.setFocus(null);
+        const f = c.focus_ctl orelse return;
+        const outside = if (widgets.modalNode(c)) |m| !isWithin(&c.screen.runtime, c.list.items[f].id, m) else false;
+        if (outside or !c.focusable(f)) try c.setFocus(null);
     }
 
     fn moveFocus(c: *Controls, back: bool) Error!bool {
