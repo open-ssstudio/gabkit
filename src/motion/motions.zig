@@ -147,8 +147,9 @@ pub const Options = struct {
     on_complete: ?Callback = null,
     /// Called for every `loop` event; setting it also queues the polled `loop` events (`loop_events`).
     on_loop: ?Callback = null,
-    /// Called at the start of the next `step` after the motion was cancelled between steps, or at the end of the `step`
-    /// whose callbacks cancelled it. The handle is already stale.
+    /// Called at the start of the next `step` after the motion was cancelled between steps, in the same pass of callbacks
+    /// that cancelled it, or at the end of the `step` in which an endless sequence with nothing to repeat cancelled
+    /// itself. The handle is already stale.
     on_cancel: ?Callback = null,
 
     fn hasCallbacks(o: Options) bool {
@@ -264,8 +265,8 @@ pub const Config = struct {
     /// Slots for sequences and for the motions that take the general path: the items of a sequence, punches, rings,
     /// shakes, tweens on a `Curve`, tweens with a duration of zero, `flip` loops, a delay on every loop, the `f64` and
     /// `i64` kinds, motions with callbacks, and a tween that was paused or given a speed. A plain tween (a root tween
-    /// without any of those) does not take one. A general slot costs 104 bytes, a plain one about 180. `null` means a quarter of `capacity`, rounded
-    /// up. A larger value counts as `capacity`. When this pool is full, starting any of those returns
+    /// without any of those) does not take one. A general slot costs 104 bytes, a plain one about 180. `null` means a
+    /// quarter of `capacity`, rounded up. A larger value counts as `capacity`. When this pool is full, starting any of those returns
     /// `error.CapacityExceeded` even if `capacity` has room, so raise it for a bank that runs many sequences.
     general_capacity: ?u32 = null,
     /// Pending events that fit before new ones are dropped.
@@ -1083,8 +1084,6 @@ pub const Motions = struct {
     due: []Due,
     due_head: u32 = 0,
     due_len: u32 = 0,
-    /// Callbacks that did not fit in `due`. Always 0: the bound above holds by construction; counted, never overwritten.
-    callbacks_dropped: u64 = 0,
     /// Set while callbacks run: `step` and `deinit` must not be called from a callback.
     in_callbacks: bool = false,
     rng: Rng,
@@ -1588,6 +1587,7 @@ pub const Motions = struct {
 
     /// `step` one slot at a time, the reference of the vector path (tests only).
     fn stepScalar(m: *Motions, dt_game: f32, dt_real: f32) u32 {
+        std.debug.assert(!m.in_callbacks); // not from a callback
         if (m.due_len != 0) m.runCallbacks();
         const game = sanitize(dt_game);
         const real = sanitize(dt_real);
@@ -2197,7 +2197,7 @@ pub const Motions = struct {
     }
 
     /// Queues the callback of `event` of slot `i`, if it has one. The last event of a motion frees its entry, at once
-    /// without a callback, else after the callback has run.
+    /// without a callback, else just before the callback runs.
     fn queueCallback(m: *Motions, event: Event, i: u32) void {
         const n = m.callbackEntry(i) orelse return;
         const e = &m.callbacks[n];
@@ -2212,18 +2212,14 @@ pub const Motions = struct {
         };
         // At most one loop event per entry from a step plus one last event per entry (see `due`), so it always fits.
         std.debug.assert(m.due_len < m.due.len);
-        if (m.due_len == m.due.len) {
-            m.callbacks_dropped += 1;
-            if (last) m.freeCallbacks(n);
-            return;
-        }
         if (last) e.closing = true;
         const tail = (m.due_head + m.due_len) % @as(u32, @intCast(m.due.len));
         m.due[tail] = .{ .callback = cb, .event = event, .entry = if (last) n else none };
         m.due_len += 1;
     }
 
-    /// Runs the queued callbacks, oldest first, the ones they queue included.
+    /// Runs the queued callbacks, oldest first, the ones they queue included. A last callback frees its entry, and with
+    /// it the hold on the motion's slot, before it runs, so it can start the next motion with callbacks in a full bank.
     fn runCallbacks(m: *Motions) void {
         m.in_callbacks = true;
         defer m.in_callbacks = false;
@@ -2231,8 +2227,8 @@ pub const Motions = struct {
             const d = m.due[m.due_head];
             m.due_head = (m.due_head + 1) % @as(u32, @intCast(m.due.len));
             m.due_len -= 1;
-            d.callback.function(d.callback.context, d.event);
             if (d.entry != none) m.freeCallbacks(d.entry);
+            d.callback.function(d.callback.context, d.event);
         }
     }
 

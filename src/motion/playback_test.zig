@@ -492,31 +492,42 @@ test "on_complete after a complete between steps reads the end value" {
     try testing.expectEqual(@as(?f32, null), b.get(f32, h));
 }
 
-test "a callback may start a motion with callbacks; a start that needs room does not free a slot whose callback waits" {
-    var b = try Motions.init(testing.allocator, .{ .capacity = 2, .general_capacity = 2, .callback_capacity = 4 });
+test "a callback may start a motion with callbacks in a full bank; a slot whose callback waits is not freed" {
+    // Two motions end in one step in a full bank. The first callback starts a third motion: its own slot and entry are
+    // free by then, the second motion's are not, so the second callback still reads its motion's end value.
+    var b = try Motions.init(testing.allocator, .{ .capacity = 2, .general_capacity = 2, .callback_capacity = 2 });
     defer b.deinit(testing.allocator);
     var r: Reader = .{ .bank = &b, .spawn = true };
     _ = try b.start(Spec.tween(f32, 0, 3, .{ .duration = 0.5, .on_complete = r.callback() }));
     _ = try b.start(Spec.tween(f32, 0, 4, .{ .duration = 0.5, .on_complete = r.callback() }));
     step(&b, 1);
-    // The first callback found the bank full of finished motions, one of them still waiting for its callback.
-    try testing.expectEqual(@as(?m.Error, error.CapacityExceeded), r.spawn_error);
+    try testing.expectEqual(@as(?m.Error, null), r.spawn_error);
     try testing.expectEqualSlices(?f32, &.{ 3, 4 }, r.values[0..2]);
+    try testing.expect(b.isActive(r.spawned));
+    step(&b, 0.2);
+    try testing.expectEqual(@as(usize, 3), r.n);
+    try testing.expectEqual(@as(?f32, 1), r.values[2]);
+    try testing.expectEqual(@as(u32, 0), b.callbacks_used);
+}
 
-    // With room, the motion started from a callback runs, and its own callback comes later.
-    r.spawn = true;
-    r.spawn_error = null;
-    step(&b, 0); // frees the two finished slots
-    _ = try b.start(Spec.tween(f32, 0, 5, .{ .duration = 0.5, .on_complete = r.callback() }));
+test "on_complete can chain the next motion with one callback entry and one slot" {
+    var b = try Motions.init(testing.allocator, .{ .capacity = 1, .general_capacity = 1, .callback_capacity = 1 });
+    defer b.deinit(testing.allocator);
+    var r: Reader = .{ .bank = &b, .spawn = true };
+    _ = try b.start(Spec.tween(f32, 0, 3, .{ .duration = 0.5, .on_complete = r.callback() }));
     step(&b, 1);
     try testing.expectEqual(@as(?m.Error, null), r.spawn_error);
     try testing.expect(b.isActive(r.spawned));
-    try testing.expectEqual(@as(usize, 3), r.n);
     step(&b, 0.2);
-    try testing.expectEqual(@as(usize, 4), r.n);
-    try testing.expectEqual(@as(?f32, 1), r.values[3]);
+    try testing.expectEqualSlices(?f32, &.{ 3, 1 }, r.values[0..2]);
     try testing.expectEqual(@as(u32, 0), b.callbacks_used);
-    try testing.expectEqual(@as(u64, 0), b.callbacks_dropped);
+}
+
+test "callback_capacity counts as at most 255" {
+    var b = try Motions.init(testing.allocator, .{ .capacity = 4, .callback_capacity = 300 });
+    defer b.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 255), b.callbacks.len);
+    try testing.expectEqual(@as(usize, 510), b.due.len);
 }
 
 test "pause, seek, speed, callbacks and the new kinds allocate nothing per step" {

@@ -182,7 +182,9 @@ between steps (`cancel`, `complete`, a `seek` to the end) run theirs at the star
 advances, so `on_complete` still reads the motion's end value through `event.handle`. A callback may start, cancel,
 complete, seek and read motions; the callbacks those queue run in the same pass. It must not call `step` or `deinit` of
 the bank (a debug assert checks). A finished motion whose callback has not run yet keeps its slot, so a start from a
-callback never frees it first. Polled events are unchanged and do not
+callback never frees it first. A last callback (`on_complete`, `on_cancel`) gives back its entry and its motion's slot
+just before it runs, so it can chain the next motion with callbacks even in a full bank; read the finished motion's
+value before starting another. Polled events are unchanged and do not
 depend on callbacks (the ring can drop an event whose callback still runs). Each motion or sequence with callbacks takes
 an entry of `Config.callback_capacity` (16 by default, at most 255) until its last event has been handled, and a general
 slot, which holds the entry's index, so an event finds its callbacks in one look-up and plain tweens pay nothing; a start
