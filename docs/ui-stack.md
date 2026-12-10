@@ -1601,8 +1601,9 @@ one way for each thing.
 starting `i * stagger` seconds after `at`. The bake expands uses into plain tracks, so the player never sees them. Uses
 nest at most four deep, a clip cannot reach itself through them, and a used clip must fit in the user's length.
 
-**Keys.** `.{ .at, .event, .burst? }` reports an event from the document's `.events` list when the playhead passes it. `burst`
-names a node with `.particles` whose `.play` is `false`, and the key bursts it.
+**Keys.** `.{ .at, .event, .burst?, .sound?, .haptic? }` reports an event from the document's `.events` list when the playhead passes it. `burst`
+names a node with `.particles` whose `.play` is `false`, and the key bursts it. `sound` and `haptic` are ids that the key
+plays as a cue ("Cue keys" below).
 
 **Bake.** The baker resolves marks to seconds, expands uses and staggers, turns node paths into node indices of the
 document's instance (the indices the generated bindings use), merges every block of one node and target into one track,
@@ -1685,7 +1686,36 @@ removed, or whose node is gone, and every clip on a runtime item (the game adds 
 Motions bound with `bindMotion` move to the node with the same path in the new tree, and only those whose node is gone
 are cancelled.
 
-**Reduced motion.** The `reduced` clip is not played yet (M8); `clip.play` marks the spot.
+**Reduced motion.** `Screen.setReducedMotion(true)` (the one switch that already stands text effects down; the engine's ui plugin sets it from
+`host.accessibility`, which reads the system setting, `docs/host.md` "Reduced motion") also makes movement instant:
+
+- **A clip with a `reduced` variant** plays the variant in its place when `play` is called. The variant is an ordinary clip: it
+  moves what its tracks name, reports its own events (their `clip` is the variant's id, the event ids are the document's) and
+  raises its cue keys. Author it as a calm version of the clip (a short fade, a still pose), with the same event keys, so a
+  game that waits for `.done` needs no second path.
+- **A clip without one** jumps to its end at once, with the clips of its `then` chain, and holds there. Its keys are reported as
+  `skipped` and its `ended` event arrives. A skipped key raises no cue: a jump would otherwise fire every sound and haptic of
+  the clip in one frame. A game that needs one sound for the outcome gives the clip a `reduced` variant with that key.
+- **State transitions** apply at once, and a state that plays a clip follows the two rules above (a node the state hides stays
+  visible for the variant's length, and not at all after a jump). **Bound motions** (`bindMotion`, `tweenTo`) jump to their end at the
+  next `applyMotions`; an endless one is cancelled where it stands.
+- The switch is read when a clip, a state or a bind starts. Running ones are not cut short, and a `then` chain started by a
+  clip that was already playing is not changed. A looping clip without a variant jumps to its end too, so an ambient loop does not run under
+  reduced motion; give it a variant when it should keep a calm loop.
+- Nothing allocates, and no event is lost: the jump goes through `skip`.
+
+**Cue keys.** A key with a non-zero `sound` or `haptic` raises a cue when playing reaches it, from clip time, so a cue is as
+deterministic as the clip. `Screen.takeClipCues()` returns the cues raised since its last call (`clip.Cue`, `sound` and
+`haptic`, oldest first, 16 waiting like the burst queue; more are dropped and counted in `clips.cues_dropped`).
+`host.ui_cues.play(&screen, context, soundFn)` takes them each frame after `step`, plays each haptic id through
+`host.haptics.play` and calls `soundFn(context, id)` for each sound id, where the game maps the id to its audio, as it does for a
+`Feel`'s sound ids (the ids are the game's; the UI has no audio dependency). Only playing raises a cue: a seek, a `skip`, `step(inf)`
+and a clip that reduced motion jumped to its end report their keys and raise none, as they start no particle burst. The ids
+are baked in `.uib` v13, so a clip plays the same cue on every run:
+
+```zig
+.keys = .{ .{ .at = "reveal", .event = "reveal", .sound = 12, .haptic = 3 } },
+```
 
 Measured with `zig build bench -- --clips` (ReleaseFast, i5-13600KF, 60 Hz steps, four tracks per clip: an eased offset, a
 scale ring, an alpha tween and a rotation wobble; user-space instructions summed over the core and atom PMUs, GKIT-D94):

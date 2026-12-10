@@ -1,5 +1,5 @@
-// UIKit calls the host needs and SDL does not offer on iOS: the on-screen keyboard's height, the share sheet, haptic feedback and local
-// notifications. Built into the SDL library of an iOS app (host/build.zig); keyboard.zig, share.zig, haptics_ios.zig and notifications.zig
+// UIKit calls the host needs and SDL does not offer on iOS: the on-screen keyboard's height, the share sheet, haptic feedback, the Reduce Motion
+// setting and local notifications. Built into the SDL library of an iOS app (host/build.zig); keyboard.zig, share.zig, haptics_ios.zig and notifications.zig
 // declare these functions.
 // Every UIKit object is touched on the main queue. The frame callbacks of an SDL iOS app already run there, so the calls from the
 // frame thread are direct; the `gk-haptics` worker only enqueues.
@@ -152,6 +152,13 @@ void gk_ios_haptic(int kind, float intensity) {
         default: gk_impact(UIImpactFeedbackStyleMedium, intensity); break;
         }
     });
+}
+
+// ------------------------------------------------------------------------------------------------------------- accessibility
+
+// Reduce Motion (Settings, Accessibility, Motion). Read on the frame thread, which is the main queue on iOS, at start and on resume.
+int gk_ios_reduce_motion(void) {
+    return UIAccessibilityIsReduceMotionEnabled() ? 1 : 0;
 }
 
 // ---------------------------------------------------------------------------------------------------------------- notifications
