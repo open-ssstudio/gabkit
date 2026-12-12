@@ -82,6 +82,7 @@
 ### Fixed
 
 - UI editor timeline: a key recorded within 5 ms of a tween's start or end sets that end's value. It used to add a tween over the existing one, which the bake refuses. A flag keyed there becomes a step at that end.
+- UI editor: with Rec off, a canvas resize of a node whose width or height a clip drives starts from the authored size, not the size the clip shows at the playhead.
 - combat-bench: the relay p95 sat at its limit because the scheduler moved some passes to an efficiency core of the bench machine's hybrid CPU, where a frame takes about 1.5 times as long. The bench now pins itself to the cores with the highest top clock on Linux; the relay p95 stays between 0.120 and 0.139 ms against its 0.148 ms limit, where it swung from 0.116 to 0.175 ms before (GKIT-92).
 - The live-control socket tests no longer fail when the machine is busy. They waited a fixed number of frames for a request to reach the game, and on a loaded machine the loopback can deliver it later. They now wait for what each step needs: the request arrived, the old connection was seen to close, a reply can be read. The threaded audio clip-swap test no longer retries a replacement with frames that a full command ring had already freed, and the pan test waits on a deadline instead of a spin count (GKIT-29, GKIT-31).
 - The warning that a frame has more UI materials than its table holds is logged once, and again only after a frame that fit, instead of every frame.

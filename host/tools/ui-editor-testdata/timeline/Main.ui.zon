@@ -49,6 +49,13 @@
                 .{ "Glow", .@"material.soft", .{.{ .dur = 1, .from = 0, .to = 1, .curve = "bump" }} },
             },
         },
+        // A real property: the width, keyed absolute.
+        .grow = .{
+            .length = 1,
+            .tracks = .{
+                .{ "Item", .w, .{.{ .dur = 1, .from = 40, .to = 100 }} },
+            },
+        },
         .pop = .{
             .length = 0.5,
             .tracks = .{

@@ -3804,7 +3804,14 @@ const Editor = struct {
             try e.syncOverlay(false);
         }
         const g = (try e.grabAt(x, y)) orelse return false;
-        const np = e.doc.runtime.nodes[rt_i].p;
+        // With Rec off a resize writes the authored size, so it starts from it, not from the size a clip poses: the clip lets
+        // go of the node while it is read, as in `rebuildProps`.
+        const np = if (g.resize and e.tl.handle != null and !e.tlRecording()) np: {
+            _ = e.doc.stop(e.tl.handle.?, true);
+            e.tl.handle = null;
+            defer e.tlEngage() catch |err| e.say("cannot preview clip {s}: {s}", .{ e.tl.clip_name.items, @errorName(err) });
+            break :np e.doc.runtime.nodes[rt_i].p;
+        } else e.doc.runtime.nodes[rt_i].p;
         const w0: f32 = switch (np.size.w) {
             .px => |v| v,
             else => 0,
@@ -6979,6 +6986,26 @@ const Check = struct {
             c.expect(std.mem.eql(u8, text, before), "undo takes the flag and tile keys back", .{});
             c.a.free(text);
             d.rec = false;
+            try c.frame(0.016);
+        }
+
+        // Rec off, a canvas resize of a width the clip drives starts from the authored width, not the posed one.
+        {
+            // The States tab's pick above left state recording on: this edit is the node's own value.
+            ed.recording = false;
+            try ed.tlOpenClip("grow");
+            try c.frame(0.016);
+            _ = try ed.selectPath("Item");
+            try ed.tlSeek(1);
+            try c.frame(0.016);
+            const posed = try c.nodeRect("Item");
+            c.near(100, posed.w, "the clip poses Item's width");
+            const east = try ed.docToEditor(posed.x + posed.w, posed.y + posed.h / 2);
+            try c.dragBy(east, 30 * ed.zoom * ed.doc.runtime.scale, 0, false);
+            const written = try c.fileNow(file);
+            defer c.a.free(written);
+            c.expect(std.mem.indexOf(u8, written, "\"Item\", .size = .{ .w = 70, .h = 40 }") != null, "the resize writes the authored 40 plus the 30 dragged", .{});
+            try ed.stepHistory(true);
             try c.frame(0.016);
         }
     }
