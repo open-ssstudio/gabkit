@@ -16,7 +16,7 @@ const png = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x20\x00\x00\x00\x
 const source =
     \\.{ .name = "Hud", .kind = .screen, .canvas = .{ 100, 100 },
     \\  .root = .{ .name = "Root", .children = .{
-    \\    .{ .name = "Box", .size = .{ .w = 40, .h = 40 } },
+    \\    .{ .name = "Box", .size = .{ .w = 40, .h = 40 }, .sprite = .{ .tex = "sheet.png" } },
     \\    .{ .name = "Bar", .sprite = .{ .tex = "sheet.png" }, .fill = .{ .kind = .from_start } },
     \\    .{ .name = "Sparks", .particles = .{ .effect = "sparks", .play = false } },
     \\    .{ .name = "Card", .instance = "Card" },
@@ -53,7 +53,7 @@ const source =
 
 const card =
     \\.{ .name = "Card", .kind = .component,
-    \\  .root = .{ .name = "Card", .size = .{ .w = 10, .h = 10 }, .children = .{ .{ .name = "Face", .size = .{ .w = 10, .h = 10 } } } },
+    \\  .root = .{ .name = "Card", .size = .{ .w = 10, .h = 10 }, .children = .{ .{ .name = "Face", .size = .{ .w = 10, .h = 10 }, .sprite = .{ .tex = "sheet.png" } } } },
     \\  .clips = .{ .pop = .{ .length = 0.2, .tracks = .{ .{ "Face", .scale, .{ .{ .dur = 0.2, .from = 0, .to = 1 } } } } } },
     \\}
 ;
@@ -326,6 +326,91 @@ test "a shake is the same at every seek, loops wrap and report their keys every 
     try testing.expectEqual(@as(usize, 3), lands);
 }
 
+/// Plays every clip of every document of `sources` on one screen and seeks it on another, frame by frame up to its length:
+/// both draw the same commands. Returns how many clips it checked.
+fn expectSeekDrawsAsPlayed(sources: []const [:0]const u8) !usize {
+    const played = try Fixture.init(a, sources);
+    defer played.deinit();
+    const sought = try Fixture.init(a, sources);
+    defer sought.deinit();
+    // A power-of-two step keeps the played clock exact, so both screens evaluate the same times.
+    const dt: f32 = 1.0 / 64.0;
+    var checked: usize = 0;
+    const model = played.project.model;
+    for (model.documents) |d| for (d.clip_names, d.clips(model), 0..) |name, c, id| {
+        // A component's clips play on its instance in the screen, named as the component.
+        const on: ?tree.Id = if (d.kind == .component) played.screen.runtime.find(d.name) orelse continue else null;
+        if (d.kind != .component and !std.mem.eql(u8, d.name, "Hud")) continue;
+        const hp = try played.screen.play(@as(u32, @intCast(id)), .{ .on = on });
+        const hs = try sought.screen.play(@as(u32, @intCast(id)), .{ .on = on });
+        var i: f32 = 1;
+        while (i * dt < c.length) : (i += 1) {
+            _ = played.screen.step(dt);
+            try sought.screen.seek(hs, i * dt, .{});
+            try testing.expectEqual(played.screen.clipTime(hp), sought.screen.clipTime(hs));
+            const want = (try played.screen.collect()).list.commands;
+            const got = (try sought.screen.collect()).list.commands;
+            testing.expectEqualDeep(want, got) catch |err| {
+                std.debug.print("clip '{s}' at {d}\n", .{ name, i * dt });
+                return err;
+            };
+        }
+        _ = played.screen.stop(hp, true);
+        _ = sought.screen.stop(hs, true);
+        while (played.screen.pollClipEvent()) |_| {}
+        while (sought.screen.pollClipEvent()) |_| {}
+        checked += 1;
+    };
+    return checked;
+}
+
+test "seeking any clip to a time draws the same as playing it there, for every clip of the fixtures" {
+    try testing.expectEqual(@as(usize, 6), try expectSeekDrawsAsPlayed(&.{ source, card }));
+    try testing.expectEqual(@as(usize, 8), try expectSeekDrawsAsPlayed(&.{reduced_source}));
+}
+
+test "64 clips play with no allocation per frame once the screen exists" {
+    var text: std.Io.Writer.Allocating = .init(a);
+    defer text.deinit();
+    const w = &text.writer;
+    try w.writeAll(".{ .name = \"Hud\", .kind = .screen, .canvas = .{ 100, 100 }, .root = .{ .name = \"Root\", .children = .{\n");
+    for (0..64) |i| try w.print("  .{{ .name = \"N{d}\", .size = .{{ .w = 8, .h = 8 }}, .sprite = .{{ .tex = \"sheet.png\" }} }},\n", .{i});
+    try w.writeAll("} },\n.clips = .{\n");
+    // Four tracks each, as in `ui-bench --clips`: an eased offset, a scale ring, an alpha tween and a rotation wobble.
+    for (0..64) |i| try w.print(
+        \\  .c{d} = .{{ .length = 1, .loop = true, .tracks = .{{
+        \\    .{{ "N{d}", .offset_y, .{{ .{{ .dur = 0.5, .from = 0, .to = -20, .ease = .out_quad }}, .{{ .at = 0.5, .dur = 0.5, .to = 0, .ease = .in_quad }} }} }},
+        \\    .{{ "N{d}", .scale, .{{ .{{ .dur = 1, .ring = .{{ .amount = 0.2, .hz = 3, .decay = 0.3 }} }} }} }},
+        \\    .{{ "N{d}", .alpha, .{{ .{{ .dur = 1, .from = 100, .to = 255 }} }} }},
+        \\    .{{ "N{d}", .rotation, .{{ .{{ .dur = 1, .wobble = .{{ .amount = 5, .hz = 2 }} }} }} }},
+        \\  }} }},
+        \\
+    , .{ i, i, i, i, i });
+    try w.writeAll("} }\n");
+    try w.writeByte(0);
+    const written = text.written();
+    var counting = std.testing.FailingAllocator.init(a, .{});
+    const f = try Fixture.init(counting.allocator(), &.{written[0 .. written.len - 1 :0]});
+    defer f.deinit();
+    const s = &f.screen;
+    try s.reserveClips(64, 64);
+    var name: [8]u8 = undefined;
+    for (0..64) |i| _ = try s.playNamed(try std.fmt.bufPrint(&name, "c{d}", .{i}), .{ .start_at = @as(f32, @floatFromInt(i)) / 64 });
+    const dt: f32 = 1.0 / 60.0;
+    // One loop of every clip warms the draw list.
+    for (0..60) |_| {
+        _ = s.step(dt);
+        _ = try s.collect();
+    }
+    const before = [2]usize{ counting.allocations, counting.resize_index };
+    for (0..240) |_| {
+        try testing.expectEqual(@as(usize, 64), s.step(dt).clips);
+        _ = try s.collect();
+    }
+    try testing.expectEqual(before, [2]usize{ counting.allocations, counting.resize_index });
+    try testing.expectEqual(@as(u32, 64), s.runtime.clips.live);
+}
+
 test "clips step with no allocation once the screen exists" {
     var counting = std.testing.FailingAllocator.init(a, .{});
     const f = try Fixture.init(counting.allocator(), &.{ source, card });
@@ -495,7 +580,7 @@ test "a skip and a seek report keys without starting their particle bursts" {
 
 const reduced_head =
     \\.{ .name = "Hud", .kind = .screen, .canvas = .{ 100, 100 },
-    \\  .root = .{ .name = "Root", .children = .{ .{ .name = "Box", .size = .{ .w = 40, .h = 40 } } } },
+    \\  .root = .{ .name = "Root", .children = .{ .{ .name = "Box", .size = .{ .w = 40, .h = 40 }, .sprite = .{ .tex = "sheet.png" } } } },
     \\  .states = .{ .pose = .{ .shown = .{ .{ "Box", .x, 5 } }, .hidden = .{ .{ "Box", .x, 0 } } } },
     \\  .transitions = .{ .pose = .{ .states = .{ .shown = .{ .clip = "plain" }, .hidden = .{ .clip = "open" } } } },
     \\  .events = .{ "land", "done" },

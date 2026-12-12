@@ -28,6 +28,14 @@ const sheen: material_layout.Layout = .{ .name = "sheen", .size = 48, .members =
     .{ .name = "time", .kind = .float, .offset = 40 },
 } };
 
+/// The block of the host's sheen example shader (`host/tools/mask-demo.zig`): a band across the node at `phase`.
+const sweep_layout: material_layout.Layout = .{ .name = "sweep", .size = 28, .members = &.{
+    .{ .name = "tint", .kind = .vec4, .offset = 0 },
+    .{ .name = "phase", .kind = .float, .offset = 16 },
+    .{ .name = "width", .kind = .float, .offset = 20 },
+    .{ .name = "slant", .kind = .float, .offset = 24 },
+} };
+
 const Baked = struct {
     arena: std.heap.ArenaAllocator,
     diag: zon.Diagnostics,
@@ -62,7 +70,7 @@ fn bakeSources(sources: []const [:0]const u8) !Baked {
             else => return err,
         } };
     }
-    out.model = bake.buildWithMaterials(gpa, &out.diag, io, tmp.dir, inputs, palette, .{}, null, &.{sheen}) catch |err| switch (err) {
+    out.model = bake.buildWithMaterials(gpa, &out.diag, io, tmp.dir, inputs, palette, .{}, null, &.{ sheen, sweep_layout }) catch |err| switch (err) {
         error.BakeFailed => null,
         else => return err,
     };
@@ -437,6 +445,39 @@ test "a clip plays a material track: it restores on stop, a second clip on the s
     try testing.expectEqual(@as(f32, 9), widthNow(&t, node, width));
     _ = clip.stop(&t, third, true);
     try testing.expectEqual(@as(f32, 9), widthNow(&t, node, width));
+}
+
+test "a rarity sheen is one material with a phase and one looping clip, with no code per frame" {
+    var b = try bakeSource(
+        \\.{ .name = "Hud", .kind = .screen, .canvas = .{ 100, 100 },
+        \\  .root = .{ .name = "Root", .children = .{
+        \\    .{ .name = "Frame", .size = .{ .w = 40, .h = 40 }, .nine = .{ .tex = "sheet.png", .border = 4 }, .material = "rare" },
+        \\  } },
+        \\  .materials = .{ .rare = .{ .shader = "sweep", .params = .{ .tint = "gold", .width = 0.12, .slant = 0.3 } } },
+        \\  .clips = .{ .shine = .{ .length = 1.25, .loop = true, .tracks = .{
+        \\    .{ "Frame", .@"material.phase", .{.{ .dur = 1, .from = 0, .to = 1, .ease = .linear }} },
+        \\  } } },
+        \\}
+    );
+    defer b.deinit();
+    for (b.diag.messages.items) |m| std.debug.print("{s}\n", .{m});
+    var t = try tree.Tree.init(testing.allocator, b.model.?, "Hud", null);
+    defer t.deinit();
+    var cache = emit.Cache.init(testing.allocator);
+    defer cache.deinit();
+    const view: tree.Tree.View = .{ .reference = .{ 100, 100 }, .pixels = .{ 100, 100 } };
+    // The game plays the clip once. Every frame after is the screen's step and draw: the band crosses the frame in a
+    // second, stays off its far edge for a quarter, and starts again.
+    _ = try clip.play(&t, clipNamed(&t, "shine"), .{});
+    for ([_]f32{ 0.375, 0.75, 1, 0.25, 0.625, 1, 0.125 }) |phase| {
+        clip.step(&t, 0.375);
+        _ = try layout.ensure(&t, view);
+        const list = (try cache.getPaint(&t, false)).list;
+        try testing.expectEqual(@as(usize, 1), list.material_table.len);
+        try testing.expectEqual(@as(u16, 1), list.commands[0].nine_slice.material);
+        try testing.expectApproxEqAbs(phase, @as(f32, @bitCast(list.material_table[0].block[4])), 1e-5);
+    }
+    try testing.expectEqual(@as(u32, 1), t.clips.live);
 }
 
 test "a bound motion drives one material parameter: per parameter, the writer started last wins" {
