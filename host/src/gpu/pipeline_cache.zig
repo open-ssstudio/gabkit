@@ -167,8 +167,11 @@ pub const warm_frames: u32 = 120;
 /// When to save: a pure function of the SDL patch's pipeline counter, frame by frame. Fires once for each warm period that
 /// followed new pipelines, and not again until the counter moves and settles again.
 pub const Warmth = struct {
+    /// The pipeline counter at the last call.
     seen: u32 = 0,
+    /// Frames since the counter last moved.
     idle: u32 = 0,
+    /// The counter when the last save was asked for.
     requested: u32 = 0,
 
     /// One call per frame with the current counter. True means "save now": the counter has not moved for `warm_frames` frames

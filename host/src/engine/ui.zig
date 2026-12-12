@@ -57,6 +57,7 @@ pub const State = struct {
     trim_on_low_memory: bool = true,
     /// The layers `draw` reserved in `Frame.screens` for this frame, from index `first`; `paint` fills them.
     first: usize = 0,
+    /// How many layers `draw` reserved from `first`.
     reserved: usize = 0,
 
     fn gpa(s: *State) std.mem.Allocator {

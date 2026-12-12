@@ -19,7 +19,9 @@ const mark_mod = @import("mark.zig");
 const touch_input = @import("touch.zig");
 /// The touch gesture that shows and hides the dev tools (`Options.touch_open`).
 pub const TouchGesture = touch_input.Gesture;
+/// The time the touch gesture counts its hold in: whole ticks and the ticks in one second.
 pub const TouchClock = touch_input.Clock;
+/// A finger as SDL names it, for `Dev.touchContact`.
 pub const TouchId = touch_input.Id;
 /// The bookmark list: named states saved and opened from the dev tools (docs/devtools.md "Bookmarks").
 pub const bookmarks = @import("bookmarks.zig");
@@ -1109,7 +1111,8 @@ pub const Dev = if (enabled) struct {
         return at.tick;
     }
 
-    /// `bm-20261210-140322`, with `-2`, `-3` when that name is taken.
+    /// Writes a free bookmark name into `buf` and returns it: `bm-` and the UTC date and time, like `bm-20261210-140322`, with
+    /// `-2`, `-3` and so on added when that name is taken. `error.DevtoolsNotAttached` before `attach`.
     pub fn bookmarkAutoName(dev: *Dev, buf: []u8) ![]const u8 {
         const agent = dev.agent orelse return error.DevtoolsNotAttached;
         const now = try utcNow();
@@ -1382,6 +1385,7 @@ pub const Disabled = struct {
     pub inline fn submit(_: *@This(), _: []const u8) !void {}
     pub inline fn save(_: *Dev) !void {}
     pub inline fn exportDiff(_: *const @This(), _: []const u8) !void {}
+    /// What a mark saved. Without the dev tools nothing is saved: an empty folder and no state.
     pub const Mark = struct { dir: []const u8, state: bool };
     pub inline fn mark(_: *@This(), _: []const u8) !Mark {
         return .{ .dir = "", .state = false };

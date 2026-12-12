@@ -12,7 +12,9 @@ pub const image_suffix = ".gkimg";
 pub const sidecar_suffix = ".bookmark.json";
 /// The most bookmarks the list holds; the newest ones win, and `State.more` counts the rest.
 pub const max_entries = 64;
+/// The longest bookmark name, in bytes.
 pub const name_bytes = 96;
+/// The longest path of a listed file, in bytes. A longer one is skipped.
 pub const path_bytes = 512;
 /// How much of a file is read to tell whether it belongs to this build: its header and layout signature.
 pub const prefix_bytes = 256 * 1024;
@@ -52,25 +54,34 @@ pub const Compat = enum {
 
 /// Judges the first bytes of an image; the engine answers, since only it knows the World type.
 pub const Inspector = struct {
+    /// Passed to `run` as its first argument.
     userdata: *anyopaque,
+    /// Reads `prefix`, the first `prefix_bytes` of a file or less, and says whether this build can open it.
     run: *const fn (userdata: *anyopaque, prefix: []const u8) Compat,
 };
 
+/// Where a listed state comes from: a named bookmark under `world/`, or the `state.gkimg` of a play-test mark.
 pub const Kind = enum { bookmark, mark };
 
+/// One state in the list: its name, its file and what is known about it without opening it.
 pub const Entry = struct {
+    /// A bookmark or a play-test mark.
     kind: Kind,
+    /// The name, read through `name`.
     name_buf: [name_bytes]u8 = undefined,
     name_len: u8 = 0,
+    /// The path of the repro file, read through `file`.
     file_buf: [path_bytes]u8 = undefined,
     file_len: u16 = 0,
     /// The tick the state was saved at, when its sidecar or mark.json says.
     tick: ?u64 = null,
     /// Where in the history's log it was saved. A file without one opens at the head.
     offset: ?u64 = null,
+    /// Whether the running game can open it, judged by the `Inspector` from the start of the file.
     compat: Compat = .unknown,
     /// File times, newest first in the list.
     mtime: i96 = 0,
+    /// The file's size in bytes.
     size: u64 = 0,
 
     fn setMoment(e: *Entry, m: Moment) void {
@@ -78,6 +89,7 @@ pub const Entry = struct {
         e.offset = m.offset;
     }
 
+    /// The bookmark's name, or the folder name of a play-test mark.
     pub fn name(e: *const Entry) []const u8 {
         return e.name_buf[0..e.name_len];
     }
@@ -108,6 +120,8 @@ pub const Saved = struct { tick: u64, offset: u64 };
 /// finish (a tick hook failed, say), why. The World is then the file's up to where the replay stopped.
 pub const Opened = struct { tick: u64, warning: ?[]const u8 = null };
 
+/// Writes the sidecar JSON of a bookmark (`sidecar_suffix`) into `buf` and returns it. `error.NoSpaceLeft` when `buf` is too
+/// small.
 pub fn writeSidecar(buf: []u8, tick: u64, offset: u64) ![]const u8 {
     return std.fmt.bufPrint(buf, "{{\"tick\":{d},\"offset\":{d}}}\n", .{ tick, offset });
 }
@@ -121,8 +135,11 @@ pub fn parseMoment(bytes: []const u8) Moment {
 
 /// The list and what the window around it remembers. Everything is allocated once, by `create`.
 pub const State = struct {
+    /// The allocator `create` used, for `destroy`.
     gpa: std.mem.Allocator,
+    /// The listed states, newest first. Read them through `list`.
     entries: [max_entries]Entry = undefined,
+    /// How many of `entries` are in use.
     len: usize = 0,
     /// Files found past `max_entries`.
     more: usize = 0,
@@ -132,9 +149,12 @@ pub const State = struct {
     delete_on_click: bool = false,
     /// The last result, shown under the buttons.
     status_buf: [160]u8 = undefined,
+    /// The length of the text in `status_buf`.
     status_len: u8 = 0,
+    /// A buffer of `prefix_bytes` for reading the start of each file.
     prefix: []u8,
 
+    /// Allocates the list and its read buffer. This is the only allocation the list makes.
     pub fn create(gpa: std.mem.Allocator) !*State {
         const s = try gpa.create(State);
         errdefer gpa.destroy(s);
@@ -142,19 +162,23 @@ pub const State = struct {
         return s;
     }
 
+    /// Frees what `create` allocated.
     pub fn destroy(s: *State) void {
         s.gpa.free(s.prefix);
         s.gpa.destroy(s);
     }
 
+    /// The listed states, newest first.
     pub fn list(s: *const State) []const Entry {
         return s.entries[0..s.len];
     }
 
+    /// The last result message, shown under the window's buttons. Empty at first.
     pub fn status(s: *const State) []const u8 {
         return s.status_buf[0..s.status_len];
     }
 
+    /// Sets the result message. A message longer than its 160-byte buffer is cut.
     pub fn setStatus(s: *State, comptime fmt: []const u8, args: anytype) void {
         var w: std.Io.Writer = .fixed(&s.status_buf);
         w.print(fmt, args) catch {};

@@ -11,9 +11,12 @@ const Material = materials.Material;
 const MaterialId = materials.MaterialId;
 const Texture = materials.Texture;
 
+/// The drawer's materials for one screen project. Make it with `init` once the drawer has its shaders, call `fill` with each
+/// frame's paint and free it with `deinit`.
 pub const UiMaterials = struct {
     /// The drawer's shaders; `fill` resolves the presets again when its `generation` moved (a shader registered or reloaded).
     registry: *const materials.Registry,
+    /// The registry's `generation` when the presets were last resolved.
     generation: u32 = 0,
     /// The screen project's presets (`Model.materials`).
     presets: []const uib.Material,
@@ -22,6 +25,7 @@ pub const UiMaterials = struct {
     /// The last frame's materials; grows only when a frame has more material sprites than any before it.
     out: std.ArrayList(Material) = .empty,
 
+    /// What `init` can fail with.
     pub const Error = error{
         /// A screen names a shader the drawer has not registered (or the built-ins without `enableMaterials`).
         MissingMaterialShader,
@@ -72,6 +76,7 @@ pub const UiMaterials = struct {
         }
     }
 
+    /// Frees the shader table and the last frame's materials. `gpa` is the allocator of `init` and `fill`.
     pub fn deinit(u: *UiMaterials, gpa: std.mem.Allocator) void {
         gpa.free(u.shaders);
         u.out.deinit(gpa);

@@ -19,6 +19,7 @@ const Writer = std.Io.Writer;
 pub const max_banks = 4;
 /// The dev tools window of the banks.
 pub const window_name = "motions";
+/// The title of that window.
 pub const window_title = "Motions";
 /// The query of `gk-ctl get motions`.
 pub const query_name = "motions";
@@ -30,12 +31,19 @@ const path_bytes = 128;
 /// motion, or one bank's header and the closing brackets, takes less, even with every string escaped.
 const json_headroom = 2048;
 
+/// A bank the dev tools list, with the name it is shown under.
 pub const Bank = struct { name: []const u8, bank: *const Motions };
 
+/// The banks a game added with `Dev.addMotions`, in the order it added them.
 pub const Banks = struct {
+    /// The banks, read through `slice`.
     items: [max_banks]Bank = undefined,
+    /// How many of `items` are in use.
     len: u8 = 0,
 
+    /// Adds a bank under `name`. Both must stay at their addresses while they are listed. Fails with
+    /// `error.MotionBankNameTooLong` past `max_name_bytes`, `error.DuplicateMotionBank` for a bank or a name already added, and
+    /// `error.TooManyMotionBanks` past `max_banks`.
     pub fn add(b: *Banks, name: []const u8, bank: *const Motions) error{ TooManyMotionBanks, DuplicateMotionBank, MotionBankNameTooLong }!void {
         if (name.len > max_name_bytes) return error.MotionBankNameTooLong;
         for (b.slice()) |e| if (e.bank == bank or std.mem.eql(u8, e.name, name)) return error.DuplicateMotionBank;
@@ -44,6 +52,7 @@ pub const Banks = struct {
         b.len += 1;
     }
 
+    /// The banks added so far.
     pub fn slice(b: *const Banks) []const Bank {
         return b.items[0..b.len];
     }

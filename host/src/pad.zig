@@ -75,7 +75,9 @@ comptime {
     std.debug.assert(@intFromEnum(Axis.left_x) == sdl.SDL_GAMEPAD_AXIS_LEFTX and @intFromEnum(Axis.right_trigger) == sdl.SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
 }
 
+/// Which of the two sticks an `Event.stick` or `Pads.stick` is about.
 pub const Stick = enum { left, right };
+/// Which of the two analogue triggers an `Event.trigger` or `Pads.trigger` is about.
 pub const Trigger = enum { left, right };
 
 /// What `Pads.feed` reports. `pad` is the slot, 0 to `max_pads - 1`.
@@ -85,6 +87,7 @@ pub const Event = union(enum) {
     connected: u8,
     /// A pad went away. Every button it held is up and its sticks and triggers are 0 from now on.
     disconnected: u8,
+    /// A button went down (`down` is true) or came back up. A button that is already in that state sends nothing.
     button: struct { pad: u8, button: Button, down: bool },
     /// A stick moved. `x` and `y` are -1 to 1 after the dead zone, with the length limited to 1; `y` grows downward, like the
     /// screen. Sent only when the value changed, so a stick resting inside its dead zone sends nothing.
@@ -93,10 +96,12 @@ pub const Event = union(enum) {
     trigger: struct { pad: u8, trigger: Trigger, value: f32 },
 };
 
+/// How `Pads` reads the sticks and triggers.
 pub const Config = struct {
     /// Radial dead zone of the sticks, as a fraction of full travel. The values past it are scaled to start at 0, so a stick
     /// leaves the dead zone smoothly. 0.25 is about SDL's and XInput's own advice (7849 to 8689 of 32767).
     stick_dead_zone: f32 = 0.25,
+    /// Dead zone of the triggers, as a fraction of full travel. Past it the value is scaled to start at 0.
     trigger_dead_zone: f32 = 0.1,
     /// `feed` opens each pad it sees. Off for a game that opens its pads itself (it still gets the events through `feed`), and
     /// for tests.
@@ -105,7 +110,9 @@ pub const Config = struct {
 
 /// The state of every pad, fed from the game's `Event.sdl`.
 pub const Pads = struct {
+    /// The settings given to `init`.
     cfg: Config = .{},
+    /// One entry per pad slot. Read it through `connected`, `isDown`, `stick` and `trigger`.
     slots: [max_pads]Slot = @splat(.{}),
     /// A pad came while every slot was taken, or may have: `poll` looks for it after a pad goes.
     rescan: bool = false,
@@ -125,6 +132,8 @@ pub const Pads = struct {
         trigger: [2]f32 = @splat(0),
     };
 
+    /// Pads with no pad plugged in yet. The pads already plugged in at start arrive as `SDL_EVENT_GAMEPAD_ADDED` events through
+    /// `feed`, like any later one.
     pub fn init(cfg: Config) Pads {
         return .{ .cfg = cfg };
     }
@@ -261,6 +270,7 @@ pub const Pads = struct {
         return n;
     }
 
+    /// Whether a pad is plugged in at this slot. False for a slot past `max_pads`.
     pub fn connected(p: *const Pads, pad: u8) bool {
         return pad < max_pads and p.slots[pad].connected;
     }
@@ -271,6 +281,7 @@ pub const Pads = struct {
         return p.slots[pad].name[0..p.slots[pad].name_len];
     }
 
+    /// Whether the button is held on the pad at this slot. False for a pad that is not plugged in.
     pub fn isDown(p: *const Pads, pad: u8, button: Button) bool {
         return pad < max_pads and p.slots[pad].buttons & (@as(u16, 1) << @intCast(@intFromEnum(button))) != 0;
     }
@@ -280,6 +291,7 @@ pub const Pads = struct {
         return if (pad < max_pads) p.slots[pad].stick[@intFromEnum(which)] else .{ 0, 0 };
     }
 
+    /// The trigger after the dead zone, 0 to 1 as in `Event.trigger`. 0 for a pad that is not plugged in.
     pub fn trigger(p: *const Pads, pad: u8, which: Trigger) f32 {
         return if (pad < max_pads) p.slots[pad].trigger[@intFromEnum(which)] else 0;
     }
@@ -311,7 +323,9 @@ pub const Nav = input.Nav;
 /// One press or release of a `Nav` action. Directions repeat while held; `activate` has a release (`Controls.navUp`), the
 /// others have none.
 pub const Step = struct {
+    /// The action: a direction, `activate` or `back`.
     nav: Nav,
+    /// True for a press (or a repeat of a held direction), false for the release of `activate`.
     down: bool = true,
     /// The step came from the keyboard (arrow keys, Enter, Space, Escape): a focused text input keeps those.
     from_key: bool = false,
@@ -324,16 +338,19 @@ pub const Step = struct {
     }
 };
 
+/// How `Navigator` reads the left stick, how a held direction repeats and which button confirms.
 pub const NavConfig = struct {
     /// How far the left stick must be pushed (after the dead zone) to count as a direction, and how far back it must come to
     /// stop: the gap keeps a stick on the edge from flickering.
     stick_press: f32 = 0.6,
+    /// How far back the stick must come before its direction is released. Smaller than `stick_press`.
     stick_release: f32 = 0.35,
     /// A held stick direction stays while its axis is at least this fraction of the other axis, so a diagonal does not
     /// flip between two directions. Changing direction takes `stick_press` again.
     stick_keep: f32 = 0.7,
     /// Seconds a held direction waits before it repeats, and between repeats.
     repeat_delay: f32 = 0.4,
+    /// Seconds between two repeats once a held direction has started repeating.
     repeat_interval: f32 = 0.1,
     /// East confirms and south goes back, the Nintendo layout. Off, south confirms (Xbox, PlayStation outside Japan, Steam Deck).
     swap_confirm: bool = false,
@@ -346,14 +363,18 @@ pub const Navigator = struct {
     cfg: NavConfig = .{},
     /// Held directions per pad slot and source, one bit per `Nav` direction (up, down, left, right).
     pad_dirs: [max_pads]u4 = @splat(0),
+    /// Held directions of each pad's left stick, as in `pad_dirs`.
     stick_dirs: [max_pads]u4 = @splat(0),
+    /// Held arrow keys, as in `pad_dirs`.
     key_dirs: u4 = 0,
     /// Who holds `activate`: bit `slot` for a pad's confirm button, bit `max_pads` for the keyboard. The release goes out
     /// when the last one lets go.
     activate_held: u8 = 0,
     /// The direction that repeats: the latest pressed that is still held, and whether a key holds it.
     active: ?Nav = null,
+    /// The repeating direction is held by a key, so its steps are marked `from_key`.
     active_key: bool = false,
+    /// Seconds until the next repeat of `active`.
     wait: f32 = 0,
     /// Navigator time in nanoseconds: the sum of the `dt` given to `update`, so it follows the game's own frame or tick time
     /// (fixed under a replay) and never the wall clock. Tests set it directly.
@@ -361,6 +382,7 @@ pub const Navigator = struct {
     /// When the last back came (`now_ns`) and from which source: a back from the other source within `back_window_ns` is
     /// the same press, and it is used up once it has dropped one.
     back_at: ?u64 = null,
+    /// The last back came from a pad's cancel button, not from `systemBack`.
     back_from_pad: bool = false,
 
     const back_window_ns: u64 = 150_000_000;
@@ -376,6 +398,7 @@ pub const Navigator = struct {
         return true;
     }
 
+    /// A navigator with nothing held.
     pub fn init(cfg: NavConfig) Navigator {
         return .{ .cfg = cfg };
     }

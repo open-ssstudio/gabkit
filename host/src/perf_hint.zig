@@ -20,6 +20,7 @@ pub const State = enum(u8) {
     failed,
     /// Enabled, with no session right now: in the background, or no frame target (an uncapped GPU measurement).
     idle,
+    /// A session is open and each frame reports its CPU work to it.
     active,
 };
 
