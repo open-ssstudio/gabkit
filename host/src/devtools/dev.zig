@@ -1394,13 +1394,20 @@ pub const Disabled = struct {
         return 0;
     }
     pub inline fn bookmarkJump(_: *@This(), _: []const u8) !bookmarks.Opened {
-        return 0;
+        return .{ .tick = 0 };
     }
     pub inline fn bookmarkDelete(_: *@This(), _: []const u8) !void {}
     pub inline fn frame(_: *@This(), _: *const host.app.Context) ?host.gpu.Layer {
         return null;
     }
 };
+
+test "devtools disabled stub: every bookmark call compiles and does nothing" {
+    var d: Disabled = .{};
+    try std.testing.expectEqual(@as(u64, 0), try d.bookmarkSave("a"));
+    try std.testing.expectEqual(@as(u64, 0), (try d.bookmarkJump("a")).tick);
+    try d.bookmarkDelete("a");
+}
 
 test "devtools app quality callback fires on a real change only and the tier stays in the dropdown's range" {
     if (!enabled) return error.SkipZigTest;
