@@ -447,13 +447,19 @@ pub fn planKey(m: *const Model, node: []const u8, target: []const u8, t: f32, va
             w.shape.tween.to = value;
             return .{ .track = row.track, .replace = .{ .block = block, .with = w } };
         }
-        if (t > bar.start and t < bar.end()) if (cutAt(m, i, b, t)) |halves| {
-            var first = halves[0];
-            first.shape.tween.to = value;
-            var second = halves[1];
-            second.shape.tween.from = null;
-            return .{ .track = row.track, .replace = .{ .block = block, .with = first }, .insert = second };
-        };
+        if (t > bar.start and t < bar.end()) {
+            if (cutAt(m, i, b, t)) |halves| {
+                var first = halves[0];
+                first.shape.tween.to = value;
+                var second = halves[1];
+                second.shape.tween.from = null;
+                return .{ .track = row.track, .replace = .{ .block = block, .with = first }, .insert = second };
+            }
+            // Too near an edge to cut: key that edge, as a new tween here would overlap this one.
+            var w = b;
+            if (t - bar.start < bar.end() - t) w.shape.tween.from = value else w.shape.tween.to = value;
+            return .{ .track = row.track, .replace = .{ .block = block, .with = w } };
+        }
         if (bar.end() <= t + eps) prev_end = @max(prev_end, bar.end());
     }
     return .{ .track = row.track, .insert = newKey(prev_end, t, value) };
@@ -472,18 +478,28 @@ fn planFlag(m: *const Model, node: []const u8, target: []const u8, t: f32, value
         const b = m.srcs.items[i].block orelse continue;
         if (b.shape != .tween) continue;
         const block = m.srcs.items[i].item.block.block;
-        if (@abs(bar.start - t) < eps) {
+        const inside = bar.kind == .tween and t > bar.start and t < bar.end();
+        if (inside) if (cutAt(m, i, b, t)) |halves| {
+            var at = step;
+            at.at = halves[1].at;
+            return .{ .track = row.track, .replace = .{ .block = block, .with = halves[0] }, .insert = at };
+        };
+        // Inside but too near an edge to cut: the key goes on that edge, as a step here would overlap the tween.
+        if (@abs(bar.start - t) < eps or (inside and t - bar.start < bar.end() - t)) {
             var w = b;
             w.dur = null;
             w.shape.tween.from = null;
             w.shape.tween.to = value;
             return .{ .track = row.track, .replace = .{ .block = block, .with = w } };
         }
-        if (bar.kind == .tween and t > bar.start and t < bar.end()) if (cutAt(m, i, b, t)) |halves| {
+        if (inside) {
+            // The step starts where the tween ends, nudged up when the float sums of the two disagree.
             var at = step;
-            at.at = halves[1].at;
-            return .{ .track = row.track, .replace = .{ .block = block, .with = halves[0] }, .insert = at };
-        };
+            at.at = .{ .mark = b.at.mark, .offset = round(b.at.offset + b.dur.?) };
+            if (m.srcs.items[i].mark_t + at.at.offset < bar.end()) at.at.offset = b.at.offset + b.dur.?;
+            while (m.srcs.items[i].mark_t + at.at.offset < bar.end()) at.at.offset = std.math.nextAfter(f32, at.at.offset, std.math.inf(f32));
+            return .{ .track = row.track, .insert = at };
+        }
     }
     return .{ .track = row.track, .insert = step };
 }
@@ -619,6 +635,13 @@ pub fn selfCheck(gpa: Allocator) !void {
     try std.testing.expectEqual(@as(f32, 0.3), inside.insert.?.dur.?);
     const at_end = planKey(&m, "Box", "offset_y", 0.5, .{ .number = 5 });
     try std.testing.expect(at_end.insert == null and at_end.replace.?.with.shape.tween.to.number == 5);
+    // Within half the shortest block of an edge, a key sets that edge: a cut there would leave too short a half.
+    const near_end = planKey(&m, "Box", "offset_y", 0.497, .{ .number = 5 });
+    try std.testing.expect(near_end.insert == null and near_end.replace.?.block == 0 and near_end.replace.?.with.dur.? == 0.5);
+    try std.testing.expect(near_end.replace.?.with.shape.tween.to.number == 5 and near_end.replace.?.with.shape.tween.from.?.number == -40);
+    const near_start = planKey(&m, "Box", "offset_y", 0.753, .{ .number = 5 });
+    try std.testing.expect(near_start.insert == null and near_start.replace.?.block == 1 and near_start.replace.?.with.shape.tween.from.?.number == 5);
+    try std.testing.expect(near_start.replace.?.with.shape.tween.to.number == 10);
     const after = planKey(&m, "Box", "offset_y", 1.5, .{ .number = 5 });
     try std.testing.expectEqual(@as(f32, 1.25), after.insert.?.at.offset);
     try std.testing.expectEqual(@as(f32, 0.25), after.insert.?.dur.?);
@@ -649,6 +672,10 @@ pub fn selfCheck(gpa: Allocator) !void {
     const in_tween = planKey(&m, "Box", "visible", 1.25, .{ .boolean = false });
     try std.testing.expect(in_tween.replace.?.block == 1 and in_tween.replace.?.with.dur.? == 0.25);
     try std.testing.expect(in_tween.insert.?.dur == null and in_tween.insert.?.at.offset == 1.25 and !in_tween.insert.?.shape.tween.to.boolean);
+    const flag_near_start = planKey(&m, "Box", "visible", 1.003, .{ .boolean = false });
+    try std.testing.expect(flag_near_start.insert == null and flag_near_start.replace.?.block == 1 and flag_near_start.replace.?.with.dur == null);
+    const flag_near_end = planKey(&m, "Box", "visible", 1.497, .{ .boolean = false });
+    try std.testing.expect(flag_near_end.replace == null and flag_near_end.insert.?.dur == null and flag_near_end.insert.?.at.offset == 1.5);
     const between = planKey(&m, "Box", "visible", 0.75, .{ .boolean = false });
     try std.testing.expect(between.replace == null and between.insert.?.dur == null and between.insert.?.at.offset == 0.75);
     const new_flag = planKey(&m, "", "visible", 0.3, .{ .boolean = false });
