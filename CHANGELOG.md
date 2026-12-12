@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.3.0-rc.1 (2026-12-12)
 
-0.3.0 release candidate: the emulator and phone checks (stages 5 and 6) are deferred (owner decision GKIT-D292). What breaks, and what a game changes, is in [migrations/0.3.0.md](docs/migrations/0.3.0.md).
+Release candidate for 0.3.0: the emulator and phone checks (stages 5 and 6) are deferred (owner decision GKIT-D292). What breaks, and what a game changes, is in [migrations/0.3.0.md](docs/migrations/0.3.0.md).
 
 ### Added
 
