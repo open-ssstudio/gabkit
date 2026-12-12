@@ -135,6 +135,7 @@ pub const Scramble = struct {
     jitter: f32 = 2,
     /// How often the scrambled characters change, in steps per second.
     rate: f32 = 24,
+    /// Picks which characters show while scrambled and how late each settles. The same seed gives the same frames.
     seed: u16 = 0,
 
     /// Seconds after the text appeared when the character `rel` characters into the span settles, with the parameters
@@ -155,6 +156,8 @@ pub const Scramble = struct {
         return true;
     }
 
+    /// Draws the run's unsettled characters as other glyphs of the run. Returns true while some character has not
+    /// settled yet, false once the text is final (or when it shows the final text at once, as described above).
     pub fn apply(s: *Scramble, ctx: RunCtx, glyphs: []GlyphXform) bool {
         if (ctx.reduced_motion or glyphs.len < 2 or !shuffleable(glyphs)) return false;
         const t = age(ctx);
@@ -181,6 +184,7 @@ pub const Scramble = struct {
         return true;
     }
 
+    /// The effect for a registry under the name `scramble`. `s` must outlive the registry.
     pub fn textFx(s: *Scramble) fx.TextFx {
         return fx.TextFx.of(Scramble, s, "scramble");
     }
@@ -232,6 +236,7 @@ pub const Set = struct {
     rainbow: Rainbow = .{},
     scramble: Scramble = .{},
 
+    /// The names the five effects register under, in `bind`'s order.
     pub const names = [_][]const u8{ "wave", "shake", "typewriter", "rainbow", "scramble" };
 
     /// Entries for the built-ins the catalog declares under their own names (`wave`, `shake`, `typewriter`,

@@ -266,7 +266,10 @@ pub const Screen = struct {
     // ---- clips (docs/ui-stack.md, "Playing clips") -------------------------------------------------------------
 
     /// Plays a clip of the screen's document: `which` is the generated bindings' `Clip` (or its id). It returns at once
-    /// with the pose of its start written; `step` advances it. See `clip.play` for the rules on other writers.
+    /// with the pose of its start written, and `step` advances it. `options.on` plays a component instance's or item's clip
+    /// instead. Fails with `error.UnknownClip`, `error.UnknownNode` (`on` is not an instance or item root),
+    /// `error.InvalidArgument` (a speed or start time that is not finite) or `error.CapacityExceeded` (`reserveClips`).
+    /// See `clip.play` for how it takes values over from other writers and for reduced motion.
     pub fn play(s: *Screen, which: anytype, options: clip.Options) clip.Error!clip.Handle {
         const id: u32 = switch (@typeInfo(@TypeOf(which))) {
             .@"enum" => @intFromEnum(which),
@@ -283,7 +286,7 @@ pub const Screen = struct {
         return clip.rootDocument(&s.runtime, s.runtime.slot(root) orelse return null);
     }
 
-    /// Plays a clip by name, for tools that have no bindings (an editor, a shot tool).
+    /// Plays a clip by name, for tools that have no bindings (an editor, a shot tool). Errors are those of `play`.
     pub fn playNamed(s: *Screen, name: []const u8, options: clip.Options) clip.Error!clip.Handle {
         const doc = s.clipDocument(options.on) orelse return error.UnknownNode;
         for (s.runtime.model.documents[doc].clip_names, 0..) |n, i| {
@@ -311,7 +314,7 @@ pub const Screen = struct {
         return null;
     }
 
-    /// Stops advancing the clip; it stays where it is.
+    /// Stops advancing the clip, which keeps its pose until `unpause`. A held clip stays held.
     pub fn pause(s: *Screen, h: clip.Handle) clip.Error!void {
         try clip.pause(&s.runtime, h);
     }
@@ -326,7 +329,8 @@ pub const Screen = struct {
         try clip.seek(&s.runtime, h, seconds, options);
     }
 
-    /// Clip seconds per second; negative plays backwards.
+    /// Sets how many clip seconds pass per second of `step`. A negative speed plays backwards, and a held clip turned back
+    /// toward its other end plays again. `error.InvalidArgument` for a speed that is not finite.
     pub fn setSpeed(s: *Screen, h: clip.Handle, speed: f32) clip.Error!void {
         try clip.setSpeed(&s.runtime, h, speed);
     }
@@ -352,6 +356,7 @@ pub const Screen = struct {
         return clip.timeOf(&s.runtime, h);
     }
 
+    /// Whether the clip is playing, paused or held at its end, or null for a stale handle (a stopped clip).
     pub fn clipStatus(s: *const Screen, h: clip.Handle) ?clip.Status {
         return clip.statusOf(&s.runtime, h);
     }
@@ -628,9 +633,10 @@ pub const NodeHandle = struct {
         try n.screen.runtime.setTextArgs(n.id, args);
     }
 
-    /// `setTextArgs` for a plural key. `form` is what the generated `text_args` accessor returns (a `loc.Category`);
-    /// pass `@intFromEnum(form)`. The text shows that form's template. The form does not follow a language change: after `bridge.switchTo`
-    /// call the generated `text_args` and this again, since the category came from the old language's rules.
+    /// `setTextArgs` for a plural key. `form` is what the generated `text_args` accessor returns (a `loc.Category`):
+    /// pass `@intFromEnum(form)`, and the text shows that form's template. The form does not follow a language change.
+    /// After `bridge.switchTo`, call the generated `text_args` and this again, since the category came from the old
+    /// language's rules.
     pub fn setTextArgsForm(n: NodeHandle, args: ?*const rich.Arguments, form: u8) tree.Error!void {
         try n.screen.runtime.setTextArgsForm(n.id, args, form);
     }

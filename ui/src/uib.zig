@@ -61,9 +61,12 @@ pub const no_index: u32 = std.math.maxInt(u32);
 
 /// A run of records in one of the model's flat arrays.
 pub const Range = struct {
+    /// Index of the first record.
     start: u32 = 0,
+    /// Number of records.
     len: u32 = 0,
 
+    /// The records of `items` the range covers.
     pub fn of(r: Range, comptime T: type, items: []const T) []const T {
         return items[r.start..][0..r.len];
     }
@@ -77,6 +80,7 @@ pub const Range = struct {
 pub const Clip = struct {
     /// Seconds.
     length: f32,
+    /// Plays again from the start when it ends.
     loop: bool,
     /// Index in `Model.clips` of the clip that starts when this one ends, or `no_index`. Always a clip of the same document.
     then: u32,
@@ -93,6 +97,7 @@ pub const Clip = struct {
 /// What a track animates.
 pub const ClipTarget = schema.ClipTarget;
 
+/// The blocks that animate one target of one node.
 pub const Track = struct {
     /// The node's index in an instance of the document (the index the generated bindings use), 0 being its root.
     node: u32,
@@ -104,6 +109,7 @@ pub const Track = struct {
     blocks: Range,
 };
 
+/// What a block does: a tween sets the value, and a ring, shake or wobble adds an oscillation on top.
 pub const BlockKind = enum { tween, ring, shake, wobble };
 
 /// One block of a track. Values use the target's lanes: one for a number, two for a pair, four for a colour (RGBA from 0
@@ -134,6 +140,7 @@ pub const Block = struct {
     fade: schema.ClipWobble.Fade,
 };
 
+/// A baked key: a moment that reports an event and can raise particles, a sound or a haptic.
 pub const ClipKey = struct {
     /// Seconds from the clip's start.
     time: f32,
@@ -141,17 +148,21 @@ pub const ClipKey = struct {
     event: u32,
     /// The particle node to burst (an index like `Track.node`), or `no_index`.
     burst: u32,
-    /// Sound and haptic ids raised as a clip cue when the key is played; zero for none.
+    /// The sound id raised as a clip cue when the key is played, zero for none.
     sound: u32 = 0,
+    /// The haptic id raised with it, zero for none.
     haptic: u32 = 0,
 };
 
+/// The point a node's scale, squash and rotation turn about during a clip.
 pub const Pivot = struct {
+    /// The node's index, like `Track.node`.
     node: u32,
     /// 0 to 1 from the left and top of the node.
     pivot: [2]f32,
 };
 
+/// A custom easing curve a tween block uses (`Block.curve`).
 pub const Curve = struct {
     /// In `Model.curve_keys`; a valid `gk_motion.Curve`.
     keys: Range,
@@ -200,8 +211,11 @@ pub fn materialParam(offset: u16, lanes: u8) u32 {
     return @as(u32, offset) | @as(u32, lanes) << 16;
 }
 
+/// A material parameter of a `.material` track, unpacked from `Track.param`.
 pub const MaterialParam = struct {
+    /// Byte offset in the 64-byte block, a multiple of 4.
     offset: u16,
+    /// Floats the parameter has: 1 to 4.
     lanes: u8,
 
     /// The parameter of a `.material` track's `param`, or null when it is not one (out of the 64-byte block, not on a

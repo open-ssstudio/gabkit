@@ -16,7 +16,7 @@ pub const panels = @import("panels.zig");
 pub const window = @import("window.zig");
 pub const color = @import("color.zig");
 pub const tooltips = @import("tooltips.zig");
-/// M7: the time ruler, track list and key rows of a timeline dock.
+/// The time ruler, track list and key rows of a timeline dock, for tools that edit clips.
 pub const timeline = @import("timeline.zig");
 pub const Editor = edit.Editor;
 pub const TextInput = text_input.TextInput;

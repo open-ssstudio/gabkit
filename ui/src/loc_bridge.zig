@@ -48,6 +48,7 @@ pub fn LocBridge(comptime Catalog: type) type {
             /// One row per plural entry: the wire of each category the language has, indexed by CLDR category (zero to
             /// many). `other` is in `wires`; null where the language lacks the category or its markup was rejected.
             form_wires: []const [5]?[]const u8,
+            /// The CLDR categories the language has, one bit each (`plural.Rules.mask`).
             plural_mask: u8,
             rejected: u32,
             /// The last 16 `rich_key` names that are not in the catalog, so each is logged once (dev builds).

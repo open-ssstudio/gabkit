@@ -713,6 +713,7 @@ pub const Clip = struct {
     marks: []const ClipMark = &.{},
     /// Points that scale, squash and rotation turn about, per node path: 0 to 1 from the left and top of the node.
     pivots: []const ClipPivot = &.{},
+    /// What the clip animates: one track per node and target.
     tracks: []const ClipTrack = &.{},
     /// Other clips of this document played on a node, or on a row of nodes one `stagger` apart.
     uses: []const ClipUse = &.{},
@@ -727,15 +728,20 @@ pub const Clip = struct {
 /// A time in a clip: `offset` seconds after the mark `mark`, or after the clip's start when `mark` is empty. Written as a
 /// number, a mark name, or `.{ "mark", offset }`.
 pub const ClipTime = struct {
+    /// A mark of the clip, or empty for the clip's start.
     mark: []const u8 = "",
+    /// Seconds after the mark.
     offset: f32 = 0,
 };
 
+/// A named time in a clip (`Clip.marks`), which blocks, keys and uses can start at.
 pub const ClipMark = struct { name: []const u8, at: ClipTime };
 
+/// The point a node's scale, squash and rotation turn about during a clip (`Clip.pivots`).
 pub const ClipPivot = struct {
     /// Node path relative to the clip's root ("" is the root itself).
     node: []const u8,
+    /// 0 to 1 from the left and top of the node.
     pivot: [2]f32,
 };
 
@@ -744,11 +750,15 @@ pub const ClipPivot = struct {
 pub const ClipTarget = enum {
     /// Canvas pixels added to the paint position (a pair).
     offset,
+    /// The horizontal part of `offset`.
     offset_x,
+    /// The vertical part of `offset`.
     offset_y,
     /// A uniform paint scale; 1 is rest.
     scale,
+    /// The horizontal paint scale alone; 1 is rest.
     scale_x,
+    /// The vertical paint scale alone; 1 is rest.
     scale_y,
     /// Height multiplied and width divided by this number; 1 is rest.
     squash,
@@ -839,31 +849,38 @@ pub const ClipTarget = enum {
 
 /// A block's value: a number, a pair, a colour or a flag, as its track's target takes.
 pub const ClipValue = union(enum) {
+    /// One number.
     number: f32,
+    /// Two numbers, x then y.
     pair: [2]f32,
     /// `#RRGGBB`, `#RRGGBBAA` or a palette token.
     color: []const u8,
+    /// A flag, for `visible` and `parent_axes`.
     boolean: bool,
     /// Three or four numbers, for a material's `vec3` or `vec4`.
     numbers: []const f32,
 };
 
+/// The blocks that animate one target of one node, in time order.
 pub const ClipTrack = struct {
     /// Node path relative to the clip's root ("" is the root itself, or the node a `uses` entry names).
     node: []const u8,
     target: ClipTarget,
     /// The parameter name of a `.material` target; empty for every other target.
     param: []const u8 = "",
+    /// The track's blocks. Tweens on one track may not overlap.
     blocks: []const ClipBlock,
 };
 
 /// One block on a track: a tween sets the value, and a ring, shake or wobble adds an oscillation on top.
 pub const ClipBlock = struct {
+    /// When the block starts.
     at: ClipTime = .{},
     /// Seconds. Left out, a tween is a step that jumps to `to` at `at`. Oscillations need one.
     dur: ?f32 = null,
     shape: Shape,
 
+    /// What the block does: set the value (`tween`) or add an oscillation on top of it.
     pub const Shape = union(enum) {
         tween: ClipTween,
         ring: ClipRing,
@@ -872,10 +889,12 @@ pub const ClipBlock = struct {
     };
 };
 
+/// A block that moves the track's value from `from` to `to`.
 pub const ClipTween = struct {
     /// Left out, the block starts from the previous tween's `to` on the track, or from the node's value when the clip
     /// starts if no tween comes before it.
     from: ?ClipValue = null,
+    /// The value at the end of the block, held until the next tween starts.
     to: ClipValue,
     /// Any named ease except `unset` and `custom_curve`.
     ease: motion.Ease = .linear,
@@ -889,7 +908,9 @@ pub const ClipRing = struct { amount: ClipValue, hz: f32, decay: f32 };
 
 /// Random offsets up to `amount` per lane, redrawn `hz` times a second and fading out over the block.
 pub const ClipShake = struct {
+    /// The largest offset, per lane.
     amount: ClipValue,
+    /// How many new offsets a second.
     hz: f32,
     /// Left out, the baker derives one from the clip, the node path and the target, so the shake is the same every run.
     seed: ?u32 = null,
@@ -897,10 +918,13 @@ pub const ClipShake = struct {
 
 /// A plain sine, `amount * sin(tau * hz * t)`, optionally fading in or out over the block.
 pub const ClipWobble = struct {
+    /// The largest swing, per lane.
     amount: ClipValue,
+    /// Swings a second.
     hz: f32,
     fade: Fade = .none,
 
+    /// Whether the wobble keeps its full size, grows from nothing over the block (`in`) or dies away over it (`out`).
     pub const Fade = enum { none, in, out };
 };
 
@@ -913,11 +937,15 @@ pub const ClipUse = struct {
     clip: []const u8,
     /// One node path, or a list of them.
     on: []const []const u8,
+    /// When the used clip starts, for the first node.
     at: ClipTime = .{},
+    /// Seconds between the starts of one node and the next, when `on` lists several.
     stagger: f32 = 0,
 };
 
+/// A moment in a clip that reports an event (`Screen.pollClipEvent`) and can start particles, a sound or a haptic.
 pub const ClipKey = struct {
+    /// When the key fires.
     at: ClipTime = .{},
     /// A name in the document's `.events`.
     event: []const u8,
@@ -930,6 +958,7 @@ pub const ClipKey = struct {
     haptic: u32 = 0,
 };
 
+/// A custom easing curve a tween names in place of an ease (`ClipTween.curve`).
 pub const ClipCurve = struct {
     /// Curve name. Taken from the map key, not a field.
     name: []const u8 = "",
