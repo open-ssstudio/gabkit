@@ -74,27 +74,36 @@ pub const Style = struct {
 pub const FontVariant = struct {
     /// The name of a style registered before the set.
     style: []const u8,
+    /// The fonts the style uses while the set is current, in fallback order.
     fonts: []const provider.File,
+    /// Replaces the style's `size`.
     size: ?f32 = null,
+    /// Replaces the style's `weight`.
     weight: ?f32 = null,
+    /// Replaces the style's `width`.
     width: ?f32 = null,
+    /// Replaces the style's OpenType `features`.
     features: ?[]const []const u8 = null,
+    /// Replaces the style's `language`.
     language: ?[]const u8 = null,
 };
 
 /// A named font configuration (typically one per locale or script) that `useFontSet` makes current at run time.
 /// A style not listed in `variants` keeps its own fonts.
 pub const FontSet = struct {
+    /// The name `useFontSet` takes.
     name: []const u8,
     variants: []const FontVariant = &.{},
     /// Appended after the chain of every style, listed or not (a global fallback list for the set).
     fallbacks: []const provider.File = &.{},
 };
 
+/// Errors of a font set switch: `error.UnknownFontSet` for a name no set has, and the engine's errors.
 pub const SetError = api.Error || error{UnknownFontSet};
 
 pub const Catalog = struct {
     styles: []const Style,
+    /// Font sets registered after the styles, which `useFontSet` can switch to.
     font_sets: []const FontSet = &.{},
 };
 
@@ -476,6 +485,7 @@ pub const Fonts = struct {
         try fonts.sets.append(fonts.a, .{ .name = name, .variants = variants, .fallbacks = fallbacks });
     }
 
+    /// The index of the font set called `name`, or null.
     pub fn findSet(fonts: *const Fonts, name: []const u8) ?u32 {
         for (fonts.sets.items, 0..) |set, i| if (std.mem.eql(u8, set.name, name)) return @intCast(i);
         return null;
@@ -508,7 +518,8 @@ pub const Fonts = struct {
     /// Make font set `name` current, or the registered styles for null. Returns the faces no style uses any more
     /// (indexed by `FaceId`; the caller frees it with `fonts.a` and drops their cached words and glyphs), or null when
     /// `name` is already current. The fonts of every style the switch changes are opened first, so a failure leaves
-    /// the old set in effect; `error.FontLoad` means none of a changed style's fonts could be opened. Allocates; layouts that used the old fonts are stale.
+    /// the old set in effect; `error.FontLoad` means none of a changed style's fonts could be opened. Allocates; layouts
+    /// that used the old fonts are stale.
     pub fn useSet(fonts: *Fonts, name: ?[]const u8) SetError!?[]bool {
         const index: ?u32 = if (name) |n| fonts.findSet(n) orelse return error.UnknownFontSet else null;
         if (index == fonts.active) return null;

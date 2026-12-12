@@ -43,11 +43,13 @@ pub const RawKey = struct { code: u32, mod: u16 = 0 };
 pub const PadStep = union(enum) {
     /// The pad plugs in. Any other pad step plugs it in first when it is not.
     connect,
+    /// The pad goes away, which lets go of everything it held.
     disconnect,
     /// A press: down now, up on the next frame.
     button: pad.Button,
     /// The button goes down and stays down (a hold, and the repeat of a held direction), or comes up.
     button_down: pad.Button,
+    /// The button comes up after a `button_down`.
     button_up: pad.Button,
     /// An axis moves to `value` and stays: -1 to 1 for a stick axis (y grows downward), 0 to 1 for a trigger.
     axis: struct { axis: pad.Axis, value: f32 },
@@ -179,12 +181,14 @@ pub const MediaStart = struct {
 
 /// Plays a UI clip, or poses it at a time and holds it there (docs/formats/agent-script.md, `clip`; `gk-ctl ui clip`).
 pub const ClipStep = struct {
+    /// What the step does with the clip.
     pub const Action = enum {
         /// Starts the clip at `at` seconds and lets it run with the game's time.
         play,
         /// Poses the clip at `at` seconds and holds it there: the clip is started paused when it is not playing.
         seek,
     };
+    /// Whether to play the clip or pose it.
     action: Action = .play,
     /// A clip of the screen, or of the component instance `on`.
     name: []const u8,
@@ -246,6 +250,7 @@ pub const RecordedStep = union(enum) {
     key: KeyPress,
     key_raw: RawKey,
     text: []const u8,
+    /// Real pad input, kept by `--gk-record`.
     pad: PadStep,
 };
 

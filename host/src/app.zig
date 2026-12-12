@@ -109,8 +109,8 @@ pub const ClockConfig = struct {
     /// Seconds between samples while the app runs. One is also raised at the first frame and at every return to the
     /// foreground.
     period_s: u32 = 60,
-    /// What a driven run (`Context.driven`: a script, a recording or a given seed, or any fixed step) gets instead of the
-    /// device's clocks, once at the start, so it repeats on any date: 2025-01-01 00:00 UTC.
+    /// What a driven run (`Context.driven`: a script, a recording or a given seed) and a fixed-step run (`--gk-fixed-step`,
+    /// `--gk-capture`) get instead of the device's clocks, once at the start, so they repeat on any date: 2025-01-01 00:00 UTC.
     driven: gk_clock.Sample = .{ .unix_s = 1_735_689_600, .boot_s = 0, .boot_id = 1 },
 };
 
@@ -629,7 +629,9 @@ pub const Context = struct {
     finger_capture: ?FingerCapture = null,
     /// `Config.clock`, and when the next sample is due: at once (the first frame, the foreground) or at `clock_next_ns`.
     clock_cfg: ?ClockConfig = null,
+    /// A clock sample is due on the next frame.
     clock_due: bool = true,
+    /// When the next periodic sample is due, on the host's nanosecond clock.
     clock_next_ns: u64 = 0,
     /// System cursors made by `setCursor`, freed at shutdown.
     cursors: [std.enums.values(Cursor).len]?*sdl.SDL_Cursor = @splat(null),

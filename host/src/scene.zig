@@ -23,6 +23,7 @@ const Vec3 = g3.Vec3;
 
 /// A texture region a sprite draws.
 pub const Image = struct {
+    /// The texture the region is in.
     texture: gpu.Texture,
     /// The region in texels.
     src: @FieldType(gpu.Billboard3d, "src"),
@@ -31,6 +32,7 @@ pub const Image = struct {
 /// Maps the asset ids a scene names to what the game loaded. A function returns null for an id it does not know; a
 /// missing function is the same as returning null for every id. `init` fails with the first id that resolves to nothing.
 pub const Resolver = struct {
+    /// Passed to every function below as its first argument: the game's own loader or asset table.
     ctx: ?*anyopaque = null,
     /// A mesh asset id to a drawer mesh (`Drawer.loadMesh` of the pack's payload).
     mesh: ?*const fn (ctx: ?*anyopaque, id: u64) ?gpu.MeshId = null,
@@ -42,6 +44,7 @@ pub const Resolver = struct {
 
 /// The asset `init` could not resolve.
 pub const Missing = struct {
+    /// The asset id, as the scene file names it.
     id: u64,
     /// The component that names it: "mesh", "sprite" or "particles".
     component: []const u8,
@@ -49,39 +52,53 @@ pub const Missing = struct {
 
 /// A sprite that is not a billboard: a flat sprite for a 2D layer, at its object's world transform.
 pub const Sprite = struct {
+    /// The index of the scene object the sprite belongs to.
     object: u32,
+    /// The texture region, from `Resolver.image`.
     image: Image,
+    /// The object's world transform, from the transforms given to `append`.
     world: Mat4,
     /// World units.
     size: [2]f32,
+    /// The point of the sprite at the object's position, 0 to 1 on each axis (0.5, 0 is the bottom centre).
     pivot: [2]f32,
+    /// Colour multiplier, RGBA, 255 is unchanged.
     tint: [4]u8,
 };
 
 /// A particle effect anchored to an object. The game plays the effect in its own `particles.System` (once, when `play`)
 /// and moves it to `position` each frame.
 pub const Emitter = struct {
+    /// The index of the scene object the emitter belongs to.
     object: u32,
     /// The game's handle, from `Resolver.effect`.
     effect: u32,
+    /// The object's world position this frame.
     position: [3]f32,
+    /// The scene's `play` flag: when true, the game starts the effect once. When false, starting it is up to the game.
     play: bool,
 };
 
+/// What `Draw.init` and `Draw.append` can fail with: an error reading the scene's components, out of memory or a missing asset.
 pub const Error = gk_scene.Error || error{
     OutOfMemory,
     /// An asset id of the scene resolved to nothing; see `Missing`.
     MissingAsset,
 };
 
+/// Turns a scene's built-in components into drawer rows. Make it with `init`, fill an `Out` with `append` each frame and free it
+/// with `deinit`.
 pub const Draw = struct {
+    /// The allocator of the row tables, used again when a hot-reloaded scene is resolved.
     gpa: Allocator,
+    /// Kept to resolve the ids again after a hot reload.
     resolver: Resolver,
     /// The content hash of the scene the rows were resolved from; `append` re-resolves when it changes.
     content_hash: u64,
     /// The content hash of a reloaded scene that failed to resolve, and the error: `append` returns it again, without
     /// retrying, until the scene changes. Out of memory is never kept: the next `append` tries again.
     failed_hash: ?u64 = null,
+    /// The error of that failure, returned by `append` while `failed_hash` matches the scene.
     failed_error: Error = error.MissingAsset,
     /// The id that made the last re-resolve fail with `MissingAsset`; null after any other failure.
     missing: ?Missing = null,
@@ -184,6 +201,7 @@ pub const Draw = struct {
         return error.MissingAsset;
     }
 
+    /// Frees the row tables.
     pub fn deinit(d: *Draw) void {
         d.gpa.free(d.hidden);
         d.gpa.free(d.meshes);

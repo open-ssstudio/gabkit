@@ -25,16 +25,20 @@ pub const Gesture = struct {
     /// How far a finger may drift from where it landed, in millimetres.
     slop_mm: f32 = 4,
 
+    /// True when the settings make a gesture that can fire: 2 to `max_fingers` fingers, and a positive, finite hold and slop.
     pub fn valid(g: Gesture) bool {
         return g.fingers >= 2 and g.fingers <= max_fingers and g.hold > 0 and std.math.isFinite(g.hold) and g.slop_mm > 0;
     }
 };
 
+/// What happened to a contact: it landed, moved, lifted, or the system took it away.
 pub const Phase = enum { down, move, up, cancel };
 
 /// Time as whole ticks: nanoseconds, or frames under a fixed step, where f32 seconds stop being exact once a run is long.
 pub const Clock = struct {
+    /// The current time, in ticks.
     now: u64,
+    /// Ticks in one second: 1e9 for nanoseconds, or the fixed step's frames per second.
     per_second: u64,
 
     fn ticks(c: Clock, seconds: f32) u64 {
@@ -48,8 +52,11 @@ pub const Id = struct { device: u64, finger: u64 };
 
 const Contact = struct { id: Id, x: f32, y: f32, scripted: bool };
 
+/// Follows the contacts and says when the gesture fires. Feed it every contact with `feed` and poll it once a frame.
 pub const Tracker = struct {
+    /// The contacts that are down, up to `max_contacts`.
     contacts: [max_contacts]Contact = undefined,
+    /// How many of `contacts` are in use.
     count: u8 = 0,
     /// A contact beyond `max_contacts` is down.
     overflow: u8 = 0,

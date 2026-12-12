@@ -2,9 +2,10 @@
 
 `gk_motion` (`src/motion/`) holds the easing table and, since U10, `Motions`: a LitMotion-style bank of struct-based
 motions started from code. The UI adapter in `ui/src/motion_bind.zig` drives node properties from it. State
-transitions declared in `.ui.zon` ([ui-stack.md](ui-stack.md#transitions)) stay the tool for "enter this state";
-motions are for animation a game starts itself: a slide-in, a pulse, a punch on a button, a colour loop, a number
-counting up.
+transitions declared in `.ui.zon` ([ui-stack.md](ui-stack.md#6-states-controls-animation)) stay the tool for "enter this state", and
+clips ([ui-stack.md](ui-stack.md#playing-clips)) for an authored moment with fixed ends; motions are for animation
+whose values come from the game: a number counting up, a punch sized by a hit, a slide to a node that moves. "Which tool
+when" below compares the three.
 
 Demo: `host/tools/motion-demo.zig` (`zig build motion-demo`, `-- --shot`, `-- --video FILE.mp4 --seconds S`,
 `-- --check`). It is also part of `zig build test` in `host/`.
@@ -465,16 +466,30 @@ Demo: `host/tools/motion-demo.zig` has a Claim button with five coins flying to 
 second one at 5.2 s under reduced motion; in a window, click the button; `--shot` writes `coins-hop`, `coins-fly`, `coins-fly2` and `coins-ring` frames).
 Not a bank motion, so `Motions` capacity and events are untouched.
 
-## Choosing between motions, transitions and springs
+## Which tool when
 
-| Need | Use |
-|---|---|
-| Visual states of a control (hover, pushed, selected) | `.ui.zon` state transitions |
-| Slide in, pulse, bounce, colour loop, a number counting, a timeline of these | `Motions` bound to the node |
-| Rewards that fly to a counter, with the counter stepping and ringing | `RewardFlight` (a pure function of an age) |
-| Springs and shake of the world or the HUD driven by velocity | `ui_policy.spring`, `ui_policy.shake` (see the port catalog) |
+GabKit has three tools for UI motion. Pick by who decides that the motion happens and whether its ends are known when
+you write the screen.
 
-`ui_policy.tween` stays for the C ABI and existing callers; new Zig code uses `Motions`.
+| Tool | Use it for | Lives in |
+|---|---|---|
+| State transitions | A control changing state: hover, pushed, selected, disabled, a panel shown or hidden | `.transitions` in the `.ui.zon` ([ui-stack.md](ui-stack.md#6-states-controls-animation)) |
+| Clips | An authored moment with fixed ends: a popup opening, a chest reveal, a level-up banner, a reward card landing, with sounds and particles on its beats | `.clips` in the `.ui.zon`, played with `Screen.play` ([ui-stack.md](ui-stack.md#playing-clips)) |
+| Code tweens | Motion whose values come from the game at run time: a number counting up, a bar following a value, a slide to a node that moves, a punch whose size depends on the hit | `Motions` bound to a node (`node.tween`, `tweenTo`, `punch`, `shake`, this page) |
+
+A state transition is the cheapest and needs no code: the screen plays it when a state is selected. Reach for a clip
+when the motion has several beats, several nodes or event keys a designer times by eye, and when you want to scrub it in
+`gk-ctl ui clip seek` or the editor. A clip moves nodes by offsets from the layout, so "fly to that other node" is not a
+clip. Use a code tween when the motion depends on game state, or when its target is only known at run time.
+
+The tools combine. A state can play a clip in place of a timed transition (`.shown = .{ .clip = "drop" }`), and a
+clip's event key can hand over to code that starts a tween. When two of them drive the same value, the one started last
+wins ([ui-stack.md](ui-stack.md#playing-clips) "Writers", and the rules above).
+
+Two helpers sit beside them. Rewards that fly to a counter, with the counter stepping and ringing, use `RewardFlight`
+(a pure function of an age). Springs and shake of the world or the HUD driven by velocity use `ui_policy.spring` and
+`ui_policy.shake` (see the port catalog). `ui_policy.tween` stays for the C ABI and existing callers; new Zig code uses
+`Motions`.
 
 ## Button feel
 

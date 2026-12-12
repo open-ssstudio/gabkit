@@ -2,6 +2,7 @@
 //! offline progress. The wall clock never enters logic by itself: the host reads it and hands it in as a `Sample` (the
 //! engine host raises it as `Event.clock`, so a replay records and replays it). Docs: docs/clock.md.
 
+/// The calendar clock and its types. The names below are the same types, re-exported for short paths.
 pub const calendar = @import("calendar.zig");
 pub const Calendar = calendar.Calendar;
 pub const Sample = calendar.Sample;
@@ -9,6 +10,7 @@ pub const Observation = calendar.Observation;
 pub const Verdict = calendar.Verdict;
 pub const Options = calendar.Options;
 
+/// Day arithmetic on unix seconds: day numbers, weekdays, weeks and calendar dates. Pure functions with no clock.
 pub const date = @import("date.zig");
 pub const Civil = date.Civil;
 pub const Weekday = date.Weekday;

@@ -11,8 +11,11 @@ pub const max_tag_len = 24;
 /// A tag is `language` or `language_COUNTRY` (`vi`, `en_US`, `pt_BR`). On Apple systems a script stays in the language
 /// (`zh-Hant_TW`).
 pub const Preferred = struct {
+    /// The tags, read through `get`.
     tags: [max_tags][max_tag_len]u8 = undefined,
+    /// The length of each tag in `tags`.
     lens: [max_tags]u8 = @splat(0),
+    /// How many tags there are, at most `max_tags`.
     count: u8 = 0,
 
     /// The `i`th tag, `i < count`.

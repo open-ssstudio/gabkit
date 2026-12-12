@@ -394,6 +394,7 @@ pub const Set = struct {
         set.material_glyphs = true;
     }
 
+    /// Releases the glyph pipelines of material shader `slot`, for a shader that is unregistered or reloaded.
     pub fn removeMaterialGlyph(set: *Set, device: device_api.Device, slot: usize) void {
         for (&set.materials[slot].glyph) |*p| {
             if (p.*) |handle| sdl.SDL_ReleaseGPUGraphicsPipeline(device.handle, handle);
@@ -401,6 +402,7 @@ pub const Set = struct {
         }
     }
 
+    /// Releases the glyph pipelines of every material shader.
     pub fn releaseMaterialGlyphs(set: *Set, device: device_api.Device) void {
         for (0..materials.shader_slots) |slot| set.removeMaterialGlyph(device, slot);
         set.material_glyphs = false;

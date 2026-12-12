@@ -245,9 +245,10 @@ pub const Set = struct {
     order_dirty: bool = true,
     /// The frames sit just below this node (a popup layer, say); null puts them at the end of their parent.
     above: ?Id = null,
-    /// How far the resize band reaches outside and inside a window's edge, canvas pixels. A finger needs a wider band than a
-    /// mouse: the owner widens it with the touch layout.
+    /// How far the resize band reaches outside a window's edge, in canvas pixels. A finger needs a wider band than a mouse,
+    /// so the owner widens it with a touch layout.
     grip_band_out: f32 = grip_out,
+    /// How far the resize band reaches inside a window's edge, in canvas pixels.
     grip_band_in: f32 = grip_in,
 
     /// The only constructor: the fixed-size scratch arrays below rely on its bound check.

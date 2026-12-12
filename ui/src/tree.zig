@@ -26,10 +26,16 @@ const RuntimeTexture = struct {
     region: bool,
 };
 
+/// A draw-time change to a node and its subtree: scale, move, turn and tint without laying the screen out again
+/// (`Tree.setPaintTransform`, `setPaintChannels`). Hit testing follows it. The default changes nothing.
 pub const PaintTransform = struct {
+    /// Horizontal scale. Must not be zero.
     sx: f32 = 1,
+    /// Vertical scale. Must not be zero.
     sy: f32 = 1,
+    /// Horizontal move in canvas pixels.
     dx: f32 = 0,
+    /// Vertical move in canvas pixels.
     dy: f32 = 0,
     /// The one pivot of a paint transform: scale and turn both happen about this point, 0..1 from the left and top of the
     /// node, not mirrored in RTL. The authored `rotation` still turns about the authored pivot. When null, scale is about the
@@ -2160,6 +2166,8 @@ pub const Tree = struct {
         t.setResolvedValue(index, prop, value) catch {};
     }
 
+    /// Clip playback writes a paint transform without taking it over from itself. A transform `setPaintTransform` would
+    /// refuse (a zero or non-finite value) is skipped.
     pub fn clipWritePaint(t: *Tree, index: Index, transform: PaintTransform) void {
         validatePaint(transform) catch return;
         t.storePaint(index, transform);

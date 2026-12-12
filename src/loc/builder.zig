@@ -24,12 +24,15 @@ pub const EntrySpec = struct {
 
 /// One form of a plural key.
 pub const FormSpec = struct {
+    /// The plural category this form is for.
     category: plural_mod.Category,
+    /// GKRT source text of the form, as `EntrySpec.markup`.
     markup: []const u8,
     /// This form had no translation and `markup` is the fallback.
     missing: bool = false,
 };
 
+/// The plural forms of one key (`EntrySpec.plural`).
 pub const Plural = struct {
     /// The argument whose value picks the form, `{0}` to `{9}`.
     count_arg: u8 = 0,
@@ -64,6 +67,9 @@ pub const Spec = struct {
     links: []const LinkSpec = &.{},
 };
 
+/// Why a blob could not be built. `BadPlural` means a plural key's forms do not match the locale's plural rules: a
+/// category is missing, extra or out of order, or the count argument is past `{9}`. It is also returned when
+/// `Spec.plural_rules` itself does not parse.
 pub const Error = error{ OutOfMemory, TooLarge, UnknownLinkTable, BadNumberSymbols, BadPlural };
 
 const Pool = struct {

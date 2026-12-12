@@ -30,8 +30,10 @@ pub const Outcome = enum {
 pub fn Settings(comptime M: type) type {
     comptime checkPlain(M.Data);
     return struct {
+        /// The settings struct, `T` of the module.
         pub const Data = M.Data;
 
+        /// The result of `load`: the value to use and how it was found.
         pub const Loaded = struct { value: Data, outcome: Outcome };
 
         /// Reads the settings. A missing, newer or damaged file is an `Outcome` with the defaults, never an error, so the

@@ -9,8 +9,11 @@ const world_source = @import("world_source.zig");
 pub const line_bytes = 192;
 const whitespace = " \t\r\n";
 
+/// One argument of a game command, as the console's help and completion show it.
 pub const Arg = struct {
+    /// The parameter's name.
     name: []const u8,
+    /// The parameter's type, as the usage line writes it (`u32`, `bool`, an enum's name).
     type: []const u8,
     /// The values the console offers for this argument: an enum's names, or `true` and `false` for a bool.
     choices: []const []const u8 = &.{},
@@ -489,6 +492,7 @@ pub const State = struct {
     }
 };
 
+/// The longest usage line `Hints.usage` holds, in bytes. A longer one is cut.
 pub const usage_bytes = 160;
 /// How many ranked completions `State.hints` keeps.
 pub const max_hints = 8;
@@ -509,14 +513,18 @@ const Slot = union(enum) {
 /// The ranked completions of `State.hints`. The strings point at command names, tunable paths and enum names, which live as
 /// long as the registrations.
 pub const Hints = struct {
+    /// The completions, best first. `count` of them are set.
     items: [max_hints][]const u8 = undefined,
+    /// The fuzzy match score of each item. Higher is better.
     scores: [max_hints]i32 = undefined,
+    /// How many of `items` are set, at most `max_hints`.
     count: usize = 0,
     /// Every match, including the ones past the list.
     total: usize = 0,
     /// Where the word being completed starts in the line, and what has been typed of it.
     token_start: usize = 0,
     token: []const u8 = "",
+    /// The length of the usage line in `usage_buf`. Read it through `usage`.
     usage_len: u8 = 0,
     usage_buf: [usage_bytes]u8 = undefined,
 

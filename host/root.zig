@@ -27,6 +27,8 @@ pub const haptics = @import("src/haptics.zig");
 pub const accessibility = @import("src/accessibility.zig");
 /// Plays the sound and haptic cues clip keys raise (docs/ui-stack.md "Cue keys").
 pub const ui_cues = @import("src/ui_cues.zig");
+/// Gamepads: SDL gamepad events as slots, buttons, sticks and triggers, and `Navigator` for moving the UI focus by pad or
+/// arrow keys (docs/host.md "Gamepads").
 pub const pad = @import("src/pad.zig");
 /// Online and metered state of the default network, as a hint (docs/host.md "Connectivity").
 pub const connectivity = @import("src/connectivity.zig");

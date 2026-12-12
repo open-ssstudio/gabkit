@@ -52,8 +52,10 @@ pub const Kind = enum {
         };
     }
 
+    /// The number type of a member's lanes.
     pub const Scalar = enum { float, int, uint, other };
 
+    /// The number type of each lane: `float` for `float` to `vec4`, `int` and `uint` for their vectors, `other` for `other`.
     pub fn scalar(kind: Kind) Scalar {
         return switch (kind) {
             .float, .vec2, .vec3, .vec4 => .float,
@@ -64,7 +66,9 @@ pub const Kind = enum {
     }
 };
 
+/// One member of a parameter block.
 pub const Member = struct {
+    /// The member's name in the shader: the name a screen sets it by.
     name: []const u8,
     kind: Kind,
     /// Byte offset in the block (std140).
@@ -72,6 +76,7 @@ pub const Member = struct {
     /// Bytes of an `other` member; ignored for the rest, whose size follows from the kind.
     size: u16 = 0,
 
+    /// The bytes the member takes in the block: 4 per lane, or `size` for an `other` member.
     pub fn byteSize(m: Member) u16 {
         return if (m.kind == .other) m.size else @as(u16, m.kind.lanes()) * 4;
     }
@@ -79,13 +84,16 @@ pub const Member = struct {
 
 /// What a layout file holds.
 pub const Layout = struct {
+    /// The file format version. `problem` refuses any other than `version`.
     version: u32 = version,
     /// The shader's name: the name a screen's `.materials` preset gives as `.shader`, and `MaterialDesc.name`.
     name: []const u8,
     /// The block size in bytes, as reflection reports it.
     size: u16,
+    /// The block's members, in any order.
     members: []const Member = &.{},
 
+    /// The member called `name`, or null.
     pub fn member(l: Layout, name: []const u8) ?Member {
         for (l.members) |m| if (std.mem.eql(u8, m.name, name)) return m;
         return null;
@@ -136,6 +144,7 @@ pub fn hash(l: Layout) u64 {
     return h.final();
 }
 
+/// Errors of `read` and `readAll`. `error.InvalidLayout` means a problem was written to the message writer.
 pub const ReadError = error{InvalidLayout} || std.mem.Allocator.Error || std.Io.Writer.Error;
 
 /// Parses and checks one layout file: valid ZON of this format, `Layout.problem`, not a built-in's name, and not the name of
@@ -244,8 +253,10 @@ pub fn Params(comptime l: Layout) type {
 /// `block` is what the host's constructor starts from: the id in the fourth word and an amount of 1 where a constructor
 /// applies the effect fully by default.
 pub const Builtin = struct {
+    /// The host's material id, kept in the fourth word of the block.
     id: u16,
     layout: Layout,
+    /// The 64-byte block a preset of this material starts from.
     block: [16]f32,
 };
 
@@ -273,6 +284,7 @@ pub const builtins = [_]Builtin{
     .{ .id = 8, .block = builtinBlock(8, 0), .layout = .{ .name = "cracks", .size = 48, .members = &.{ mem("damage", .float, 0), mem("offset_x", .float, 4), mem("offset_y", .float, 8), mem("ink", .vec4, 16), mem("edge", .vec4, 32) } } },
 };
 
+/// The built-in material called `name` (`"glow"`, `"outline"` and so on), or null.
 pub fn builtin(name: []const u8) ?*const Builtin {
     for (&builtins) |*b| if (std.mem.eql(u8, b.layout.name, name)) return b;
     return null;

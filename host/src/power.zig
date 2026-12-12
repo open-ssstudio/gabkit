@@ -13,8 +13,12 @@ const perf_hint = @import("perf_hint.zig");
 /// The Android performance hint session (docs/host.md "Performance hint session"). The host drives the rest of
 /// `perf_hint.zig` itself.
 pub const hint = struct {
+    /// Whether a session runs, and why not: what `gk-ctl get power` reports as `hint.state`.
     pub const State = perf_hint.State;
+    /// Turns the session on or off at run time, for a settings toggle or a benchmark. Main thread only.
     pub const setEnabled = perf_hint.setEnabled;
+    /// The frame period, in nanoseconds, that the CPU work of a frame is measured against, from the frame cap and the
+    /// display rate.
     pub const targetFor = perf_hint.targetFor;
 };
 

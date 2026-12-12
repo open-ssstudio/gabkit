@@ -33,9 +33,13 @@ pub const Flags = flags.Flags;
 
 /// What the agent's pad does in one frame.
 pub const PadInput = union(enum) {
+    /// The pad plugs in.
     connect,
+    /// The pad goes away.
     disconnect,
+    /// A button goes down or comes up.
     button: struct { button: host.pad.Button, down: bool },
+    /// An axis moves to `value`: -1 to 1 for a stick axis, 0 to 1 for a trigger.
     axis: struct { axis: host.pad.Axis, value: f32 },
 };
 

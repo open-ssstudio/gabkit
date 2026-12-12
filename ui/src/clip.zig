@@ -28,6 +28,7 @@ const Id = tree_mod.Id;
 const Index = tree_mod.Index;
 const Allocator = std.mem.Allocator;
 
+/// What a clip track animates: a paint channel or a property of its node (`schema.ClipTarget`).
 pub const Target = schema.ClipTarget;
 const none: u32 = std.math.maxInt(u32);
 
@@ -49,10 +50,13 @@ pub const Cue = struct {
 
 /// A playing clip. Stale once the clip is stopped, ends without anything to hold, or is played again.
 pub const Handle = extern struct {
+    /// The player slot in the tree's clip table.
     slot: u32 = 0,
+    /// Bumped each time the slot is reused, so an old handle of the slot no longer matches.
     generation: u32 = 0,
 };
 
+/// How `Screen.play` starts a clip. The defaults play the screen's clip once from its start at normal speed.
 pub const Options = struct {
     /// Seconds into the clip to start at, clamped to its length. Null starts at the beginning, or at the end when
     /// `speed` is negative.
@@ -67,6 +71,7 @@ pub const Options = struct {
     on: ?Id = null,
 };
 
+/// Errors of the clip calls (`Screen.play`, `seek`, `pause` and the others).
 pub const Error = error{
     /// No such clip id in the document.
     UnknownClip,
@@ -80,13 +85,17 @@ pub const Error = error{
     CapacityExceeded,
 };
 
+/// Where a clip is in its life. A stopped clip has no status: its handle is stale.
 pub const Status = enum(u8) {
+    /// Advancing with each `step`.
     playing,
+    /// Stopped where it is by `pause`, or moved short of its end by a `seek`, until `unpause`.
     paused,
     /// Ended and keeping its end values, at no cost per frame, until stopped or replaced.
     held,
 };
 
+/// What a clip `Event` reports.
 pub const EventKind = enum(u8) {
     /// The playhead passed a key.
     key,
@@ -95,8 +104,11 @@ pub const EventKind = enum(u8) {
     ended,
 };
 
+/// A key a clip passed or the end it reached, queued during `step` (and by `seek` when asked) and read with
+/// `Screen.pollClipEvent`.
 pub const Event = struct {
     kind: EventKind,
+    /// The clip that reported it.
     handle: Handle,
     /// The document of the clip: the screen's own (`Tree.document_index`) or a component's.
     document: u32,
@@ -157,8 +169,10 @@ const Orphan = struct {
 
 /// A value a carried clip no longer owned (another writer took it), by node and target.
 pub const Released = struct {
+    /// The track's node, counted from the clip's root node (`uib.Track.node`).
     node: u32,
     target: Target,
+    /// For a `.material` target, which parameter (as `uib.Track.param` packs it); zero otherwise.
     param: u32 = 0,
 };
 
@@ -189,6 +203,8 @@ const Player = struct {
     orphan_len: u32 = 0,
 };
 
+/// The clip players of one tree with their event, burst and cue queues. The tree keeps it as `Tree.clips`; games use it
+/// through the `Screen` calls.
 pub const Table = struct {
     players: []Player = &.{},
     /// `stride` track states per player.
@@ -250,6 +266,7 @@ pub const Table = struct {
         return table;
     }
 
+    /// Frees the table and leaves it empty.
     pub fn deinit(table: *Table, a: Allocator) void {
         a.free(table.doc_nodes);
         a.free(table.players);
@@ -333,6 +350,7 @@ pub const Table = struct {
         table.event_len += 1;
     }
 
+    /// The oldest event not read yet, or null when the queue is empty (`Screen.pollClipEvent`).
     pub fn poll(table: *Table) ?Event {
         if (table.event_len == 0) return null;
         const e = table.events[table.event_head];
@@ -454,6 +472,7 @@ pub fn paintBits(channels: Tree.PaintChannels) u32 {
     return bits;
 }
 
+/// The clip values of every paint channel: what a full `Tree.setPaintTransform` takes over.
 pub const all_paint_bits: u32 = paintBits(.{ .scale = true, .offset = true, .rotation = true, .tint = true, .parent_axes = true });
 
 fn neutral(target: Target) [4]f32 {
@@ -1121,7 +1140,7 @@ fn sameCategory(a: ?[]const u8, b: ?[]const u8) bool {
     return schema.eql(a.?, b.?);
 }
 
-/// M4: what selecting a state of `category` (borrowed from the model) on node `index` does to clips. A clip that an
+/// What selecting a state of `category` (borrowed from the model) on node `index` does to clips. A clip that an
 /// earlier state of the same node and category played stops: the values the new state or its clip took over stay with
 /// them, and its other values go back to rest. When the state's transition names a clip of the node's document
 /// (`clip_name`), that clip plays from the start; a document without a clip of that name applies the state at once.
@@ -1175,6 +1194,7 @@ pub fn holdLength(t: *const Tree, index: Index, clip_name: []const u8) f32 {
     return if (c.loop) 0 else c.length;
 }
 
+/// Stops a playing clip where it is until `unpause`. A paused or held clip is left as it is.
 pub fn pause(t: *Tree, h: Handle) Error!void {
     const slot = t.clips.find(h) orelse return error.InvalidHandle;
     const p = &t.clips.players[slot];
@@ -1209,6 +1229,7 @@ pub fn reverse(t: *Tree, h: Handle) Error!void {
     try setSpeed(t, h, -t.clips.players[slot].speed);
 }
 
+/// How `seek` moves a clip.
 pub const SeekOptions = struct {
     /// Report the keys between the old and the new time. Off for a scrub.
     events: bool = false,
@@ -1266,11 +1287,13 @@ pub fn stop(t: *Tree, h: Handle, restore: bool) bool {
     return true;
 }
 
+/// Seconds into the clip that plays now (the `then` clip after a chain moved on), or null for a stale handle.
 pub fn timeOf(t: *const Tree, h: Handle) ?f32 {
     const slot = t.clips.find(h) orelse return null;
     return t.clips.players[slot].time;
 }
 
+/// Whether the clip is playing, paused or held, or null for a stale handle.
 pub fn statusOf(t: *const Tree, h: Handle) ?Status {
     const slot = t.clips.find(h) orelse return null;
     return t.clips.players[slot].status;
@@ -1279,7 +1302,8 @@ pub fn statusOf(t: *const Tree, h: Handle) ?Status {
 /// The handle of the player whose clip `index` (an index in `Model.clips`) is the one it plays now, whether playing, paused
 /// or held, on `base` (0 for the screen's own clips), or null. After a `then` the player is the same one but its clip is the
 /// next, so the handle belongs to the `then` clip and the first clip has none: playing the first again restarts the chain
-/// (`play`). Under reduced motion the player of a clip is the one playing its variant, so asking for the clip finds it. For tools that pose a clip they did not start (`gk-ctl ui clip seek`). A state's clip has none.
+/// (`play`). Under reduced motion the player of a clip is the one playing its variant, so asking for the clip finds it.
+/// For tools that pose a clip they did not start (`gk-ctl ui clip seek`). A state's clip has none.
 pub fn handleFor(t: *const Tree, base: Id, index: u32) ?Handle {
     for (t.clips.players, 0..) |p, slot| {
         if (p.live and p.base == base and p.category == null and (p.clip == index or (p.played == index and p.clip == p.first))) return t.clips.handleOf(slot);

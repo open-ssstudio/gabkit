@@ -40,6 +40,7 @@ pub const Target = union(enum) {
     /// bytes, or a `setMaterialParam` on them, takes the parameter over, and a bind takes it from a clip.
     material_param: MaterialParam,
 
+    /// Where a material parameter sits in the node's 64-byte parameter block.
     pub const MaterialParam = struct {
         /// Byte offset in the node's parameter block, a multiple of 4.
         offset: u16,
@@ -56,6 +57,7 @@ pub const Target = union(enum) {
     /// channel per offset and lane count.
     pub const Channel = union(enum) { property: schema.Property, scale, paint_offset, paint_rotation, paint_tint, material_param: MaterialParam };
 
+    /// The channel the target writes: `scale` and `scale_uniform` share one.
     pub fn channel(t: Target) Channel {
         return switch (t) {
             .property => |p| .{ .property = p },
@@ -67,6 +69,7 @@ pub const Target = union(enum) {
         };
     }
 
+    /// Whether the target writes the paint transform (scale, offset, rotation or tint), which never lays the screen out again.
     pub fn isPaint(t: Target) bool {
         return t != .property and t != .material_param;
     }

@@ -18,8 +18,11 @@ pub const AtlasConfig = glyph_atlas.Config;
 pub const Direction = shape.Direction;
 pub const Style = font.Style;
 pub const FontAsset = font.Asset;
+/// A named set of font changes that `useFontSet` makes current (docs/text.md "Font sets").
 pub const FontSet = font.FontSet;
+/// One style's fonts and settings inside a `FontSet`.
 pub const FontVariant = font.FontVariant;
+/// Errors of `useFontSet`.
 pub const FontSetError = font.SetError;
 pub const Effects = font.Effects;
 pub const FontFile = providers.File;
@@ -333,7 +336,8 @@ pub const Engine = struct {
     }
 
     /// Make the fonts of set `name` current for every style, or the registered fonts for null, and return whether
-    /// the current set changed (false when `name` was already current, and nothing is done). Rebuild every live layout afterwards, as after
+    /// the current set changed (false when `name` was already current, and nothing is done). Rebuild every live layout
+    /// afterwards, as after
     /// `setTextScale`; the style ids a layout names stay valid. The switch opens the new fonts, ends a running async
     /// prewarm, and evicts the glyphs and shaped words of fonts no style uses any more (glyphs a layout still pins
     /// age out once it is released). It allocates; nothing allocates after it once the new text is warm. On

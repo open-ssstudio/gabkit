@@ -76,6 +76,7 @@ pub const Source = struct {
     message: ?[]u8 = null,
     /// The state at the start of the running call, kept to roll back to.
     held: ?struct { buf: [:0]u8, ast: Ast } = null,
+    /// What each splice must parse as (`initChecked`).
     check: Check = .ui,
 
     /// A `.ui.zon` document.
@@ -1200,8 +1201,11 @@ pub const Source = struct {
 
     /// Something in a clip that starts at a time.
     pub const ClipItem = union(enum) {
+        /// Block `block` of track `track`, counted in the source's `.tracks` list.
         block: struct { track: u32, block: u32 },
+        /// An entry of the clip's `.uses`.
         use: u32,
+        /// An entry of the clip's `.keys`.
         key: u32,
     };
 
@@ -1318,7 +1322,7 @@ pub const Source = struct {
         }
     }
 
-    /// Sets when mark `name` is.
+    /// Moves mark `name` of the clip to `at`. `error.NodeNotFound` when the clip has no such mark.
     pub fn setClipMark(s: *Source, clip: []const u8, name: []const u8, at: schema.ClipTime) Error!void {
         defer s.commit();
         errdefer s.rollback();

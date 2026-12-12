@@ -68,6 +68,7 @@ pub const Recorder = struct {
         r.cursor = start + 1;
     }
 
+    /// Records one input of a real pad at `frame`, as a `pad` step.
     pub fn pad(r: *Recorder, frame: u32, step: script.PadStep) !void {
         const start = try r.place(frame);
         try r.steps.append(r.arena.allocator(), .{ .pad = step });

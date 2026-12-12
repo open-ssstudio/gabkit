@@ -3,10 +3,13 @@
 
 const std = @import("std");
 
+/// The length of a day. Day numbers ignore leap seconds, as unix time does.
 pub const seconds_per_day: i64 = 86_400;
 
+/// A day of the week, Monday first (ISO 8601 order).
 pub const Weekday = enum(u3) { monday, tuesday, wednesday, thursday, friday, saturday, sunday };
 
+/// A calendar date: `month` from 1 to 12 and `day` from 1 to 31.
 pub const Civil = struct { year: i32, month: u8, day: u8 };
 
 /// The local day number of `unix_s` at `utc_offset_s` seconds east of UTC. Day 0 is 1970-01-01.
@@ -19,7 +22,7 @@ pub fn secondsUntilNextDay(unix_s: i64, utc_offset_s: i32) i64 {
     return seconds_per_day - @mod(unix_s +| utc_offset_s, seconds_per_day);
 }
 
-/// 1970-01-01 was a Thursday.
+/// The weekday of a day number. Day 0, 1970-01-01, was a Thursday.
 pub fn weekday(day: i64) Weekday {
     return @fromBackingInt(@intCast(@mod(day +| 3, 7)));
 }

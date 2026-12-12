@@ -1,4 +1,4 @@
-//! Timeline controls (M7), the parts of a dock that edits clips like a video editor: `TimeRuler` (seconds across a node,
+//! Timeline controls, the parts of a dock that edits clips like a video editor: `TimeRuler` (seconds across a node,
 //! ticks and their labels, marks as flags and the playhead's head), `TrackList` (the names column, one text row per track)
 //! and `KeyRows` (one row of bars per track: a block is a bar, a step a short tick, a key a thin line). All three draw with
 //! `Tree.setRects` on one node each and move the playhead with `setPositionOffset`, so neither a redraw nor playing runs
@@ -18,6 +18,7 @@ const RectFill = ui.draw.RectFill;
 const Rect = ui.draw.Rect;
 const Color = ui.draw.Color;
 
+/// The named eases of `gk_motion`, which a tween bar draws.
 pub const Ease = motion.Ease;
 
 /// Seconds to pixels along a ruler.
@@ -27,13 +28,17 @@ pub const Ruler = struct {
     /// Pixels per second.
     scale: f32 = 200,
 
+    /// The most zoomed-out view `fit` and `zoom` allow, in pixels per second.
     pub const min_scale: f32 = 10;
+    /// The most zoomed-in view `fit` and `zoom` allow, in pixels per second.
     pub const max_scale: f32 = 20_000;
 
+    /// The pixel position of time `t`, from the left edge.
     pub fn x(r: Ruler, t: f32) f32 {
         return (t - r.start) * r.scale;
     }
 
+    /// The time at pixel position `px` from the left edge.
     pub fn time(r: Ruler, px: f32) f32 {
         return r.start + px / r.scale;
     }
@@ -79,16 +84,21 @@ pub const BarKind = enum {
     key,
 };
 
+/// One bar in a row of `KeyRows`: a block, a use or a key of a clip.
 pub const Bar = struct {
+    /// Seconds from the clip's start.
     start: f32,
     /// Seconds; 0 for a step or a key.
     dur: f32 = 0,
     kind: BarKind = .tween,
+    /// The ease drawn inside a tween bar.
     ease: Ease = .linear,
+    /// Drawn with an outline.
     selected: bool = false,
     /// The caller's tag for the bar (a block's place in the source).
     tag: u32 = 0,
 
+    /// Seconds from the clip's start to the bar's end.
     pub fn end(b: Bar) f32 {
         return b.start + b.dur;
     }
@@ -99,14 +109,17 @@ pub const Bar = struct {
     }
 };
 
+/// One track's row of bars.
 pub const Row = struct {
     bars: []const Bar,
+    /// Drawn lit.
     selected: bool = false,
 };
 
 /// Which part of a bar a pointer is on: its body moves it, its ends trim it.
 pub const Part = enum { body, start, end };
 
+/// What a pointer is on: bar `bar` of row `row`, and which part of it.
 pub const Hit = struct { row: u32, bar: u32, part: Part };
 
 /// Pixels at each end of a bar that trim it rather than move it.
@@ -231,6 +244,7 @@ const Text = struct {
     }
 };
 
+/// The most tick labels and mark flags a `TimeRuler` shows.
 pub const max_labels = 32;
 /// The width the ruler allows per byte of a label or a flag name when it keeps them apart.
 const glyph_w: f32 = 6;
@@ -256,6 +270,7 @@ pub const TimeRuler = struct {
     flag_mark: [max_labels]usize = undefined,
     flag_count: usize = 0,
 
+    /// A named time drawn as a flag: `t` seconds from the clip's start.
     pub const Mark = struct { name: []const u8, t: f32 };
 
     /// `labels` and `flags` are text nodes inside `node` (placed with position offsets from its top-left); `head` is
@@ -368,6 +383,7 @@ pub fn formatSeconds(buf: []u8, t: f32, tick: f32) []const u8 {
         std.fmt.bufPrint(buf, "{d:.3}", .{v})) catch "";
 }
 
+/// The most rows a `TrackList` shows at once.
 pub const max_rows = 32;
 
 /// The names column: one text node per visible row, the rows striped and the selected ones lit. Rows scroll by whole rows
@@ -437,6 +453,7 @@ pub const KeyRows = struct {
     /// Rects that did not fit at the last draw.
     cut: usize = 0,
 
+    /// Draws into the rects of `node`, with rows `row_h` pixels high. `line` is the playhead's node, if any.
     pub fn init(screen: *ui.Screen, node: Id, line: ?Id, row_h: f32) KeyRows {
         return .{ .screen = screen, .node = node, .line = line, .row_h = row_h };
     }
@@ -450,6 +467,7 @@ pub const KeyRows = struct {
         k.len += 1;
     }
 
+    /// What `draw` shows over the bars.
     pub const Extra = struct {
         /// Times of marks, drawn as faint lines through every row.
         marks: []const f32 = &.{},

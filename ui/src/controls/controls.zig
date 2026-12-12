@@ -174,7 +174,7 @@
 //! drops the focus of a text input. Pointer presses do not focus other controls, so `focused` visuals mean keyboard
 //! focus. Arrow keys skip disabled and hidden members of a radio or tab group.
 //!
-//! Pad and directional navigation (C6): `nav(Nav)` is the one entry for a gamepad or a keyboard: `up`, `down`, `left` and
+//! Pad and directional navigation: `nav(Nav)` is the one entry for a gamepad or a keyboard: `up`, `down`, `left` and
 //! `right` move the focus to the nearest focusable control in that direction (`navigate`), `activate` is Enter, and
 //! `back` closes the top menu, popup or tooltip and says whether it did anything. A control that uses a direction itself
 //! keeps it: a slider along its own axis, a list view's rows, a tree view's keys. Nothing focuses until `nav` or `focus`

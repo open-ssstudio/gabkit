@@ -7,6 +7,7 @@ const sdl = @import("sdl");
 const gk_clock = @import("gk_clock");
 const cache_topology = @import("cache_topology.zig");
 
+/// One reading of the clocks: Unix seconds, seconds since boot, a boot id and the UTC offset (`gk_clock.Sample`).
 pub const Sample = gk_clock.Sample;
 
 /// The device's clocks now, or null when the wall clock cannot be read. Main thread.

@@ -77,7 +77,14 @@ is built); text is `docs/text.md`. A worked screen is recipe 9 in [recipes.md](r
 - Buttons: `controls.bindButton(id, behavior, &feel)`. Behaviours `tap`, `.hold_confirm = .{ .duration }`, `.repeat`. A
   feel's sounds and haptics come out as `cue` events for the game to play. `.hit_padding` grows a touch area. Recipe:
   `host/tools/button-demo.zig`.
-- State transitions: `.transitions` per state category in `.ui.zon`; call `screen.step(dt)` each tick.
+- Three motion tools (`docs/motion.md` "Which tool when"): a state transition for a control changing state, a clip for
+  an authored moment with fixed ends (a popup, a reveal, a level-up), a code tween for values the game decides at run
+  time (a counter, a slide to a node that moves). A clip moves by offsets from the layout, so a flight to another node
+  stays a code tween or `RewardFlight`.
+- State transitions: `.transitions` per state category in `.ui.zon`; call `screen.step(dt)` each tick. A state can
+  play a clip instead (`.shown = .{ .clip = "drop" }`).
+- Clips: `.clips` in the `.ui.zon`; `screen.play(ui_x.Clip.open, .{})`, `screen.step(dt)` each frame, then
+  `pollClipEvent` for keys and ends (`docs/ui-stack.md` "Playing clips"). Checking them: "Check a screen" below.
 - Code-driven motion is `gabkit.motion.Motions` (`docs/motion.md`): `screen.reserveMotionBinds(n)` once, then
   `node.tween`, `tweenTo`, `punchFrom`, `shake`; each tick `bank.step(dt_game, dt_real)` and `screen.applyMotions()`. The
   bank must outlive its screens and not move. Recipe: `host/tools/motion-demo.zig`. Timing and beats follow
