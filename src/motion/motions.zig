@@ -48,6 +48,7 @@ pub const Handle = extern struct {
     pub const invalid: Handle = .{ .index = none, .generation = 0 };
 };
 
+/// The value type a motion animates. `kindOf` gives it for a Zig type.
 pub const Kind = enum(u8) {
     f32,
     vec2,
@@ -64,6 +65,8 @@ pub const Kind = enum(u8) {
     /// A 64-bit integer, run like `f64` and rounded (`get(i64, h)`): exact up to 2^53.
     i64,
 };
+/// What a motion does over its time: a `tween` from one value to another, a `punch` that springs back to its origin, a
+/// `shake` around it, or a `ring`, the UI motion standard's decaying sine (`Spec.ring`).
 pub const Shape = enum(u8) { tween, punch, shake, ring };
 pub const Clock = enum(u8) {
     /// Scaled game time (`dt_game`).
@@ -107,6 +110,7 @@ pub const Quat = extern struct {
 
 /// A function the bank calls with an event of a motion (see `Options.on_complete`).
 pub const Callback = struct {
+    /// Called with `context` and the event, at the end of `step` (see `Options.on_complete` for when).
     function: *const fn (context: ?*anyopaque, event: Event) void,
     /// Passed back as the first argument.
     context: ?*anyopaque = null,
@@ -1596,6 +1600,7 @@ pub const Motions = struct {
 
     /// A motion, sequence or item as the dev tools show it (`inspect`).
     pub const Info = struct {
+        /// The motion this describes.
         handle: Handle,
         /// `Options.debug_name`: empty when it has none or the bank keeps no names (`Config.debug_names`). It points into
         /// the bank and is valid until the slot is freed.
@@ -1606,6 +1611,7 @@ pub const Motions = struct {
         kind: Kind,
         /// The sequence this is an item of; `Handle.invalid` for a root.
         parent: Handle,
+        /// Pending, running or settled (see `Phase`).
         phase: Phase,
         /// The root of the timeline is paused (`pause`).
         paused: bool,
@@ -1622,9 +1628,11 @@ pub const Motions = struct {
         completed_loops: u32,
         /// The loop count; 0 for endless loops.
         loops: u32,
+        /// How each loop after the first runs.
         loop_type: LoopType,
         /// The value lanes (`Reading.lanes`); zeros for a sequence.
         lanes: [4]f32,
+        /// `Options.user`, the tag the game gave the motion.
         user: u64,
     };
 
@@ -1676,10 +1684,12 @@ pub const Motions = struct {
         return .{ .bank = m };
     }
 
+    /// The walk `live` returns.
     pub const Live = struct {
         bank: *const Motions,
         at: u32 = 0,
 
+        /// The next slot in use, or null at the end.
         pub fn next(it: *Live) ?Handle {
             const b = it.bank;
             while (it.at < b.high) {
@@ -1698,10 +1708,12 @@ pub const Motions = struct {
         return .{ .bank = m, .at = m.col.g.first[m.col.gen_of[i]] };
     }
 
+    /// The walk `items` returns.
     pub const Items = struct {
         bank: *const Motions,
         at: u32,
 
+        /// The next item of the sequence, or null after the last.
         pub fn next(it: *Items) ?Handle {
             if (it.at == none) return null;
             const b = it.bank;

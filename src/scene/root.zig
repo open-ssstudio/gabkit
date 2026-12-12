@@ -17,9 +17,11 @@ const gk_assets = @import("gk_assets");
 const gk_world = @import("gk_world");
 const gk_scene3d = @import("gk_scene3d");
 const gk_collections = @import("gk_collections");
+/// The byte layout of a `GKSC` blob, shared with the baker. Games read scenes through `Scene`.
 pub const format = @import("format.zig");
 
 const codec = gk_world.codec;
+/// The 3D maths types a scene uses, from `gk_scene3d`.
 pub const Trs = gk_scene3d.Trs;
 pub const Mat4 = gk_scene3d.Mat4;
 pub const Vec3 = gk_scene3d.Vec3;
@@ -33,9 +35,12 @@ pub const Text = gk_collections.FixedString;
 /// A reference from a component to another object of the same scene. In the source it is a path relative to the object
 /// that holds the component (`"../BossSpawn"`, `"Glow"`); the bake turns it into the object's index.
 pub const ObjectRef = struct {
+    /// The object's index in the scene, or `none`.
     index: u32 = none,
 
+    /// The index of an empty reference.
     pub const none: u32 = 0xFFFF_FFFF;
+    /// Marks the type for `isObjectRef`.
     pub const gk_scene_object_ref = {};
 
     /// The object index, or null when the reference was left empty.
@@ -54,10 +59,12 @@ pub fn isObjectRef(comptime T: type) bool {
 pub fn AssetRef(comptime kinds: []const gk_assets.Kind) type {
     if (kinds.len == 0) @compileError("AssetRef needs at least one asset kind");
     return struct {
+        /// The asset's id, 0 when empty.
         id: u64 = 0,
         /// The `gk_assets.Kind` value of the asset, 0 when empty.
         kind: u8 = 0,
 
+        /// The kinds the bake accepts for this reference.
         pub const gk_scene_asset_kinds = kinds;
 
         /// The asset's id and kind, or null when the reference was left empty.
@@ -70,18 +77,25 @@ pub fn AssetRef(comptime kinds: []const gk_assets.Kind) type {
 
 /// A static mesh, drawn as a 3D instance at the object's world transform.
 pub const Mesh = struct {
+    /// The baked mesh. Required.
     asset: AssetRef(&.{.mesh}) = .{},
     /// Override of the mesh materials' metallic factor, as the scene editor stores it.
     metallic: ?f32 = null,
+    /// Override of the mesh materials' roughness factor. Null keeps the mesh's own.
     roughness: ?f32 = null,
+    /// The mesh draws into the shadow maps.
     cast_shadow: bool = true,
+    /// The mesh goes into the 3D scene's occlusion map (`Instance3d.occluder`): what is under it stays covered, so rain stops at
+    /// it. Mark roofs and awnings, not the ground.
     occluder: bool = false,
 
+    /// The fields a scene file must set: the bake refuses the component without them.
     pub const scene_required = .{"asset"};
 };
 
 /// A sprite: a 2D sprite, or a card in a 3D scene.
 pub const Sprite = struct {
+    /// The texture or sprite set. Required.
     asset: AssetRef(&.{ .texture, .sprite_set }) = .{},
     /// The frame of a sprite set.
     frame: u32 = 0,
@@ -89,33 +103,43 @@ pub const Sprite = struct {
     size: [2]f32 = .{ 1, 1 },
     /// The point of the sprite at the object's position, from 0 to 1 (0.5, 0 is the bottom centre).
     pivot: [2]f32 = .{ 0.5, 0 },
+    /// A colour multiplied into the sprite, RGBA.
     tint: [4]u8 = .{ 255, 255, 255, 255 },
     /// A card that turns to face the camera.
     billboard: bool = false,
 
+    /// The fields a scene file must set: the bake refuses the component without them.
     pub const scene_required = .{"asset"};
 };
 
+/// A light that shines in every direction, or a spot that shines in a cone.
 pub const LightKind = enum(u8) { point, spot };
 
 /// A light at the object's world position, shining along its forward axis (-Z) when it is a spot. `color` is sRGB, as a
 /// colour picker gives it; the host decodes it to linear.
 pub const Light = struct {
     kind: LightKind = .point,
+    /// sRGB colour.
     color: [3]u8 = .{ 255, 255, 255 },
+    /// Brightness, as `Light3d.intensity` on the host.
     intensity: f32 = 1,
+    /// How far the light reaches, in world units.
     range: f32 = 10,
     /// Spot cone half angles in degrees: from the axis to the edge of the full beam and of the falloff.
     inner_angle: f32 = 30,
     outer_angle: f32 = 45,
+    /// The light casts shadows.
     shadow: bool = false,
 };
 
 /// A particle effect emitter.
 pub const Particles = struct {
+    /// The particle effect. Required.
     effect: AssetRef(&.{.particles}) = .{},
+    /// The emitter starts playing when it is spawned.
     play: bool = true,
 
+    /// The fields a scene file must set: the bake refuses the component without them.
     pub const scene_required = .{"effect"};
 };
 
@@ -208,14 +232,17 @@ pub fn rotationFromDegrees(degrees: [3]f64) [4]f32 {
 
 // --- runtime ---------------------------------------------------------------------------------------------------------
 
+/// Why a scene blob was refused.
 pub const Error = error{
     /// Not a scene blob: wrong magic or a header that does not fit.
     BadMagic,
+    /// The blob is of another format version: rebake it with this GabKit.
     VersionMismatch,
     /// The bytes are not the length the header says, or a section does not fit.
     BadSize,
     /// The object tree, a key, a table or a value breaks the rules of docs/formats/scene.md.
     CorruptData,
+    /// `verify` found bytes that differ from what was baked.
     ContentHashMismatch,
     /// The component table of that name was baked from a type with another layout: rebake the scene.
     SchemaMismatch,
@@ -227,6 +254,7 @@ pub const Object = struct {
     parent: ?u32,
     /// One past the last object of this object's subtree (pre-order).
     subtree_end: u32,
+    /// The object's key (`keyOf` its name path).
     key: u64,
     /// The transform relative to the parent.
     local: Trs,
@@ -240,8 +268,11 @@ pub const Object = struct {
 
 /// A view of a baked scene. Holds no memory of its own: the bytes must outlive it.
 pub const Scene = struct {
+    /// The blob the scene reads.
     bytes: []const u8,
+    /// The decoded header.
     header: format.Header,
+    /// Where each section of the blob starts.
     layout: format.Layout,
 
     /// Checks the structure of `bytes` (O(objects + tables + rows)): header, sizes, the pre-order tree, finite transforms,
@@ -472,7 +503,9 @@ pub const Scene = struct {
 /// Where a spawned World row came from: the scene's asset id and the object's key. Keep it on the row to find the object
 /// again after a hot reload or in a save (`scene.find(origin.key)`). The World snapshot never reads scene bytes.
 pub const Origin = struct {
+    /// The scene's asset id.
     scene: u64 = 0,
+    /// The object's key in that scene.
     key: u64 = 0,
 };
 
@@ -480,7 +513,9 @@ pub const Origin = struct {
 pub const Placed = struct {
     /// The object's index in the scene (pre-order; 0 is the root).
     index: u32,
+    /// The parent's index; null for the root.
     parent: ?u32,
+    /// The object's key.
     key: u64,
     /// The scene's asset id and the object's key.
     origin: Origin,
@@ -576,6 +611,7 @@ fn SpawnIterators(comptime set: anytype, comptime names: []const []const u8) typ
 /// How one object differs between two bakes of a scene, matched by key. Objects that did not change are not listed, even
 /// when their index moved: look objects up by key (`Scene.find`), never by an old index.
 pub const Change = struct {
+    /// The object's key, the same in both bakes.
     key: u64,
     /// The object's index in the old scene; null when it was added.
     old: ?u32,
@@ -791,6 +827,7 @@ pub fn Components(comptime T: type) type {
         const Self = @This();
         const stride = maxEncodedSize(T);
 
+        /// The number of rows.
         pub fn len(it: Self) u32 {
             return @intCast(it.owners.len / 4);
         }
@@ -812,6 +849,7 @@ pub fn Components(comptime T: type) type {
             return .{ .object = it.ownerAt(r), .value = v };
         }
 
+        /// The next row, or null after the last.
         pub fn next(it: *Self) ?Component(T) {
             if (it.pos >= it.len()) return null;
             defer it.pos += 1;

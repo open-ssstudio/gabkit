@@ -5,23 +5,31 @@ const std = @import("std");
 const gk_hash = @import("gk_hash");
 const Allocator = std.mem.Allocator;
 
+/// The first four bytes of every scene blob.
 pub const magic = "GKSC".*;
+/// The format version this GabKit reads and writes.
 pub const version: u16 = 1;
+/// Sizes in bytes of the header and of each fixed-size record.
 pub const header_size = 40;
 pub const object_size = 64;
 pub const key_size = 16;
 pub const origin_size = 8;
 pub const table_header_size = 24;
 
+/// `ObjectRecord.parent` of the root.
 pub const no_parent: u32 = 0xFFFF_FFFF;
+/// `ObjectRecord.flags` bits: the object's own `active` flag, and `.exported = true` in the source.
 pub const flag_active: u32 = 1;
 pub const flag_exported: u32 = 2;
+/// Every flag bit this version defines. A reader refuses a record with any other bit set.
 pub const flags_known: u32 = flag_active | flag_exported;
 
+/// `n` rounded up to a multiple of 8.
 pub fn align8(n: usize) usize {
     return (n + 7) & ~@as(usize, 7);
 }
 
+/// The decoded blob header (docs/formats/scene.md).
 pub const Header = struct {
     version: u16,
     content_hash: u64,
@@ -31,6 +39,7 @@ pub const Header = struct {
     table_count: u32,
     structure_hash: u64,
 
+    /// Decodes the header from the first `header_size` bytes of `b`.
     pub fn read(b: []const u8) Header {
         return .{
             .version = std.mem.readInt(u16, b[4..6], .little),
@@ -72,6 +81,8 @@ pub fn tableSpan(rows: u32, stride: u32) ?usize {
     return std.math.add(usize, owners, align8(data)) catch null;
 }
 
+/// One object as it is stored: `no_parent` or the parent's index, the end of its subtree, its key, local transform,
+/// flags and the index of its origin.
 pub const ObjectRecord = struct {
     parent: u32,
     subtree_end: u32,
@@ -82,6 +93,7 @@ pub const ObjectRecord = struct {
     flags: u32,
     origin: u32,
 
+    /// Decodes one record.
     pub fn read(b: *const [object_size]u8) ObjectRecord {
         var r: ObjectRecord = .{
             .parent = std.mem.readInt(u32, b[0..4], .little),
@@ -99,6 +111,7 @@ pub const ObjectRecord = struct {
         return r;
     }
 
+    /// Encodes one record.
     pub fn write(r: ObjectRecord, b: *[object_size]u8) void {
         std.mem.writeInt(u32, b[0..4], r.parent, .little);
         std.mem.writeInt(u32, b[4..8], r.subtree_end, .little);
@@ -111,21 +124,26 @@ pub const ObjectRecord = struct {
     }
 };
 
+/// One entry of the key column, sorted by key: an object's key and its index.
 pub const KeyEntry = struct {
     key: u64,
     index: u32,
 
+    /// Decodes one entry.
     pub fn read(b: *const [key_size]u8) KeyEntry {
         return .{ .key = std.mem.readInt(u64, b[0..8], .little), .index = std.mem.readInt(u32, b[8..12], .little) };
     }
 };
 
+/// The header of one component table: the component's `nameId`, its `schemaId`, how many rows it has and the size of
+/// one row.
 pub const TableHeader = struct {
     name_id: u64,
     schema_id: u64,
     row_count: u32,
     stride: u32,
 
+    /// Decodes one table header.
     pub fn read(b: *const [table_header_size]u8) TableHeader {
         return .{
             .name_id = std.mem.readInt(u64, b[0..8], .little),

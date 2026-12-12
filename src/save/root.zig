@@ -21,6 +21,7 @@ pub const intOf = migrate.intOf;
 pub const floatOf = migrate.floatOf;
 pub const setNumber = migrate.setNumber;
 pub const Store = store.Store;
+/// Short name for `settings.Settings`.
 pub const Settings = settings.Settings;
 /// How far a loaded save can be trusted, and the key that signs saves: see `sign`.
 pub const Trust = sign.Trust;

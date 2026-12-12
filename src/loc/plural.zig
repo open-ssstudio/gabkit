@@ -13,6 +13,7 @@ const numfmt = @import("gk_numfmt");
 /// The six CLDR categories, in the order the blob stores them. `other` is every language's catch-all.
 pub const Category = enum(u3) { zero, one, two, few, many, other };
 
+/// The number of categories in `Category`.
 pub const category_count = 6;
 
 /// The number a rule looks at, as CLDR defines the operands of its decimal representation. The fraction digits are
@@ -29,6 +30,7 @@ pub const Operands = struct {
     /// `t`: `f` without trailing zeros.
     t: u64 = 0,
 
+    /// The operands of a whole number: only `i` is set, so it has no fraction digits. The sign is dropped.
     pub fn fromInt(value: i64) Operands {
         return .{ .i = @abs(value) };
     }
@@ -103,6 +105,7 @@ pub const Rules = struct {
     few: []const u8 = "",
     many: []const u8 = "",
 
+    /// The rule text of a category, empty when the language has no such category. Always empty for `other`.
     pub fn text(r: Rules, c: Category) []const u8 {
         return switch (c) {
             .zero => r.zero,

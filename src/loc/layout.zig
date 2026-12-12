@@ -1,4 +1,4 @@
-//! Locale blob v1 (`GKLC`) layout constants and little-endian field access. The format is documented in
+//! Locale blob (`GKLC`, versions 1 and 2) layout constants and little-endian field access. The format is documented in
 //! docs/formats/loc.md. Readers never cast the blob to a struct, so it needs no particular alignment.
 
 const std = @import("std");
@@ -22,6 +22,7 @@ pub const links_prefix_size = 8;
 pub const variants_prefix_size = 40;
 /// A plural record: the count argument (u8) and three zero bytes, then one form per category the locale has.
 pub const variant_header_size = 4;
+/// The size of one form in a plural record (see `form` for its fields).
 pub const form_size = 20;
 
 /// Header field offsets.

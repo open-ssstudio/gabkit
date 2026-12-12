@@ -23,6 +23,7 @@ pub const Sample = struct {
     server_s: ?i64 = null,
 };
 
+/// Settings for `Calendar.observe`.
 pub const Options = struct {
     /// How far the wall clock may differ from the monotonic clock before it counts as set: network time corrections and
     /// rounding stay below it.
@@ -42,7 +43,9 @@ pub const Verdict = enum(u8) {
     set_forward,
 };
 
+/// What `Calendar.observe` learned from one sample.
 pub const Observation = struct {
+    /// Whether the device clock looked right, set back or set forward.
     verdict: Verdict,
     /// Trusted seconds since the previous sample: what an offline reward counts. Never negative; 0 for the first.
     elapsed_s: i64,
@@ -54,6 +57,7 @@ pub const Observation = struct {
 
 /// The calendar. Plain data with a default for every field: it can sit in a World and be saved as it is.
 pub const Calendar = struct {
+    /// True once the calendar has taken a sample. The readings mean nothing before that.
     seen: bool = false,
     /// Trusted unix seconds at the last sample. It only moves forward, except to meet a server time. It is not the wall time: it
     /// is the first sample's time plus every second paid since, so it can lag or lead the wall clock until a server sample sets
@@ -67,8 +71,11 @@ pub const Calendar = struct {
     /// The highest wall clock any sample showed. Server time never changes it. Without a boot clock to check against, only the
     /// wall clock rising above it pays.
     wall_high: i64 = 0,
+    /// The device's time zone at the last sample, in seconds east of UTC.
     utc_offset_s: i32 = 0,
+    /// The boot clock at the last sample (`Sample.boot_s`), 0 when there was none.
     boot_s: i64 = 0,
+    /// The boot the last sample came from (`Sample.boot_id`).
     boot_id: u64 = 0,
 
     /// The trusted local day number (days since 1970-01-01). Use it for daily resets: `cal.day() > stored_day` means a new day.
@@ -90,7 +97,8 @@ pub const Calendar = struct {
         return @max((c.day_high +| 1) *| date.seconds_per_day -| (c.now +| c.utc_offset_s), 1);
     }
 
-    /// Takes the host's latest sample.
+    /// Takes the host's latest sample, moves the trusted time and day forward by what it can trust, and says what it saw.
+    /// Call it with every `Event.clock`, in the order they arrive.
     pub fn observe(c: *Calendar, s: Sample, o: Options) Observation {
         const was_seen = c.seen;
         var obs: Observation = .{ .verdict = .first, .elapsed_s = 0, .skew_s = 0, .new_day = false };
