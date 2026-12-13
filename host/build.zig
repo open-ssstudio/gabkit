@@ -1836,6 +1836,34 @@ pub fn build(b: *std.Build) void {
     b.step("consumer-check-step", "Run tests/consumer's `zig build check` (addGame's compile-only dev build, and with check_step = null under its own check) and check that its step list has check and gk-prof-bin").dependOn(&consumer_steps.step);
     cross.dependOn(&consumer_steps.step);
     if (b.graph.host.result.os.tag == .macos) addIosExample(b, effekseer);
+    // The iOS host compiles on every machine (docs/host.md "Compile check on Linux"): Zig reaches iOS-only bodies only in an iOS
+    // build, and without an SDK `cross` used to have none, so a broken iOS path shipped. `tests/ios_check.zig` reaches them all.
+    // An archive, never linked; with no SDK it builds against Zig's Darwin headers, and `ios_optin.c` goes in beside it
+    // (on a Mac it is in the iOS SDL library, with the Objective-C bridge that needs the SDK).
+    {
+        const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
+        const ios_check = b.step("ios-check", "Compile the iOS host and every iOS-only entry point (no SDK needed; part of `cross`)");
+        for ([_]std.builtin.OptimizeMode{ cross_optimize, .debug }, [_]?bool{ agent_control, true }) |mode, control| {
+            const ios = addHost(b, ios_target, mode, effekseer, control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false) orelse return;
+            const lib = b.addLibrary(.{
+                .name = "gk_ios_check",
+                .linkage = .static,
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("tests/ios_check.zig"),
+                    .target = ios_target,
+                    .optimize = mode,
+                    .strip = cross_strip,
+                    .imports = &.{.{ .name = "gk_host", .module = ios.host }},
+                }),
+            });
+            if (Ios.sdkPath(b, ios_target)) |sdk| {
+                Ios.addSdkPaths(lib.root_module, sdk);
+                lib.setLibCFile(Ios.libcFile(b, sdk));
+            } else lib.root_module.addCSourceFile(.{ .file = b.path("src/ios_optin.c") });
+            ios_check.dependOn(&lib.step);
+        }
+        cross.dependOn(ios_check);
+    }
     if (b.graph.environ_map.get("IOS_SDKROOT")) |_| {
         const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
         for ([_]std.builtin.OptimizeMode{ cross_optimize, .debug }, [_]?bool{ agent_control, true }, 0..) |mode, control, pass| {
@@ -3005,12 +3033,16 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     translate.addIncludePath(source.path("include"));
     if (android) Android.init(b, target).addTranslateHeaders(translate);
     // On a Mac with Xcode the SDK comes from `xcrun` (`sdl_ios.zig` adds its paths where they are needed, and Zig's own Darwin libc
-    // headers cover the host's C files). Elsewhere IOS_SDKROOT names it and its headers are added by hand.
+    // headers cover the host's C files). Elsewhere IOS_SDKROOT names it and its headers are added by hand; without it Zig's own
+    // Darwin headers stand in, enough to compile the Zig and C of the host (the `ios-check` step of `cross`), not to link it.
     const ios_on_mac = ios and Ios.sdkPath(b, target) != null;
-    if (ios and !ios_on_mac) {
-        const sdk = b.graph.environ_map.get("IOS_SDKROOT") orelse @panic("Set IOS_SDKROOT to the iPhoneOS SDK");
-        translate.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
-    }
+    const ios_headers: ?std.Build.LazyPath = if (!ios or ios_on_mac)
+        null
+    else if (b.graph.environ_map.get("IOS_SDKROOT")) |sdk|
+        .{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) }
+    else
+        std.Build.LazyPath.zig_lib.path(b, "libc/include/any-darwin-any");
+    if (ios_headers) |headers| translate.addSystemIncludePath(headers);
     const host = b.createModule(.{
         .root_source_file = b.path("root.zig"),
         .target = target,
@@ -3044,10 +3076,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     host.addCSourceFile(.{ .file = b.path("src/gpu/image.c"), .flags = decoderCFlags(optimize) });
     host.addCSourceFile(.{ .file = b.path("src/audio/vorbis.c"), .flags = decoderCFlags(optimize) });
     host.addCSourceFile(.{ .file = b.path("src/hw_rseq.c") });
-    if (ios and !ios_on_mac) {
-        const sdk = b.graph.environ_map.get("IOS_SDKROOT").?;
-        host.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
-    }
+    if (ios_headers) |headers| host.addSystemIncludePath(headers);
     if (!ios) {
         host.addSystemIncludePath(source.path("src/video/khronos"));
         host.addCSourceFile(.{ .file = b.path("src/vulkan_probe.c") });
