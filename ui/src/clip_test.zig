@@ -174,7 +174,9 @@ test "every clip rule reports the clip, track and block it breaks" {
         .{ ".clips = .{ .a = .{ .length = 1, .marks = .{ .x = \"z\" } } }", "no mark 'z'" },
         .{ ".clips = .{ .a = .{ .length = 1, .tracks = .{.{ \"Nope\", .alpha, .{.{ .to = 1 }} }} } }", "no node 'Nope'" },
         .{ ".clips = .{ .a = .{ .length = 1, .tracks = .{.{ \"\", .alpha, .{.{ .at = 0.5, .dur = 1, .to = 1 }} }} } }", "clip 'a', track '' .alpha, block 0: runs from 0.5 to 1.5 s" },
-        .{ ".clips = .{ .a = .{ .length = 1, .tracks = .{.{ \"\", .alpha, .{ .{ .dur = 0.5, .to = 1 }, .{ .at = 0.25, .to = 2 } } }} } }", "block 1: overlaps the tween of clip 'a', track '' .alpha, block 0" },
+        .{ ".clips = .{ .a = .{ .length = 1, .tracks = .{.{ \"\", .alpha, .{ .{ .dur = 0.5, .to = 1 }, .{ .at = 0.25, .to = 2 } } }} } }", "block 1: starts at 0.25s, before the tween of clip 'a', track '' .alpha, block 0 ends at 0.5s; a track plays one tween at a time: start it at 0.5 or later" },
+        .{ ".clips = .{ .a = .{ .length = 1, .tracks = .{.{ \"\", .alpha, .{ .{ .at = 0.5, .to = 0 }, .{ .at = 0.5, .dur = 0.5, .to = 2 } } }} } }", "block 1: starts at 0.5s like the tween of clip 'a', track '' .alpha, block 0; a track plays one tween at a time: drop a step at that time and give the tween its value as `from`" },
+        .{ ".clips = .{ .a = .{ .length = 1, .tracks = .{.{ \"\", .alpha, .{.{ .dur = 1, .from = -0, .to = 1 }} }} } }", "'-0' is ambiguous: write 0, or -0.0" },
         .{ ".clips = .{ .a = .{ .length = 1, .tracks = .{ .{ \"\", .alpha, .{.{ .to = 1 }} }, .{ \"\", .alpha, .{.{ .to = 2 }} } } } }", "the clip already has this track" },
         .{ ".clips = .{ .a = .{ .length = 1, .tracks = .{ .{ \"\", .scale, .{.{ .to = 1 }} }, .{ \"\", .scale_x, .{.{ .to = 2 }} } } } }", "write the same value of one node" },
         .{ ".clips = .{ .a = .{ .length = 1, .tracks = .{.{ \"\", .alpha, .{.{ .to = 300 }} }} } }", "alpha must be 0 to 255" },
@@ -223,6 +225,13 @@ test "every clip rule reports the clip, track and block it breaks" {
             return error.TestUnexpectedResult;
         };
     }
+}
+
+test "a negative zero written -0.0 bakes" {
+    var b = try bakeSource(screen(".clips = .{ .a = .{ .length = 1, .tracks = .{.{ \"\", .offset_x, .{.{ .dur = 1, .from = -0.0, .to = 1 }} }} } }"));
+    defer b.deinit();
+    try std.testing.expectEqual(@as(usize, 0), b.errors().len);
+    try std.testing.expectEqual(@as(f32, 0), b.model.?.blocks[0].from[0]);
 }
 
 test "uses nest at most four deep" {
@@ -731,7 +740,12 @@ test "the reader rejects forged clip records" {
         model.blocks = m.blocks;
         model.clip_keys = m.keys;
         model.pivots = m.pivots;
-        const bytes = try uib.write(gpa, model);
+        // The compact block records follow the tracks, so a model whose tracks do not tile the blocks in order, or whose
+        // blocks have values past their track's lanes, cannot be written at all.
+        const bytes = uib.write(gpa, model) catch |err| {
+            try std.testing.expectEqual(error.InvalidModel, err);
+            continue;
+        };
         defer gpa.free(bytes);
         _ = uib.read(gpa, a, bytes) catch |err| {
             try std.testing.expectEqual(error.BadUiBinary, err);

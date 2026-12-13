@@ -808,3 +808,94 @@ test "cues the game does not take within the frame are dropped, and a full queue
     try testing.expectEqual(@as(usize, clip.cue_capacity), s.takeClipCues().len);
     try testing.expectEqual(@as(u64, 4), s.runtime.clips.cues_dropped);
 }
+
+test "a clip's length: one pass or its then chain, by handle or by name" {
+    const f = try Fixture.init(a, &.{reduced_source});
+    defer f.deinit();
+    const s = &f.screen;
+    try approx(0.5, s.clipLengthNamed("chain", null, .pass).?);
+    try approx(1.5, s.clipLengthNamed("chain", null, .chain).?);
+    try testing.expectEqual(std.math.inf(f32), s.clipLengthNamed("ping", null, .chain).?);
+    try testing.expect(s.clipLengthNamed("nope", null, .pass) == null);
+    const h = try s.play(ReducedClip.chain, .{});
+    try approx(1.5, s.clipLength(h, .chain).?);
+    // Once the chain moves on, the handle measures the clip it plays now.
+    _ = s.step(0.6);
+    try approx(1, s.clipLength(h, .pass).?);
+    _ = s.stop(h, true);
+    try testing.expect(s.clipLength(h, .pass) == null);
+    // Under reduced motion the handle measures the variant, and the name the authored clip.
+    s.setReducedMotion(true);
+    try testing.expect(s.reducedMotion());
+    const calm = try s.play(ReducedClip.open, .{});
+    try approx(0.2, s.clipLength(calm, .pass).?);
+    try approx(1, s.clipLengthNamed("open", null, .pass).?);
+}
+
+test "a looping clip's chain never ends" {
+    const f = try Fixture.init(a, &.{ source, card });
+    defer f.deinit();
+    try approx(0.5, f.screen.clipLengthNamed("idle", null, .pass).?);
+    try testing.expectEqual(std.math.inf(f32), f.screen.clipLengthNamed("drop", null, .chain).?);
+    try approx(0.4, f.screen.clipLengthNamed("lift", null, .chain).?);
+}
+
+test "under reduced motion the handle of a clip that jumped to its end stays valid until the game stops it" {
+    const f = try Fixture.init(a, &.{reduced_source});
+    defer f.deinit();
+    const s = &f.screen;
+    s.setReducedMotion(true);
+    const h = try s.play(ReducedClip.plain, .{});
+    try testing.expectEqual(clip.Status.held, s.clipStatus(h).?);
+    // Another clip takes its only value: a clip that ended by playing would be freed, this one holds.
+    _ = try s.play(ReducedClip.many, .{});
+    try testing.expectEqual(clip.Status.held, s.clipStatus(h).?);
+    try s.pause(h);
+    try s.seek(h, 0.5, .{});
+    try testing.expectEqual(clip.Status.paused, s.clipStatus(h).?);
+    try s.seek(h, 1, .{});
+    try testing.expect(s.stop(h, true));
+    try testing.expect(s.clipStatus(h) == null);
+}
+
+test "a clip played with ignore_reduced_motion plays as authored under reduced motion" {
+    const f = try Fixture.init(a, &.{reduced_source});
+    defer f.deinit();
+    const s = &f.screen;
+    const box = f.node("Box");
+    s.setReducedMotion(true);
+    const h = try s.play(ReducedClip.plain, .{ .ignore_reduced_motion = true });
+    try testing.expectEqual(clip.Status.playing, s.clipStatus(h).?);
+    try approx(0, box.paint.dx);
+    try testing.expect(s.pollClipEvent() == null);
+    try s.pause(h);
+    try s.seek(h, 0.5, .{});
+    try approx(10, box.paint.dx);
+    // A clip with a variant plays itself, not the variant.
+    const open = try s.play(ReducedClip.open, .{ .ignore_reduced_motion = true });
+    try approx(1, s.clipLength(open, .pass).?);
+    try approx(-100, box.paint.dy);
+}
+
+test "a clip that reduced motion pinned at its end stays pinned over a hot reload" {
+    const f = try Fixture.init(a, &.{reduced_source});
+    defer f.deinit();
+    const s = &f.screen;
+    s.setReducedMotion(true);
+    const h = try s.play(ReducedClip.plain, .{});
+    // `many`, played with the switch off, takes the pinned clip's only value.
+    s.setReducedMotion(false);
+    _ = try s.play(ReducedClip.many, .{});
+    var carried: [4]clip.Carried = undefined;
+    var released: [8]clip.Released = undefined;
+    const taken = clip.takeForReload(&s.runtime, &carried, &released);
+    try testing.expectEqual(@as(usize, 2), taken.carried);
+    try testing.expect(carried[0].pinned and !carried[1].pinned);
+    var fresh = try tree.Tree.init(a, s.runtime.model, "Hud", null);
+    defer fresh.deinit();
+    for (carried[0..taken.carried]) |c| try testing.expect(clip.carryTo(&fresh, c, 0));
+    // A later writer of the same value frees a held clip that owns nothing, but not a pinned one.
+    _ = try clip.play(&fresh, @intFromEnum(ReducedClip.many), .{});
+    try testing.expectEqual(clip.Status.held, clip.statusOf(&fresh, h).?);
+    try testing.expect(clip.stop(&fresh, h, true));
+}

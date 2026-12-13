@@ -746,9 +746,13 @@ test "the reader rejects forged material records" {
     {
         var forged = model;
         const tracks = try a.dupe(uib.Track, model.tracks);
-        tracks[0].param = uib.materialParam(62, 1);
+        // Past the 48 bytes the shine shader uses.
+        tracks[0].param = uib.materialParam(48, 1);
         forged.tracks = tracks;
         try expectRejected(forged);
+        // Not on a word: the writer cannot tell the track's lanes, so it refuses the model (and a reader the bytes).
+        tracks[0].param = uib.materialParam(62, 1);
+        try testing.expectError(error.InvalidModel, uib.write(testing.allocator, forged));
     }
     {
         // A material track on a node with no material.

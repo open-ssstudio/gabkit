@@ -68,6 +68,7 @@ once code holds pointers to them.
   retain their last laid-out geometry. `screen.commands` returns the subtree's half-open range in the
   current display list, including its scissor commands. Call `frame` after mutations before reading the range.
 - `ui-bake --emit-zig FILE` emits `screens` and `components` with the document names as Zig declarations.
+- `ui-bake --stats` prints the bytes each record array takes in the baked file and the bytes of each document's clips.
   A content hash covering the whole `.uib`, including the schema, is checked on creation and binding.
   A `structure_hash` constant covers only what typed code depends on, for [hot reload](#hot-reload).
   A generated `nodes(&screen)` accessor returns typed handles by baked ordinal. For example,
@@ -1640,8 +1641,22 @@ as `scale` with `scale_x` or `offset` with `offset_y`.
 | wobble | `wobble = .{ .amount, .hz, .fade? }` | A plain sine added to the value, with `fade = .in` or `.out` over the block (default `.none`) |
 
 Oscillations need `dur`, and do not apply to `tint`, `visible` or `parent_axes`. Tweens on one track cannot overlap, and two cannot start
-at the same time; oscillations may overlap anything. Every oscillation is written in `hz` and fades in or out with `fade`,
-one way for each thing.
+at the same time; oscillations may overlap anything. A tween may start exactly when the one before it ends. Times computed
+by a script can miss that by a rounding error: round them to a few decimals in the same way, or start the next tween at
+the previous one's `at + dur`. A step and a tween at one time also count as two tweens starting together: drop the step
+and give the tween that `from`. Every oscillation is written in `hz` and fades in or out with `fade`, one way for each
+thing.
+
+**Before the first block.** From the clip's start to its first tween, a track holds where that tween starts: its `from`,
+or the node's value when the clip started if the tween captures. This is how Godot's AnimationPlayer and Unity's
+animation curves treat the time before the first key, so a track needs no step at 0 to hold a tween's start. A step is
+different: it marks the moment a value changes, so before a first step the track holds its base (the node's value when
+the clip started for a property, rest for a paint target). A track that must show another value before its first step,
+such as a node hidden until it appears, keys that value with a step at 0. Oscillations add to the value only while
+they run.
+
+**Numbers.** `.ui.zon` is Zig's ZON, which refuses the integer literal `-0`. Write `0`, or `-0.0` when a negative zero is
+meant (both mean zero). A generator that rounds should print floats with a decimal point.
 
 **Uses.** `.{ .clip, .on, .at?, .stagger? }` plays another clip of the document on one node, or on a list of nodes, row `i`
 starting `i * stagger` seconds after `at`. The bake expands uses into plain tracks, so the player never sees them. Uses
@@ -1666,7 +1681,7 @@ plays as a cue ("Cue keys" below).
 document's instance (the indices the generated bindings use), merges every block of one node and target into one track,
 sorts tracks by node then target, blocks by start and keys by time, and resolves the `from` of each tween (or marks the
 first one to capture the value at play). Every rule above fails the bake with a message that names the clip, track and
-block. The records are fixed-size and flat, with no names or pointers ([ui-bin.md](formats/ui-bin.md) v13); a document's
+block. The records are flat, with no names or pointers, and a block keeps only the fields its kind uses ([ui-bin.md](formats/ui-bin.md) v13); a document's
 clip and event names are kept beside them for the bindings and hot reload. An extending component does not inherit its
 base's clips.
 
@@ -1694,8 +1709,13 @@ _ = screen.stop(h, true);                                // stop and put back th
 name, for tools without bindings. `Options` sets `start_at` (seconds), `speed` (negative plays backwards), `loops` (null
 keeps the clip's own; 0 repeats for ever) and `on`, the root node of a component instance or runtime item whose
 document's clip to play. A handle then takes `pause`, `unpause` (`resume` is a Zig keyword), `seek`, `setSpeed`, `reverse`,
-`skip` (jump to the end, reporting the keys in between marked `skipped`), `stop(restore)`, `clipTime` and `clipStatus`.
-A stale handle returns `error.InvalidHandle` (null or false for the queries and `stop`).
+`skip` (jump to the end, reporting the keys in between marked `skipped`), `stop(restore)`, `clipTime`, `clipStatus` and
+`clipLength(h, span)`: one pass (`.pass`) of the clip the handle plays now, or until its `then` chain ends (`.chain`,
+infinity when the chain loops or comes back to a clip). `clipLengthNamed(name, on, span)` gives a clip's authored length
+before it plays. A stale handle returns `error.InvalidHandle` (null or false for the queries and `stop`). A handle stays
+valid until the game stops the clip or plays it again, or the clip ends by playing with nothing left to hold (another
+writer took every value it keys), or a full table gives the slot of a clip that ended to a new one
+(`clip.Handle`).
 
 **Evaluation.** A clip's pose is a pure function of its time: stepping to a time and seeking to it write the same values,
 and a shake draws from GabKit's `Rng` seeded by the block and the sample, so it repeats on every run and seek. Rings are
@@ -1703,7 +1723,7 @@ and a shake draws from GabKit's `Rng` seeded by the block and the sample, so it 
 curves. Clips run on the screen's own track table, not through `gk_motion.Motions`. Each track keeps a cursor on its
 current block and on its first running oscillation, and each player a cursor on its keys in either direction, so a frame
 walks no block or key lists; a track writes its node only when its value changed, and a track before its first block or
-after its last one writes nothing at all. Paint targets compose into `PaintTransform` (scale and
+after its last one holds a constant value ("Before the first block" above), which it writes once and not again each frame. Paint targets compose into `PaintTransform` (scale and
 squash together, about the clip's pivot) and never lay the screen out; property targets go through the same validated
 write as `Screen.set`.
 
@@ -1755,7 +1775,13 @@ are cancelled.
   game that waits for `.done` needs no second path.
 - **A clip without one** jumps to its end at once, with the clips of its `then` chain, and holds there. Its keys are reported as
   `skipped` and its `ended` event arrives. A skipped key raises no cue: a jump would otherwise fire every sound and haptic of
-  the clip in one frame. A game that needs one sound for the outcome gives the clip a `reduced` variant with that key.
+  the clip in one frame. A game that needs one sound for the outcome gives the clip a `reduced` variant with that key. The
+  handle `play` returned stays valid: the jumped clip holds until the game stops it or plays it again, even when another
+  writer takes its values (an ordinary clip that ended by playing is freed then), so `pause`, `seek` and `stop` work on it,
+  and a `seek` to a time between its start and its end pauses it there.
+- **A clip the game poses itself** (paused, then `seek` to the game's own clock, which already follows the player's motion
+  setting) is played with `.ignore_reduced_motion = true`: it plays as authored, with no variant and no jump.
+  `Screen.reducedMotion()` reads the switch.
 - **State transitions** apply at once, and a state that plays a clip follows the two rules above (a node the state hides stays
   visible for the variant's length, and not at all after a jump). **Bound motions** (`bindMotion`, `tweenTo`) jump to their end at the
   next `applyMotions`; an endless one (a pulse, a sheen) is cancelled and its target goes back to the value it had when the

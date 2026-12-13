@@ -2,12 +2,23 @@
 
 ## Unreleased
 
+### Added
+
+- **Clip length.** `Screen.clipLength(handle, span)` gives the length of the clip a handle plays now, and `Screen.clipLengthNamed(name, on, span)` the authored length of a clip by name. `span` is `.pass` (one pass) or `.chain` (until its `then` chain ends, infinity when the chain loops). A game no longer seeks to the end to find it.
+- **Clips a game poses itself.** `clip.Options.ignore_reduced_motion` plays a clip's own motion under reduced motion, with no `reduced` variant and no jump to its end, for a clip the game drives with `seek` against its own clock. `Screen.reducedMotion()` reads the screen's switch.
+- `ui-bake --stats` prints the bytes of each record array of the baked file and of each document's clips.
+
 ### Changed
 
 - **`engine.ui` steps the screens it paints.** Its `frame` hook calls `Screen.step` by the frame time on every attached screen, before the game's `frame`, so a looping clip, a state transition or a text effect moves with no game code. `Options.step = false` at `attach` leaves a screen to a game that steps it itself; the plugin logs a warning when a screen is also stepped outside it. Stepping is on by default (owner decision GKIT-D294), and it runs before the game's `frame`, so before a game's `applyMotions` there. It does not step while history replays or holds the past. A clip the game poses by `seek` is paused and does not move. See `docs/engine.md` and `docs/migrations/0.3.0.md`.
+- **Smaller baked clips.** A `.uib` v13 block record keeps only the fields its kind uses, and its values only its track's lanes: a one-lane tween takes 20 bytes instead of 72 and a step 12. resss05's blocks went from 335 KB to 83 KB, the clip records of its chest and pull screens from 399 KB to 150 KB, and its `game.uib` from 5.93 MB to 5.68 MB (`docs/formats/ui-bin.md`). Playing costs the same. v13 is in no stable release, so it stays v13 with a new schema id: screens bake again, and a blob baked by the public `v0.3.0-rc.1` fails to load with `error.SchemaMismatch` until it is baked again.
+- The bake error for two tweens of one track that overlap or start together says when the earlier one ends and how to fix it.
+- The ZON error for `-0` says to write `0` or `-0.0`.
 
 ### Fixed
 
+- Under reduced motion, a clip without a `reduced` variant that `play` jumped to its end now holds there until the game stops it, even when another writer takes its values, so the handle `play` returns always works with `pause`, `seek` and `stop`.
+- `docs/ui-stack.md` said a track writes nothing before its first block. It holds its first tween's start (`from`, or the captured value) from the clip's start, as Godot and Unity do, and the value from before a first step until that step. The docs now say so.
 - iOS compiles again: `host/src/keyboard.zig` freed SDL's window list without the pointer cast iOS needs.
 - `zig build cross` in `host/` now compiles the iOS host on every machine, without the iPhoneOS SDK, against Zig's own Darwin headers. It compiles an engine game's exported callbacks and every iOS-only entry point (keyboard, share sheet, haptics, reduced motion, notifications with `ios_optin.c`, StoreKit, Keychain and Game Center). It only compiles them: the archive is never linked, so the weak and strong pairing of `gk_ios_notifications_enabled` stays covered by `test-ios-optin`. Without the SDK, iOS was left out of `cross`, which is how the keyboard bug got into 0.3.0-rc.1 (`docs/host.md` "Compile check on Linux").
 
