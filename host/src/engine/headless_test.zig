@@ -2438,3 +2438,44 @@ test "engine ui: each frame steps the attached screens by the frame time, so a l
     try testing.expect(ui.slots.items[0].stepped_twice);
     try testing.expect(!ui.slots.items[1].stepped_twice);
 }
+
+/// A game whose `frame` polls the clip events of one screen, as a game reacting to a clip's end does.
+const ClipEventGame = struct {
+    pub const config = Probe.config;
+    pub const World = Probe.World;
+    var screen: ?*host.ui.Screen = null;
+    var ended: u32 = 0;
+    pub fn plugins(app: *engine.App) !void {
+        try app.add(engine.defaults);
+    }
+    pub fn start(_: *World, _: *engine.Ctx) !void {}
+    pub fn tick(_: *World, _: *engine.Ctx) !void {}
+    pub fn frame(_: *World, _: *engine.Ctx) !void {
+        while (screen.?.pollClipEvent()) |ev| {
+            if (ev.kind == .ended) ended += 1;
+        }
+    }
+};
+
+test "engine ui: the game's frame reads the clip events of the plugin's step in the same frame" {
+    var fixture: ClipFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var screen = try fixture.project.create(testing.allocator, "Hud", .{ .pixels = .{ 100, 200 } });
+    defer screen.deinit();
+    const loop = try testing.allocator.create(Loop(ClipEventGame));
+    defer testing.allocator.destroy(loop);
+    try loop.setup(testing.allocator, null, &.{}, .{ .hz = 10 });
+    defer loop.teardown();
+    var ctx = loop.core.context();
+    try ctx.get(engine.ui).?.attach(&ctx, &screen, .{});
+    ClipEventGame.screen = &screen;
+    defer ClipEventGame.screen = null;
+    ClipEventGame.ended = 0;
+    _ = try screen.playNamed("drop", .{});
+    try loop.frameOnce(.{ 100, 200 }, 0, 0.5);
+    try testing.expectEqual(@as(u32, 0), ClipEventGame.ended);
+    // The step that ends the one-second clip runs first, so the game's frame of that same frame sees the end.
+    try loop.frameOnce(.{ 100, 200 }, 0, 0.5);
+    try testing.expectEqual(@as(u32, 1), ClipEventGame.ended);
+}

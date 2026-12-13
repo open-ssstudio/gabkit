@@ -296,6 +296,12 @@ _ = screen.applyMotions();
 _ = screen.step(dt_real);                               // state transitions
 ```
 
+**Under the engine.** `engine.ui` steps every screen attached to it in its `frame` hook, before the game's `frame`
+(docs/engine.md, `engine.ui`), so a game there runs `bank.step` and `applyMotions` in its `frame`, after the screen's step:
+the order is step, then the bound motions. That only matters when a state transition and a bound motion write the same
+property of a node (the one written last wins). A game that needs the order above keeps its own `Screen.step` after
+`applyMotions` and attaches the screen with `.step = false`.
+
 **Targets** (`motion_bind.Target`):
 
 | Target | Value | Relayout |

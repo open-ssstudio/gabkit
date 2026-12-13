@@ -32,7 +32,8 @@ pub const Options = struct {
     /// Whether the plugin advances the screen: `Screen.step(ctx.frame_dt)` in its `frame` hook, before the game's `frame`,
     /// so transitions, clips and text effects move with no game code, and the game's `frame` reads that step's clip events
     /// and cues. False leaves the screen to a game that calls `Screen.step` itself (by its own clock): stepping both ways
-    /// plays it twice as fast, and the plugin logs a warning once when it sees that. A clip the game poses by `seek` is
+    /// plays it twice as fast, and the plugin logs a warning once when it sees the screen stepped (or its effect clock moved
+    /// forward, as `setFxClock` can) outside the plugin. A clip the game poses by `seek` is
     /// paused, and a step never moves a paused clip, so it needs neither.
     step: bool = true,
 };
@@ -148,7 +149,7 @@ pub fn frame(s: *State, ctx: *Ctx) !void {
         if (slot.clock) |clock| if (runtime.fx_clock > clock and !slot.stepped_twice) {
             slot.stepped_twice = true;
             const label = slot.options.name orelse "(unnamed)";
-            hostlog.line(.warn, "engine: ui screen '%.*s' is stepped by the game and by the ui plugin, so it moves too fast; attach it with .step = false or drop the game's Screen.step", .{ @as(c_int, @intCast(label.len)), label.ptr });
+            hostlog.line(.warn, "engine: ui screen '%.*s' was stepped (or its effect clock moved forward) outside the ui plugin, which steps it too, so it moves too fast; attach it with .step = false or drop the game's Screen.step", .{ @as(c_int, @intCast(label.len)), label.ptr });
         };
         _ = slot.screen.step(ctx.frame_dt);
         slot.clock = runtime.fx_clock;
