@@ -1678,7 +1678,7 @@ A component with clips also gets `Nodes.play(clip, options)`, which plays the cl
 
 ```zig
 const h = try screen.play(ui_hud.Clip.open, .{});      // the screen's own clip
-_ = screen.step(dt);                                     // every frame: transitions and clips
+_ = screen.step(dt);                                     // every frame: transitions and clips (engine.ui does it, below)
 while (screen.pollClipEvent()) |ev| switch (ev.kind) {
     .key => if (ev.event == @intFromEnum(ui_hud.Event.land)) audio.play(.thud),
     .ended => {},
@@ -1687,6 +1687,8 @@ try card.play(ui_card.Clip.pop, .{});                    // a component's clip o
 try screen.seek(h, 0.5, .{});                            // scrub; keys are reported only with .events = true
 _ = screen.stop(h, true);                                // stop and put back the authored values
 ```
+
+**Who steps a screen.** Something must call `Screen.step` once per frame, or nothing that moves with time moves, a looping clip included. Under the engine, `engine.ui` steps every screen attached to it by the frame time, before the game's `frame`, which then reads the clip events and cues; attach a screen with `.step = false` when the game steps it itself, never both (docs/engine.md, `engine.ui`). A game on the plain host, and a screen not attached to the plugin, steps it itself.
 
 `Screen.play(clip, options)` takes a generated `Clip` (or its integer id) and returns a `clip.Handle`; `playNamed` takes the
 name, for tools without bindings. `Options` sets `start_at` (seconds), `speed` (negative plays backwards), `loops` (null
