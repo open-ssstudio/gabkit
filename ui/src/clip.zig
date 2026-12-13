@@ -48,7 +48,10 @@ pub const Cue = struct {
     haptic: u32,
 };
 
-/// A playing clip. Stale once the clip is stopped, ends without anything to hold, or is played again.
+/// A playing clip. A handle `play` returns works with `pause`, `seek`, `stop` and the other calls until the game stops the
+/// clip or plays it again, or the clip ends by playing (`step`, `skip`) with nothing left to hold, or another writer
+/// takes every value of a clip that ended, or a full table gives the slot of a clip that ended to a new one. Then it is
+/// stale. A clip that reduced motion jumps to its end at `play` holds there until stopped (`clip.play`).
 pub const Handle = extern struct {
     /// The player slot in the tree's clip table.
     slot: u32 = 0,
@@ -69,6 +72,18 @@ pub const Options = struct {
     /// Plays a clip of the component instance or runtime item whose root node this is (its document's clips, the ids of
     /// its generated `Clip`), not of the screen. Null plays the screen's own clip.
     on: ?Id = null,
+    /// Plays the clip's own motion even with reduced motion on: no `reduced` variant and no jump to its end. For a clip the
+    /// game poses with `seek` against its own clock, which already follows the player's motion setting.
+    ignore_reduced_motion: bool = false,
+};
+
+/// How much of a clip `Screen.clipLength` measures.
+pub const Span = enum {
+    /// One pass of the clip, without the clips its `then` chain plays after it.
+    pass,
+    /// The clip and every clip its `then` chain plays after it, one pass each: how long until the chain ends. Infinity
+    /// when a clip of the chain loops or the chain comes back to a clip it played. `Options.loops` is not counted.
+    chain,
 };
 
 /// Errors of the clip calls (`Screen.play`, `seek`, `pause` and the others).
@@ -201,6 +216,9 @@ const Player = struct {
     category: ?[]const u8 = null,
     /// Entries of the player's restore list (`Table.orphans`).
     orphan_len: u32 = 0,
+    /// Reduced motion jumped the clip to its end at `play`: it holds there even with no value left to hold, so the
+    /// handle `play` returned stays valid until the game stops it.
+    pinned: bool = false,
 };
 
 /// The clip players of one tree with their event, burst and cue queues. The tree keeps it as `Tree.clips`; games use it
@@ -794,7 +812,7 @@ pub fn releaseParam(t: *Tree, node: Id, bits: u32, param: u32, except: ?usize) v
             if (o.node == local and takes(bits, param, o.target, o.param)) o.owned = false;
             owned = owned or o.owned;
         }
-        if (!owned and p.status == .held) free(table, slot);
+        if (!owned and p.status == .held and !p.pinned) free(table, slot);
     }
 }
 
@@ -981,7 +999,7 @@ fn finish(t: *Tree, slot: usize, forwards: bool) bool {
         return true;
     }
     p.status = .held;
-    if (!ownsAny(t, slot)) free(table, slot);
+    if (!p.pinned and !ownsAny(t, slot)) free(table, slot);
     return false;
 }
 
@@ -1051,7 +1069,10 @@ fn advance(t: *Tree, slot: usize, delta: f32) void {
 ///
 /// With reduced motion on (`Tree.setReducedMotion`) the clip's `reduced` variant plays in its place, as a clip like any
 /// other (its events carry its own clip id). A clip without one jumps to its end at once, along with the clips of its
-/// `then` chain: its keys are reported as skipped and raise no cues, and the handle may be stale on return.
+/// `then` chain: its keys are reported as skipped and raise no cues, and it holds at its end (`.held`) until the game
+/// stops it or plays it again, even when another writer takes its values. The handle is valid on return either way, so
+/// `pause`, `seek` and `stop` work on it; a `seek` back short of the end pauses it there. `options.ignore_reduced_motion`
+/// plays the clip as if reduced motion were off.
 pub fn play(t: *Tree, id: u32, options: Options) Error!Handle {
     if (!std.math.isFinite(options.speed)) return error.InvalidArgument;
     if (options.start_at) |at| if (!std.math.isFinite(at)) return error.InvalidArgument;
@@ -1065,7 +1086,7 @@ pub fn play(t: *Tree, id: u32, options: Options) Error!Handle {
     if (id >= d.clip_names.len) return error.UnknownClip;
     var index = d.first_clip + id;
     var instant = false;
-    if (t.fx_reduced_motion) {
+    if (t.fx_reduced_motion and !options.ignore_reduced_motion) {
         const reduced = t.model.clips[index].reduced;
         if (reduced != uib.no_index) index = reduced else instant = true;
     }
@@ -1073,7 +1094,10 @@ pub fn play(t: *Tree, id: u32, options: Options) Error!Handle {
     start(t, slot, doc, base, d.first_clip + id, index, options);
     apply(t, slot);
     const h = t.clips.handleOf(slot);
-    if (instant) jumpToEnd(t, h);
+    if (instant) {
+        t.clips.players[slot].pinned = true;
+        jumpToEnd(t, h);
+    }
     return h;
 }
 
@@ -1299,6 +1323,27 @@ pub fn statusOf(t: *const Tree, h: Handle) ?Status {
     return t.clips.players[slot].status;
 }
 
+/// The length in seconds of the clip that plays now under the handle (the `then` clip after a chain moved on, the
+/// `reduced` variant when reduced motion played it), or null for a stale handle.
+pub fn lengthOfHandle(t: *const Tree, h: Handle, span: Span) ?f32 {
+    const slot = t.clips.find(h) orelse return null;
+    return lengthOf(t.model, t.clips.players[slot].clip, span);
+}
+
+/// The length in seconds of clip `index` (an index in `Model.clips`), as authored.
+pub fn lengthOf(model: uib.Model, index: u32, span: Span) f32 {
+    var c = model.clips[index];
+    if (span == .pass) return c.length;
+    var total: f32 = 0;
+    var hops: usize = 0;
+    while (!c.loop and hops < model.clips.len) : (hops += 1) {
+        total += c.length;
+        if (c.then == uib.no_index) return total;
+        c = model.clips[c.then];
+    }
+    return std.math.inf(f32);
+}
+
 /// The handle of the player whose clip `index` (an index in `Model.clips`) is the one it plays now, whether playing, paused
 /// or held, on `base` (0 for the screen's own clips), or null. After a `then` the player is the same one but its clip is the
 /// next, so the handle belongs to the `then` clip and the first clip has none: playing the first again restarts the chain
@@ -1365,6 +1410,8 @@ pub const Carried = struct {
     handle: Handle,
     /// The values another writer had taken from it (a bind, a direct write): the new player leaves them alone.
     released: []const Released,
+    /// Reduced motion jumped it to its end at `play`: it holds there until stopped.
+    pinned: bool = false,
 };
 
 /// What `takeForReload` found.
@@ -1420,6 +1467,7 @@ pub fn takeForReload(t: *Tree, out: []Carried, released: []Released) Taken {
             .passes = p.passes,
             .handle = table.handleOf(slot),
             .released = released[first..used],
+            .pinned = p.pinned,
         };
         taken.carried += 1;
     }
@@ -1486,6 +1534,7 @@ pub fn carryTo(t: *Tree, c: Carried, base: Id) bool {
     }
     p.passes = c.passes;
     p.status = c.status;
+    p.pinned = c.pinned;
     p.time = std.math.clamp(c.time, 0, t.model.clips[p.clip].length);
     p.key = moveKey(t.model.clips[p.clip].keys.of(uib.ClipKey, t.model.clip_keys), 0, p.time);
     apply(t, slot);

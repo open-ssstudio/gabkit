@@ -238,9 +238,15 @@ pub const Screen = struct {
 
     /// The reduced-motion switch for the whole screen (docs/ui-motion-standard.md "Reduced motion"): text effects that
     /// move or flash stand down, a clip plays its `reduced` variant or jumps to its end, state transitions apply at once
-    /// and bound motions jump to their end. Games and the engine's ui plugin set it from `host.accessibility`.
+    /// and bound motions jump to their end. Games and the engine's ui plugin set it from `host.accessibility`. A clip
+    /// played with `clip.Options.ignore_reduced_motion` plays as authored.
     pub fn setReducedMotion(s: *Screen, on: bool) void {
         s.runtime.setReducedMotion(on);
+    }
+
+    /// Whether reduced motion is on for this screen (`setReducedMotion`).
+    pub fn reducedMotion(s: *const Screen) bool {
+        return s.runtime.fx_reduced_motion;
     }
 
     /// Begin the effects of one text again (a typewriter starts from its first glyph).
@@ -359,6 +365,24 @@ pub const Screen = struct {
     /// Whether the clip is playing, paused or held at its end, or null for a stale handle (a stopped clip).
     pub fn clipStatus(s: *const Screen, h: clip.Handle) ?clip.Status {
         return clip.statusOf(&s.runtime, h);
+    }
+
+    /// The clip's length in seconds: one pass (`.pass`) or until its `then` chain ends (`.chain`, infinity when the
+    /// chain loops). It is the clip that plays now under the handle: the `then` clip once a chain moved on, the
+    /// `reduced` variant when reduced motion played it. Null for a stale handle.
+    pub fn clipLength(s: *const Screen, h: clip.Handle, span: clip.Span) ?f32 {
+        return clip.lengthOfHandle(&s.runtime, h, span);
+    }
+
+    /// The length in seconds of the clip `name` of `on` (null: the screen) as authored, with no `reduced` variant, or
+    /// null when there is no such clip. For a game that poses a clip against its own clock before it plays it.
+    pub fn clipLengthNamed(s: *const Screen, name: []const u8, on: ?Id, span: clip.Span) ?f32 {
+        const doc = s.clipDocument(on) orelse return null;
+        const d = s.runtime.model.documents[doc];
+        for (d.clip_names, 0..) |n, i| {
+            if (schema.eql(n, name)) return clip.lengthOf(s.runtime.model, d.first_clip + @as(u32, @intCast(i)), span);
+        }
+        return null;
     }
 
     /// The clip that selecting a state of `category` on the screen's root played (`.transitions` naming a clip), while it

@@ -1692,8 +1692,13 @@ _ = screen.stop(h, true);                                // stop and put back th
 name, for tools without bindings. `Options` sets `start_at` (seconds), `speed` (negative plays backwards), `loops` (null
 keeps the clip's own; 0 repeats for ever) and `on`, the root node of a component instance or runtime item whose
 document's clip to play. A handle then takes `pause`, `unpause` (`resume` is a Zig keyword), `seek`, `setSpeed`, `reverse`,
-`skip` (jump to the end, reporting the keys in between marked `skipped`), `stop(restore)`, `clipTime` and `clipStatus`.
-A stale handle returns `error.InvalidHandle` (null or false for the queries and `stop`).
+`skip` (jump to the end, reporting the keys in between marked `skipped`), `stop(restore)`, `clipTime`, `clipStatus` and
+`clipLength(h, span)`: one pass (`.pass`) of the clip the handle plays now, or until its `then` chain ends (`.chain`,
+infinity when the chain loops or comes back to a clip). `clipLengthNamed(name, on, span)` gives a clip's authored length
+before it plays. A stale handle returns `error.InvalidHandle` (null or false for the queries and `stop`). A handle stays
+valid until the game stops the clip or plays it again, or the clip ends by playing with nothing left to hold (another
+writer took every value it keys), or a full table gives the slot of a clip that ended to a new one
+(`clip.Handle`).
 
 **Evaluation.** A clip's pose is a pure function of its time: stepping to a time and seeking to it write the same values,
 and a shake draws from GabKit's `Rng` seeded by the block and the sample, so it repeats on every run and seek. Rings are
@@ -1753,7 +1758,13 @@ are cancelled.
   game that waits for `.done` needs no second path.
 - **A clip without one** jumps to its end at once, with the clips of its `then` chain, and holds there. Its keys are reported as
   `skipped` and its `ended` event arrives. A skipped key raises no cue: a jump would otherwise fire every sound and haptic of
-  the clip in one frame. A game that needs one sound for the outcome gives the clip a `reduced` variant with that key.
+  the clip in one frame. A game that needs one sound for the outcome gives the clip a `reduced` variant with that key. The
+  handle `play` returned stays valid: the jumped clip holds until the game stops it or plays it again, even when another
+  writer takes its values (a clip that ended by playing is freed then), so `pause`, `seek` and `stop` work on it, and a
+  `seek` back short of the end pauses it there.
+- **A clip the game poses itself** (paused, then `seek` to the game's own clock, which already follows the player's motion
+  setting) is played with `.ignore_reduced_motion = true`: it plays as authored, with no variant and no jump.
+  `Screen.reducedMotion()` reads the switch.
 - **State transitions** apply at once, and a state that plays a clip follows the two rules above (a node the state hides stays
   visible for the variant's length, and not at all after a jump). **Bound motions** (`bindMotion`, `tweenTo`) jump to their end at the
   next `applyMotions`; an endless one (a pulse, a sheen) is cancelled and its target goes back to the value it had when the
