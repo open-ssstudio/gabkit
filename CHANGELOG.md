@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Clip length.** `Screen.clipLength(handle, span)` gives the length of the clip a handle plays now, and `Screen.clipLengthNamed(name, on, span)` the authored length of a clip by name. `span` is `.pass` (one pass) or `.chain` (until its `then` chain ends, infinity when the chain loops). A game no longer seeks to the end to find it.
+- **Clips a game poses itself.** `clip.Options.ignore_reduced_motion` plays a clip's own motion under reduced motion, with no `reduced` variant and no jump to its end, for a clip the game drives with `seek` against its own clock. `Screen.reducedMotion()` reads the screen's switch.
+- `ui-bake --stats` prints the bytes of each record array of the baked file and of each document's clips.
+
+### Changed
+
+- **Smaller baked clips.** A `.uib` v13 block record keeps only the fields its kind uses, and its values only its track's lanes: a one-lane tween takes 20 bytes instead of 72 and a step 12. resss05's blocks went from 335 KB to 83 KB, the clip records of its chest and pull screens from 399 KB to 150 KB, and its `game.uib` from 5.93 MB to 5.68 MB (`docs/formats/ui-bin.md`). Playing costs the same. v13 was never in a release, so it stays v13 with a new schema id, and screens bake again.
+- The bake error for two tweens of one track that overlap or start together says when the earlier one ends and how to fix it.
+- The ZON error for `-0` says to write `0` or `-0.0`.
+
+### Fixed
+
+- Under reduced motion, a clip without a `reduced` variant that `play` jumped to its end now holds there until the game stops it, even when another writer takes its values, so the handle `play` returns always works with `pause`, `seek` and `stop`.
+- `docs/ui-stack.md` said a track writes nothing before its first block. It holds its first tween's start (`from`, or the captured value) from the clip's start, as Godot and Unity do, and the value from before a first step until that step. The docs now say so.
+
 ## 0.3.0-rc.1 (2026-12-12)
 
 Release candidate for 0.3.0: the emulator and phone checks (stages 5 and 6) are deferred (owner decision GKIT-D292). What breaks, and what a game changes, is in [migrations/0.3.0.md](docs/migrations/0.3.0.md).
