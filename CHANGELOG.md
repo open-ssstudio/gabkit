@@ -10,7 +10,7 @@
 
 ### Changed
 
-- **Smaller baked clips.** A `.uib` v13 block record keeps only the fields its kind uses, and its values only its track's lanes: a one-lane tween takes 20 bytes instead of 72 and a step 12. resss05's blocks went from 335 KB to 83 KB, the clip records of its chest and pull screens from 399 KB to 150 KB, and its `game.uib` from 5.93 MB to 5.68 MB (`docs/formats/ui-bin.md`). Playing costs the same. v13 was never in a release, so it stays v13 with a new schema id, and screens bake again.
+- **Smaller baked clips.** A `.uib` v13 block record keeps only the fields its kind uses, and its values only its track's lanes: a one-lane tween takes 20 bytes instead of 72 and a step 12. resss05's blocks went from 335 KB to 83 KB, the clip records of its chest and pull screens from 399 KB to 150 KB, and its `game.uib` from 5.93 MB to 5.68 MB (`docs/formats/ui-bin.md`). Playing costs the same. v13 is in no stable release, so it stays v13 with a new schema id: screens bake again, and a blob baked by the public `v0.3.0-rc.1` fails to load with `error.SchemaMismatch` until it is baked again.
 - The bake error for two tweens of one track that overlap or start together says when the earlier one ends and how to fix it.
 - The ZON error for `-0` says to write `0` or `-0.0`.
 

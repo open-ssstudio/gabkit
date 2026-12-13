@@ -68,6 +68,7 @@ once code holds pointers to them.
   retain their last laid-out geometry. `screen.commands` returns the subtree's half-open range in the
   current display list, including its scissor commands. Call `frame` after mutations before reading the range.
 - `ui-bake --emit-zig FILE` emits `screens` and `components` with the document names as Zig declarations.
+- `ui-bake --stats` prints the bytes each record array takes in the baked file and the bytes of each document's clips.
   A content hash covering the whole `.uib`, including the schema, is checked on creation and binding.
   A `structure_hash` constant covers only what typed code depends on, for [hot reload](#hot-reload).
   A generated `nodes(&screen)` accessor returns typed handles by baked ordinal. For example,
@@ -1774,8 +1775,8 @@ are cancelled.
   `skipped` and its `ended` event arrives. A skipped key raises no cue: a jump would otherwise fire every sound and haptic of
   the clip in one frame. A game that needs one sound for the outcome gives the clip a `reduced` variant with that key. The
   handle `play` returned stays valid: the jumped clip holds until the game stops it or plays it again, even when another
-  writer takes its values (a clip that ended by playing is freed then), so `pause`, `seek` and `stop` work on it, and a
-  `seek` back short of the end pauses it there.
+  writer takes its values (an ordinary clip that ended by playing is freed then), so `pause`, `seek` and `stop` work on it,
+  and a `seek` to a time between its start and its end pauses it there.
 - **A clip the game poses itself** (paused, then `seek` to the game's own clock, which already follows the player's motion
   setting) is played with `.ignore_reduced_motion = true`: it plays as authored, with no variant and no jump.
   `Screen.reducedMotion()` reads the switch.

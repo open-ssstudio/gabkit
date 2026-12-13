@@ -876,3 +876,26 @@ test "a clip played with ignore_reduced_motion plays as authored under reduced m
     try approx(1, s.clipLength(open, .pass).?);
     try approx(-100, box.paint.dy);
 }
+
+test "a clip that reduced motion pinned at its end stays pinned over a hot reload" {
+    const f = try Fixture.init(a, &.{reduced_source});
+    defer f.deinit();
+    const s = &f.screen;
+    s.setReducedMotion(true);
+    const h = try s.play(ReducedClip.plain, .{});
+    // `many`, played with the switch off, takes the pinned clip's only value.
+    s.setReducedMotion(false);
+    _ = try s.play(ReducedClip.many, .{});
+    var carried: [4]clip.Carried = undefined;
+    var released: [8]clip.Released = undefined;
+    const taken = clip.takeForReload(&s.runtime, &carried, &released);
+    try testing.expectEqual(@as(usize, 2), taken.carried);
+    try testing.expect(carried[0].pinned and !carried[1].pinned);
+    var fresh = try tree.Tree.init(a, s.runtime.model, "Hud", null);
+    defer fresh.deinit();
+    for (carried[0..taken.carried]) |c| try testing.expect(clip.carryTo(&fresh, c, 0));
+    // A later writer of the same value frees a held clip that owns nothing, but not a pinned one.
+    _ = try clip.play(&fresh, @intFromEnum(ReducedClip.many), .{});
+    try testing.expectEqual(clip.Status.held, clip.statusOf(&fresh, h).?);
+    try testing.expect(clip.stop(&fresh, h, true));
+}

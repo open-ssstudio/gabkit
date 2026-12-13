@@ -236,6 +236,13 @@ pub const MaterialParam = struct {
 // the lanes of the block's track, which comes before the blocks in the file. The reader fills the rest as the baker
 // leaves it: zero lanes, `from = to` on a step, `curve = no_index`.
 
+// Written by hand, so it does not follow `Block` by itself: a new field must change it, which re-pins the schema id.
+comptime {
+    const fields = @typeInfo(Block).@"struct".field_names;
+    const known = [_][]const u8{ "kind", "start", "duration", "from", "to", "ease", "curve", "capture", "hz", "decay", "seed", "fade" };
+    std.debug.assert(fields.len == known.len);
+    for (fields, known) |field, name| std.debug.assert(std.mem.eql(u8, field, name));
+}
 const block_signature = "block{header:u32;start:f32;duration:?f32;from:?[lanes]f32;to:[lanes]f32;curve:?u32;hz:?f32;decay:?f32;seed:?u32;}";
 /// Header bits: kind 0..1, ease 2..9, capture 10, fade 11..12, step 13. The others are zero.
 const header_bits: u32 = (1 << 14) - 1;
@@ -316,12 +323,14 @@ fn encodeBlock(w: anytype, b: Block, lanes: usize) Encoder.Error!void {
     }
 }
 
-/// The bytes the blocks of `tracks` take in a file, for size reports (`ui-bake --stats`).
-pub fn blockBytes(model: Model, tracks: []const Track) usize {
+/// The bytes the blocks of `tracks` take in a file, for size reports (`ui-bake --stats`). `error.InvalidModel` for a
+/// block the file cannot hold.
+pub fn blockBytes(model: Model, tracks: []const Track) Encoder.Error!usize {
     var size: RecordSize = .{ .wire_version = clip_version };
     for (tracks) |track| {
-        const lanes = blockLanes(track) orelse continue;
-        for (track.blocks.of(Block, model.blocks)) |b| encodeBlock(&size, b, lanes) catch {};
+        if (track.blocks.end() > model.blocks.len) return error.InvalidModel;
+        const lanes = blockLanes(track) orelse return error.InvalidModel;
+        for (track.blocks.of(Block, model.blocks)) |b| try encodeBlock(&size, b, lanes);
     }
     return size.bytes;
 }
@@ -522,9 +531,9 @@ const RecordSize = struct {
 
 /// The bytes the records of one of the model's arrays take in a file of `wire_version` (`fileVersion`), without the
 /// count before them and without the string pool. For size reports (`ui-bake --stats`).
-pub fn recordBytes(items: anytype, wire_version: u16) usize {
+pub fn recordBytes(items: anytype, wire_version: u16) Encoder.Error!usize {
     var size: RecordSize = .{ .wire_version = wire_version };
-    for (items) |item| encodeValue(&size, item) catch unreachable;
+    for (items) |item| try encodeValue(&size, item);
     return size.bytes;
 }
 
@@ -1449,18 +1458,14 @@ fn validateClip(model: Model, clip: Clip, index: u32, scope: ClipScope, next: *C
     }
 }
 
-/// The rules the baker checks on a block's own fields, so a loaded block can be played without checks.
+/// The rules the baker checks on a block's own fields, so a loaded block can be played without checks. What the compact
+/// record cannot hold (`Decoder.block`: values past the track's lanes, fields a kind does not use, a step's `from`, a
+/// capturing tween's `from`, non-finite numbers) is asserted.
 fn validateBlock(model: Model, track: Track, block: Block, first_tween: bool) ReadError!void {
     const target = track.target;
-    // A material parameter takes its own lanes: finite where used, zero past them.
-    const used: usize = if (target == .material) MaterialParam.of(track.param).?.lanes else switch (target.valueKind()) {
-        .pair => 2,
-        .color => 4,
-        else => 1,
-    };
-    if (target == .material) for ([_][4]f32{ block.from, block.to }) |lanes| {
-        for (lanes[used..]) |v| if (v != 0) return error.BadUiBinary;
-    };
+    const used = blockLanes(track).?;
+    for ([_][4]f32{ block.from, block.to }) |lanes| for (lanes[used..]) |v| std.debug.assert(v == 0);
+    for (block.to[0..used]) |v| std.debug.assert(std.math.isFinite(v));
     const flag = target.valueKind() == .boolean;
     if (block.kind != .tween and (target == .tint or flag)) return error.BadUiBinary;
     switch (block.kind) {
@@ -1469,25 +1474,26 @@ fn validateBlock(model: Model, track: Track, block: Block, first_tween: bool) Re
             if ((block.ease == .custom_curve) != (block.curve != no_index) or (block.curve != no_index and block.curve >= model.curves.len))
                 return error.BadUiBinary;
             if (block.capture and !first_tween) return error.BadUiBinary;
-            if (block.hz != 0 or block.decay != 0 or block.seed != 0 or block.fade != .none) return error.BadUiBinary;
+            std.debug.assert(block.hz == 0 and block.decay == 0 and block.seed == 0);
+            if (block.fade != .none) return error.BadUiBinary;
             if (!target.validLanes(block.to)) return error.BadUiBinary;
             // A step jumps to `to`; a capturing tween's `from` is read at play.
             if (block.duration == 0) {
-                if (block.capture or block.ease != .linear or !std.meta.eql(block.from, block.to)) return error.BadUiBinary;
+                std.debug.assert(std.meta.eql(block.from, block.to));
+                if (block.capture or block.ease != .linear) return error.BadUiBinary;
             } else if (flag) {
                 return error.BadUiBinary;
             } else if (block.capture) {
-                for (block.from) |v| if (v != 0) return error.BadUiBinary;
+                for (block.from) |v| std.debug.assert(v == 0);
             } else if (!target.validLanes(block.from)) return error.BadUiBinary;
         },
         .ring, .shake, .wobble => {
-            if (!(block.duration > 0) or !(std.math.isFinite(block.hz) and block.hz > 0) or block.capture or
-                block.curve != no_index or block.ease != .unset) return error.BadUiBinary;
-            for (block.from) |v| if (v != 0) return error.BadUiBinary;
-            for (block.to[0..used]) |v| if (!std.math.isFinite(v)) return error.BadUiBinary;
-            for (block.to[used..]) |v| if (v != 0) return error.BadUiBinary;
-            if (if (block.kind == .ring) !(std.math.isFinite(block.decay) and block.decay > 0) else block.decay != 0) return error.BadUiBinary;
-            if (block.kind != .shake and block.seed != 0) return error.BadUiBinary;
+            if (!(block.duration > 0) or !(block.hz > 0) or block.capture or block.ease != .unset) return error.BadUiBinary;
+            std.debug.assert(block.curve == no_index and std.math.isFinite(block.hz));
+            for (block.from) |v| std.debug.assert(v == 0);
+            if (block.kind == .ring and !(block.decay > 0)) return error.BadUiBinary;
+            std.debug.assert(block.kind == .ring or block.decay == 0);
+            std.debug.assert(block.kind == .shake or block.seed == 0);
             if (block.kind != .wobble and block.fade != .none) return error.BadUiBinary;
         },
     }
@@ -3527,16 +3533,21 @@ test "a block record keeps only what its kind uses, and the reader refuses forge
     defer gpa.free(good);
     try std.testing.expectEqualDeep(model.blocks, (try read(gpa, arena.allocator(), good)).blocks);
     // A ring is 6 words, a tween 5 (one lane each of from and to) and a step 3.
-    try std.testing.expectEqual(@as(usize, 56), blockBytes(model, model.tracks));
+    try std.testing.expectEqual(@as(usize, 56), try blockBytes(model, model.tracks));
 
     // The blocks follow the tracks; the count of blocks is the word before them.
     var size: RecordSize = .{ .wire_version = clip_version };
     try encodeValue(&size, model.rich_catalog);
-    inline for (.{ "textures", "documents", "nodes", "clips", "tracks" }) |field| try encodeValue(&size, @field(model, field));
+    inline for (.{ "textures", "documents", "nodes", "clips" }) |field| try encodeValue(&size, @field(model, field));
+    // A track record is node, target, param, then its block range's start and length.
+    const track = header_size + size.bytes + 4;
+    try encodeValue(&size, model.tracks);
     const at = header_size + size.bytes + 4;
     const tween = at + 24;
     const Case = struct { pos: usize, word: u32 };
     const cases = [_]Case{
+        .{ .pos = track + 12, .word = 1 }, // a gap before the track's blocks
+        .{ .pos = track + 4, .word = @intFromEnum(ClipTarget.offset) }, // two lanes, where the blocks were written with one
         .{ .pos = at, .word = get(u32, good, at) | 1 << 20 }, // a header bit past the known ones
         .{ .pos = at, .word = get(u32, good, at) | 1 << 13 }, // a ring marked as a step
         .{ .pos = at, .word = get(u32, good, at) | 3 << 11 }, // a fade that does not exist

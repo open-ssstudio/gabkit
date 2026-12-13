@@ -1071,7 +1071,7 @@ fn advance(t: *Tree, slot: usize, delta: f32) void {
 /// other (its events carry its own clip id). A clip without one jumps to its end at once, along with the clips of its
 /// `then` chain: its keys are reported as skipped and raise no cues, and it holds at its end (`.held`) until the game
 /// stops it or plays it again, even when another writer takes its values. The handle is valid on return either way, so
-/// `pause`, `seek` and `stop` work on it; a `seek` back short of the end pauses it there. `options.ignore_reduced_motion`
+/// `pause`, `seek` and `stop` work on it; a `seek` to a time between its start and its end pauses it there. `options.ignore_reduced_motion`
 /// plays the clip as if reduced motion were off.
 pub fn play(t: *Tree, id: u32, options: Options) Error!Handle {
     if (!std.math.isFinite(options.speed)) return error.InvalidArgument;

@@ -163,16 +163,16 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
 }
 
 /// Where the file's bytes go: each record array of the model, the string pool, and each document's clips.
-fn printStats(out: *Io.Writer, model: ui.uib.Model, total: usize, wire_version: u16) Io.Writer.Error!void {
+fn printStats(out: *Io.Writer, model: ui.uib.Model, total: usize, wire_version: u16) !void {
     var records: usize = 0;
     try out.print("{s:<24} {s:>8} {s:>10}\n", .{ "records", "count", "bytes" });
     inline for (@typeInfo(ui.uib.Model).@"struct".field_names) |name| {
         const items = @field(model, name);
         if (@typeInfo(@TypeOf(items)) == .pointer) {
             const size = if (comptime std.mem.eql(u8, name, "blocks"))
-                ui.uib.blockBytes(model, model.tracks)
+                try ui.uib.blockBytes(model, model.tracks)
             else
-                ui.uib.recordBytes(items, wire_version);
+                try ui.uib.recordBytes(items, wire_version);
             records += size;
             try out.print("{s:<24} {d:>8} {d:>10}\n", .{ name, items.len, size });
         }
@@ -182,16 +182,16 @@ fn printStats(out: *Io.Writer, model: ui.uib.Model, total: usize, wire_version: 
     for (model.documents) |d| {
         const clips = d.clips(model);
         if (clips.len == 0) continue;
-        var size = ui.uib.recordBytes(clips, wire_version);
+        var size = try ui.uib.recordBytes(clips, wire_version);
         var tracks: usize = 0;
         var blocks: usize = 0;
         for (clips) |c| {
             const owned = c.tracks.of(ui.uib.Track, model.tracks);
             tracks += owned.len;
-            size += ui.uib.recordBytes(owned, wire_version) + ui.uib.recordBytes(c.keys.of(ui.uib.ClipKey, model.clip_keys), wire_version) +
-                ui.uib.recordBytes(c.pivots.of(ui.uib.Pivot, model.pivots), wire_version);
+            size += try ui.uib.recordBytes(owned, wire_version) + try ui.uib.recordBytes(c.keys.of(ui.uib.ClipKey, model.clip_keys), wire_version) +
+                try ui.uib.recordBytes(c.pivots.of(ui.uib.Pivot, model.pivots), wire_version);
             for (owned) |t| blocks += t.blocks.len;
-            size += ui.uib.blockBytes(model, owned);
+            size += try ui.uib.blockBytes(model, owned);
         }
         try out.print("{s:<24} {d:>6} {d:>6} {d:>7} {d:>10}\n", .{ d.name, clips.len, tracks, blocks, size });
     }
