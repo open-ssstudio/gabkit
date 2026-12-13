@@ -608,8 +608,13 @@ const Doc = struct {
             for (group) |*item| {
                 if (item.block.kind != .tween) continue;
                 if (previous) |prev| {
-                    if (item.block.start < prev.block.start + prev.block.duration or item.block.start == prev.block.start)
-                        try d.problem(item.field, "{s}: overlaps the tween of {s}", .{ item.label, prev.label });
+                    const end = prev.block.start + prev.block.duration;
+                    if (item.block.start == prev.block.start) {
+                        try d.problem(item.field, "{s}: starts at {d}s like the tween of {s}; a track plays one tween at a time: " ++
+                            "drop a step at that time and give the tween its value as `from`, or start one of them later", .{ item.label, item.block.start, prev.label });
+                    } else if (item.block.start < end)
+                        try d.problem(item.field, "{s}: starts at {d}s, before the tween of {s} ends at {d}s; a track plays one tween " ++
+                            "at a time: start it at {d} or later, or shorten the other", .{ item.label, item.block.start, prev.label, end, end });
                     if (item.open_from) item.block.from = prev.block.to;
                 } else if (item.open_from) item.block.capture = true;
                 previous = item;

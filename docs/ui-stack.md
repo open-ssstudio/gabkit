@@ -1640,8 +1640,22 @@ as `scale` with `scale_x` or `offset` with `offset_y`.
 | wobble | `wobble = .{ .amount, .hz, .fade? }` | A plain sine added to the value, with `fade = .in` or `.out` over the block (default `.none`) |
 
 Oscillations need `dur`, and do not apply to `tint`, `visible` or `parent_axes`. Tweens on one track cannot overlap, and two cannot start
-at the same time; oscillations may overlap anything. Every oscillation is written in `hz` and fades in or out with `fade`,
-one way for each thing.
+at the same time; oscillations may overlap anything. A tween may start exactly when the one before it ends. Times computed
+by a script can miss that by a rounding error: round them to a few decimals in the same way, or start the next tween at
+the previous one's `at + dur`. A step and a tween at one time also count as two tweens starting together: drop the step
+and give the tween that `from`. Every oscillation is written in `hz` and fades in or out with `fade`, one way for each
+thing.
+
+**Before the first block.** From the clip's start to its first tween, a track holds where that tween starts: its `from`,
+or the node's value when the clip started if the tween captures. This is how Godot's AnimationPlayer and Unity's
+animation curves treat the time before the first key, so a track needs no step at 0 to hold a tween's start. A step is
+different: it marks the moment a value changes, so before a first step the track holds its base (the node's value when
+the clip started for a property, rest for a paint target). A track that must show another value before its first step,
+such as a node hidden until it appears, keys that value with a step at 0. Oscillations add to the value only while
+they run.
+
+**Numbers.** `.ui.zon` is Zig's ZON, which refuses the integer literal `-0`. Write `0`, or `-0.0` when a negative zero is
+meant (both mean zero). A generator that rounds should print floats with a decimal point.
 
 **Uses.** `.{ .clip, .on, .at?, .stagger? }` plays another clip of the document on one node, or on a list of nodes, row `i`
 starting `i * stagger` seconds after `at`. The bake expands uses into plain tracks, so the player never sees them. Uses
@@ -1706,7 +1720,7 @@ and a shake draws from GabKit's `Rng` seeded by the block and the sample, so it 
 curves. Clips run on the screen's own track table, not through `gk_motion.Motions`. Each track keeps a cursor on its
 current block and on its first running oscillation, and each player a cursor on its keys in either direction, so a frame
 walks no block or key lists; a track writes its node only when its value changed, and a track before its first block or
-after its last one writes nothing at all. Paint targets compose into `PaintTransform` (scale and
+after its last one holds a constant value ("Before the first block" above), which it writes once and not again each frame. Paint targets compose into `PaintTransform` (scale and
 squash together, about the clip's pivot) and never lay the screen out; property targets go through the same validated
 write as `Screen.set`.
 

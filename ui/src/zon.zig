@@ -253,7 +253,7 @@ const Reader = struct {
         const unrepresentable = "type '" ++ @typeName(T) ++ "' cannot represent value";
         switch (std.zig.parseNumberLiteral(raw)) {
             .int => |n| {
-                if (negative and n == 0) return r.fail(first, path, "integer literal '-0' is ambiguous");
+                if (negative and n == 0) return r.fail(first, path, "integer literal '-0' is ambiguous: write 0, or -0.0 for a negative zero");
                 const signed = if (negative) -@as(i65, n) else @as(i65, n);
                 return if (@typeInfo(T) == .float) @floatFromInt(signed) else std.math.cast(T, signed) orelse r.fail(first, path, unrepresentable);
             },
