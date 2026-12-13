@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **`engine.ui` steps the screens it paints.** Its `frame` hook calls `Screen.step` by the frame time on every attached screen, before the game's `frame`, so a looping clip, a state transition or a text effect moves with no game code. `Options.step = false` at `attach` leaves a screen to a game that steps it itself; the plugin logs a warning when a screen is also stepped outside it. Stepping is on by default (owner decision GKIT-D294), and it runs before the game's `frame`, so before a game's `applyMotions` there. It does not step while history replays or holds the past. A clip the game poses by `seek` is paused and does not move. See `docs/engine.md` and `docs/migrations/0.3.0.md`.
+
+### Fixed
+
+- iOS compiles again: `host/src/keyboard.zig` freed SDL's window list without the pointer cast iOS needs.
+- `zig build cross` in `host/` now compiles the iOS host on every machine, without the iPhoneOS SDK, against Zig's own Darwin headers. It compiles an engine game's exported callbacks and every iOS-only entry point (keyboard, share sheet, haptics, reduced motion, notifications with `ios_optin.c`, StoreKit, Keychain and Game Center). It only compiles them: the archive is never linked, so the weak and strong pairing of `gk_ios_notifications_enabled` stays covered by `test-ios-optin`. Without the SDK, iOS was left out of `cross`, which is how the keyboard bug got into 0.3.0-rc.1 (`docs/host.md` "Compile check on Linux").
+
 ## 0.3.0-rc.1 (2026-12-12)
 
 Release candidate for 0.3.0: the emulator and phone checks (stages 5 and 6) are deferred (owner decision GKIT-D292). What breaks, and what a game changes, is in [migrations/0.3.0.md](docs/migrations/0.3.0.md).

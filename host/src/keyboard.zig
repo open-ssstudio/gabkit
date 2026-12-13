@@ -28,7 +28,7 @@ const Ios = struct {
         if (sdl.SDL_GetKeyboardFocus()) |window| return window;
         var count: c_int = 0;
         const windows = sdl.SDL_GetWindows(&count) orelse return null;
-        defer sdl.SDL_free(windows);
+        defer sdl.SDL_free(@ptrCast(windows));
         return if (count > 0) windows[0] else null;
     }
 };

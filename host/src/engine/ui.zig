@@ -1,6 +1,7 @@
 //! The ui plugin: owns the text engine and paints the attached GabKit UI screens into the frame, texture-first
 //! (paint table and texture table). Screens attach as a stack: the first is the bottom, a later one is a popup over
-//! it. Screens, their input handling and their data stay the game's. It does nothing without a host window.
+//! it. Screens, their input handling and their data stay the game's. Every frame it steps the attached screens
+//! (`Options.step`); it paints nothing without a host window.
 const std = @import("std");
 const host = @import("../../root.zig");
 const gpu = host.gpu;
@@ -28,6 +29,13 @@ pub const Options = struct {
     textures: []?gpu.Texture = &.{},
     load: ?Loader = null,
     userdata: ?*anyopaque = null,
+    /// Whether the plugin advances the screen: `Screen.step(ctx.frame_dt)` in its `frame` hook, before the game's `frame`,
+    /// so transitions, clips and text effects move with no game code, and the game's `frame` reads that step's clip events
+    /// and cues. False leaves the screen to a game that calls `Screen.step` itself (by its own clock): stepping both ways
+    /// plays it twice as fast, and the plugin logs a warning once when it sees the screen stepped (or its effect clock moved
+    /// forward, as `setFxClock` can) outside the plugin. A clip the game poses by `seek` is
+    /// paused, and a step never moves a paused clip, so it needs neither.
+    step: bool = true,
 };
 
 const Slot = struct {
@@ -38,6 +46,11 @@ const Slot = struct {
     materials: ?gpu.UiMaterials = null,
     /// `Tree.identity` of the screen `materials` was resolved for.
     materials_identity: u32 = 0,
+    /// The screen's text-effect clock after the plugin's last step: a later clock at the next step means the game stepped
+    /// it too (or moved the clock).
+    clock: ?f64 = null,
+    /// Set, and warned about, the first time that happened.
+    stepped_twice: bool = false,
 };
 
 pub const State = struct {
@@ -124,6 +137,23 @@ pub const State = struct {
 pub fn start(s: *State, ctx: *Ctx) !void {
     if (hostOf(ctx) != null) s.engine = try host.text.Engine.init(s.counting.allocator(), .failing, s.text_options);
     try s.slots.ensureTotalCapacity(s.gpa(), reserved_screens);
+}
+
+/// Steps every attached screen that steps (`Options.step`) by the frame time, before the game's `frame`. Not while a logged
+/// frame replays (rewind history): the screens are presentation, not the World, and the replay is the past. Allocation-free.
+pub fn frame(s: *State, ctx: *Ctx) !void {
+    if (appOf(ctx).past) return;
+    for (s.slots.items) |*slot| {
+        if (!slot.options.step) continue;
+        const runtime = &slot.screen.runtime;
+        if (slot.clock) |clock| if (runtime.fx_clock > clock and !slot.stepped_twice) {
+            slot.stepped_twice = true;
+            const label = slot.options.name orelse "(unnamed)";
+            hostlog.line(.warn, "engine: ui screen '%.*s' was stepped (or its effect clock moved forward) outside the ui plugin, which steps it too, so it moves too fast; attach it with .step = false or drop the game's Screen.step", .{ @as(c_int, @intCast(label.len)), label.ptr });
+        };
+        _ = slot.screen.step(ctx.frame_dt);
+        slot.clock = runtime.fx_clock;
+    }
 }
 
 pub fn event(s: *State, ctx: *Ctx, ev: host.app.Event) void {

@@ -2333,3 +2333,149 @@ test "engine ui: screens paint after the game's draw, and a frame that skips its
     try testing.expectEqual(@as(u32, 2), paint_loads);
     try testing.expectEqual(@as(usize, 2), spy.kind_count);
 }
+
+/// A screen document with a looping clip and a one-shot clip, baked the way a game's build bakes it.
+const ClipFixture = struct {
+    arena: std.heap.ArenaAllocator,
+    bytes: []align(8) u8,
+    project: host.ui.Project,
+
+    const source =
+        \\.{ .name = "Hud", .kind = .screen, .canvas = .{ 100, 200 },
+        \\  .root = .{ .name = "Root", .children = .{ .{ .name = "Box", .size = .{ .w = 40, .h = 40 } } } },
+        \\  .clips = .{
+        \\    .spin = .{ .length = 1, .loop = true, .tracks = .{ .{ "Box", .rotation, .{ .{ .dur = 1, .from = 0, .to = 90 } } } } },
+        \\    .drop = .{ .length = 1, .tracks = .{ .{ "Box", .offset_y, .{ .{ .dur = 1, .from = 0, .to = 100 } } } } },
+        \\  },
+        \\}
+    ;
+
+    fn init(c: *ClipFixture) !void {
+        const ui = host.ui;
+        c.arena = .init(testing.allocator);
+        errdefer c.arena.deinit();
+        var diag: ui.zon.Diagnostics = .{ .arena = c.arena.allocator() };
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const palette = try ui.bake.readPalette(&diag, "palette.json", "{}");
+        const inputs = [_]ui.bake.Input{.{ .path = "Hud.ui.zon", .document = try ui.zon.parse(testing.allocator, "Hud.ui.zon", source, &diag) }};
+        const model = try ui.bake.build(testing.allocator, &diag, testing.io, tmp.dir, &inputs, palette);
+        c.bytes = try ui.uib.write(testing.allocator, model);
+        errdefer testing.allocator.free(c.bytes);
+        c.project = try ui.Project.load(testing.allocator, c.bytes);
+    }
+
+    fn deinit(c: *ClipFixture) void {
+        c.project.deinit();
+        testing.allocator.free(c.bytes);
+        c.arena.deinit();
+    }
+};
+
+/// A game with no `frame` or `draw` code: whatever moves on its screens, the ui plugin moved.
+const StillGame = struct {
+    pub const config = Probe.config;
+    pub const World = Probe.World;
+    pub fn plugins(app: *engine.App) !void {
+        try app.add(engine.defaults);
+    }
+    pub fn start(_: *World, _: *engine.Ctx) !void {}
+    pub fn tick(_: *World, _: *engine.Ctx) !void {}
+};
+
+test "engine ui: each frame steps the attached screens by the frame time, so a looping clip plays with no game code" {
+    var fixture: ClipFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    // Counts every allocation the screens make, so the warm frames below can show none.
+    var counting = testing.FailingAllocator.init(testing.allocator, .{});
+    var stepped = try fixture.project.create(counting.allocator(), "Hud", .{ .pixels = .{ 100, 200 } });
+    defer stepped.deinit();
+    var opted_out = try fixture.project.create(counting.allocator(), "Hud", .{ .pixels = .{ 100, 200 } });
+    defer opted_out.deinit();
+    const loop = try testing.allocator.create(Loop(StillGame));
+    defer testing.allocator.destroy(loop);
+    try loop.setup(testing.allocator, null, &.{}, .{ .hz = 10 });
+    defer loop.teardown();
+    var ctx = loop.core.context();
+    const ui = ctx.get(engine.ui).?;
+    try ui.attach(&ctx, &stepped, .{});
+    try ui.attach(&ctx, &opted_out, .{ .step = false });
+    const spin = try stepped.playNamed("spin", .{});
+    const held = try opted_out.playNamed("spin", .{});
+    // A clip the game poses from its own clock is paused, and the plugin's step leaves it where the game put it.
+    const posed = try stepped.playNamed("drop", .{});
+    try stepped.pause(posed);
+    try stepped.seek(posed, 0.3, .{});
+
+    try loop.frameOnce(.{ 100, 200 }, 0, 0.25);
+    try testing.expectEqual(@as(f32, 0.25), stepped.clipTime(spin).?);
+    try loop.frameOnce(.{ 100, 200 }, 0, 1);
+    try testing.expectEqual(@as(f32, 0.25), stepped.clipTime(spin).?);
+    try testing.expectEqual(@as(f32, 0.3), stepped.clipTime(posed).?);
+    // The opted-out screen moves only when the game steps it.
+    try testing.expectEqual(@as(f32, 0), opted_out.clipTime(held).?);
+    _ = opted_out.step(0.5);
+    try testing.expectEqual(@as(f32, 0.5), opted_out.clipTime(held).?);
+
+    // A logged frame replayed by the rewind history is the past: the plugin does not step then.
+    loop.app.past = true;
+    try loop.frameOnce(.{ 100, 200 }, 0, 0.25);
+    loop.app.past = false;
+    try testing.expectEqual(@as(f32, 0.25), stepped.clipTime(spin).?);
+
+    // Warm frames allocate nothing.
+    const allocations = counting.allocations;
+    for (0..64) |_| try loop.frameOnce(.{ 100, 200 }, 0, 1.0 / 64.0);
+    try testing.expectEqual(allocations, counting.allocations);
+    try testing.expectEqual(@as(f32, 0.25), stepped.clipTime(spin).?);
+    try testing.expectEqual(@as(f32, 0.5), opted_out.clipTime(held).?);
+    try testing.expect(!ui.slots.items[0].stepped_twice);
+
+    // A game that also steps a screen the plugin steps would play it twice as fast: the plugin notices.
+    _ = stepped.step(0.1);
+    try loop.frameOnce(.{ 100, 200 }, 0, 0.1);
+    try testing.expect(ui.slots.items[0].stepped_twice);
+    try testing.expect(!ui.slots.items[1].stepped_twice);
+}
+
+/// A game whose `frame` polls the clip events of one screen, as a game reacting to a clip's end does.
+const ClipEventGame = struct {
+    pub const config = Probe.config;
+    pub const World = Probe.World;
+    var screen: ?*host.ui.Screen = null;
+    var ended: u32 = 0;
+    pub fn plugins(app: *engine.App) !void {
+        try app.add(engine.defaults);
+    }
+    pub fn start(_: *World, _: *engine.Ctx) !void {}
+    pub fn tick(_: *World, _: *engine.Ctx) !void {}
+    pub fn frame(_: *World, _: *engine.Ctx) !void {
+        while (screen.?.pollClipEvent()) |ev| {
+            if (ev.kind == .ended) ended += 1;
+        }
+    }
+};
+
+test "engine ui: the game's frame reads the clip events of the plugin's step in the same frame" {
+    var fixture: ClipFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var screen = try fixture.project.create(testing.allocator, "Hud", .{ .pixels = .{ 100, 200 } });
+    defer screen.deinit();
+    const loop = try testing.allocator.create(Loop(ClipEventGame));
+    defer testing.allocator.destroy(loop);
+    try loop.setup(testing.allocator, null, &.{}, .{ .hz = 10 });
+    defer loop.teardown();
+    var ctx = loop.core.context();
+    try ctx.get(engine.ui).?.attach(&ctx, &screen, .{});
+    ClipEventGame.screen = &screen;
+    defer ClipEventGame.screen = null;
+    ClipEventGame.ended = 0;
+    _ = try screen.playNamed("drop", .{});
+    try loop.frameOnce(.{ 100, 200 }, 0, 0.5);
+    try testing.expectEqual(@as(u32, 0), ClipEventGame.ended);
+    // The step that ends the one-second clip runs first, so the game's frame of that same frame sees the end.
+    try loop.frameOnce(.{ 100, 200 }, 0, 0.5);
+    try testing.expectEqual(@as(u32, 1), ClipEventGame.ended);
+}

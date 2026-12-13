@@ -48,7 +48,7 @@ pub fn build(b: *std.Build) void {
     const capture = b.option(bool, "capture", "Compile --gk-capture, --gk-record, the live `record` command and the media_start / media_stop script steps (docs/host.md \"Capture video and audio\"); default on for debug builds only, off for safe, fast and small. Off, they are refused and none of their code is compiled");
     // A game sets it through `addGame`; the host's own build (tests, tools, demos) is never hardened.
     harden = !as_root and (b.option(bool, "harden", "Release builds only: link no unsaved World names, error names or debug log strings; errors print as E<code> and `gk-crash` decodes them with the unstripped binary (docs/host.md \"Hardened builds\"). Refused with agent-control, profiler or capture") orelse false);
-    const native = addHost(b, target, optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false) orelse return;
+    const native = addHost(b, target, optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false, false) orelse return;
     b.modules.put(b.allocator, "gk_host", native.host) catch @panic("out of memory");
     _ = b.addModule("gk_devtools", .{
         .root_source_file = b.path("src/devtools/api.zig"),
@@ -110,20 +110,20 @@ pub fn build(b: *std.Build) void {
     test_gk_prof_step.dependOn(&run_gk_prof_tool_tests.step);
     test_step.dependOn(&run_gk_prof_tool_tests.step);
 
-    const debug = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false) orelse return;
+    const debug = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false, false) orelse return;
     const tests = b.addTest(.{ .root_module = debug.host });
     const run_tests = b.addRunArtifact(tests);
     // Tests open fixtures by path relative to the package, also when `suite/` builds this package as a dependency.
     run_tests.setCwd(b.path("."));
     test_step.dependOn(&run_tests.step);
     // The capture-off side: the same host with `capture` off runs only the tests that name that case (the others check the on side).
-    const capture_off = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false, false) orelse return;
+    const capture_off = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, false, false, false) orelse return;
     const capture_off_tests = b.addTest(.{ .name = "capture-off-tests", .root_module = capture_off.host, .filters = &.{"capture is not compiled"} });
     const run_capture_off_tests = b.addRunArtifact(capture_off_tests);
     b.step("test-capture-off", "Run the tests of a host built without -Dcapture").dependOn(&run_capture_off_tests.step);
     test_step.dependOn(&run_capture_off_tests.step);
     // The profiler-off side: the stage scopes and the hardware scope hooks must compile to nothing.
-    const profiler_off = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, false, capture, false) orelse return;
+    const profiler_off = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, false, capture, false, false) orelse return;
     const profiler_off_tests = b.addTest(.{ .name = "profiler-off-tests", .root_module = profiler_off.host, .filters = &.{"without the profiler"} });
     const run_profiler_off_tests = b.addRunArtifact(profiler_off_tests);
     b.step("test-profiler-off", "Run the tests of a host built with -Dprofiler=false").dependOn(&run_profiler_off_tests.step);
@@ -176,9 +176,9 @@ pub fn build(b: *std.Build) void {
     b.step("test-gpu-timing", "Run the per-pass GPU timing tests: the rolling store, timestamps on a real Vulkan device, and the live-control test (its gpu_passes actions)").dependOn(&b.addRunArtifact(gpu_timing_tests).step);
     const profiler_tests = b.addTest(.{ .root_module = debug.host, .filters = &.{ "profiler.test", "profile_timeline.test", "hw_counters.test", "cache_topology.test", "allocations in an event handler", "profiler budget fails", "window present records", "power.test", "thermal.test", "haptics.test", "exit.test" } });
     b.step("test-profiler", "Run the frame profiler tests").dependOn(&b.addRunArtifact(profiler_tests).step);
-    const bench_host = addHost(b, target, .fast, effekseer, false, false, false, false, profiler orelse true, capture orelse false, false) orelse return;
+    const bench_host = addHost(b, target, .fast, effekseer, false, false, false, false, profiler orelse true, capture orelse false, false, false) orelse return;
     // The rewind history (D1) without agent control: compiled out, `--gk-history` rejected, a dev image still restores.
-    if (addHost(b, target, .debug, effekseer, false, false, false, false, profiler, capture, false)) |release_like| {
+    if (addHost(b, target, .debug, effekseer, false, false, false, false, profiler, capture, false, false)) |release_like| {
         const history_release = b.addTest(.{ .name = "history-release", .root_module = b.createModule(.{
             .root_source_file = b.path("tests/history_release.zig"),
             .target = release_like.host.resolved_target.?,
@@ -576,7 +576,7 @@ pub fn build(b: *std.Build) void {
         // Hardened builds (docs/host.md "Hardened builds"): the fixture is a hardened engine game built in ReleaseSafe, stripped by
         // `gk-strip`; the runner checks its names and decodes two failures with `gk-crash` and the unstripped binary.
         harden = true;
-        const hardened = addHost(b, target, .safe, effekseer, null, null, null, null, null, null, false) orelse return;
+        const hardened = addHost(b, target, .safe, effekseer, null, null, null, null, null, null, false, false) orelse return;
         harden = false;
         const harden_fixture = executable(b, hardened, "harden-fixture", "tests/harden_fixture.zig");
         harden_fixture.root_module.strip = false;
@@ -700,7 +700,7 @@ pub fn build(b: *std.Build) void {
             const live_restart = addLiveRestart(b, debug, gk_ctl, 100, "debug, 100 entities", "artifacts/live-restart-test");
             b.step("test-live-restart", "Restart a game under gk-dev into a build with a changed World; check the restored state and gk-ctl").dependOn(&live_restart.step);
             test_step.dependOn(&live_restart.step);
-            if (addHost(b, target, .fast, effekseer, true, false, false, false, profiler orelse false, capture orelse false, false)) |fast_live| {
+            if (addHost(b, target, .fast, effekseer, true, false, false, false, profiler orelse false, capture orelse false, false, false)) |fast_live| {
                 const bench = addLiveRestart(b, fast_live, gk_ctl, 10_000, "ReleaseFast, 10k entities", "artifacts/live-restart-bench");
                 b.step("live-restart-bench", "Time build finished -> first restored frame with 10k migrated entities (ReleaseFast host with live control)").dependOn(&bench.step);
                 const history_bench = executable(b, fast_live, "history-bench", "tools/history_bench.zig");
@@ -1084,8 +1084,8 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&cards_check.step);
     // The crowd demo and bench (G3-2 phase 2): the SDL host with the animation runtime and the baker's fixture. It takes its mesh,
     // asset and animation modules from the one GabKit instance that has the animation runtime on.
-    const crowd_native = addHost(b, target, optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, true) orelse return;
-    const crowd_debug = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, true) orelse return;
+    const crowd_native = addHost(b, target, optimize, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, true, false) orelse return;
+    const crowd_debug = addHost(b, target, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, true, false) orelse return;
     const crowd_demo = addCrowdDemo(b, crowd_native);
     b.installArtifact(crowd_demo);
     const crowd_run = b.addRunArtifact(crowd_demo);
@@ -1461,7 +1461,7 @@ pub fn build(b: *std.Build) void {
     _ = scene_project.addCopyDirectory(b.path("tools/scene-edit"), ".", .{ .include_extensions = &.{".ui.zon"} });
     const scene_ui = gabkit_ui_build.addUiBake(b, native.ui, .{ .project = scene_project.getDirectory(), .out_name = "scene-edit.uib" });
 
-    const scene_host = addHost(b, b.graph.host, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, true) orelse return;
+    const scene_host = addHost(b, b.graph.host, .debug, effekseer, agent_control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, true, false) orelse return;
     const scene_edit = addSceneEdit(b, scene_host, scene_ui, editkit_icons);
     const install_scene = b.addInstallArtifact(scene_edit, .{});
     b.step("scene-edit-bin", "Install the scene editor executable").dependOn(&install_scene.step);
@@ -1762,7 +1762,7 @@ pub fn build(b: *std.Build) void {
         // The second pass is the profile a game's dev build uses on a device (Debug, agent control on, live shaders off); it is
         // compile-only: nothing is installed, so it cannot collide with the `cross/` outputs.
         for ([_]std.builtin.OptimizeMode{ cross_optimize, .debug }, [_]?bool{ agent_control, true }) |mode, control| {
-            const audio_host = addHost(b, android, mode, effekseer, control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false) orelse return;
+            const audio_host = addHost(b, android, mode, effekseer, control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false, false) orelse return;
             const audio_fixture = b.createModule(.{
                 .root_source_file = b.path("tests/audio_android.zig"),
                 .target = android,
@@ -1775,7 +1775,7 @@ pub fn build(b: *std.Build) void {
     // Windows desktop as a debug host, so live agent control and DevTools are compiled in. Compile and link only: it
     // catches code that only Windows evaluates at runtime, such as a container-level `Dir.cwd()` (resss04, 2026-11-30).
     const windows = b.resolveTargetQuery(std.Target.Query.parse(.{ .arch_os_abi = "x86_64-windows-gnu" }) catch unreachable);
-    const windows_host = addHost(b, windows, .debug, false, true, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false) orelse return;
+    const windows_host = addHost(b, windows, .debug, false, true, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false, false) orelse return;
     const windows_check = b.step("windows-check", "Compile and link the example host for Windows with agent control and DevTools on");
     const windows_example = executable(b, windows_host, "host-example-windows", "example/main.zig");
     windows_example.root_module.addImport("scene", b.createModule(.{
@@ -1836,10 +1836,38 @@ pub fn build(b: *std.Build) void {
     b.step("consumer-check-step", "Run tests/consumer's `zig build check` (addGame's compile-only dev build, and with check_step = null under its own check) and check that its step list has check and gk-prof-bin").dependOn(&consumer_steps.step);
     cross.dependOn(&consumer_steps.step);
     if (b.graph.host.result.os.tag == .macos) addIosExample(b, effekseer);
+    // The iOS host compiles on every machine (docs/host.md "Compile check on Linux"): Zig reaches iOS-only bodies only in an iOS
+    // build, and without an SDK `cross` used to have none, so a broken iOS path shipped. `tests/ios_check.zig` reaches them all.
+    // An archive, never linked; with no SDK it builds against Zig's Darwin headers, and `ios_optin.c` goes in beside it
+    // (on a Mac it is in the iOS SDL library, with the Objective-C bridge that needs the SDK).
+    {
+        const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
+        const ios_check = b.step("ios-check", "Compile the iOS host and every iOS-only entry point (no SDK needed; part of `cross`)");
+        for ([_]std.builtin.OptimizeMode{ cross_optimize, .debug }, [_]?bool{ agent_control, true }) |mode, control| {
+            const ios = addHost(b, ios_target, mode, effekseer, control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false, true) orelse return;
+            const lib = b.addLibrary(.{
+                .name = "gk_ios_check",
+                .linkage = .static,
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("tests/ios_check.zig"),
+                    .target = ios_target,
+                    .optimize = mode,
+                    .strip = cross_strip,
+                    .imports = &.{.{ .name = "gk_host", .module = ios.host }},
+                }),
+            });
+            if (Ios.sdkPath(b, ios_target)) |sdk| {
+                Ios.addSdkPaths(lib.root_module, sdk);
+                lib.setLibCFile(Ios.libcFile(b, sdk));
+            } else lib.root_module.addCSourceFile(.{ .file = b.path("src/ios_optin.c") });
+            ios_check.dependOn(&lib.step);
+        }
+        cross.dependOn(ios_check);
+    }
     if (b.graph.environ_map.get("IOS_SDKROOT")) |_| {
         const ios_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .ios });
         for ([_]std.builtin.OptimizeMode{ cross_optimize, .debug }, [_]?bool{ agent_control, true }, 0..) |mode, control, pass| {
-            const ios = addHost(b, ios_target, mode, effekseer, control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false) orelse return;
+            const ios = addHost(b, ios_target, mode, effekseer, control, ui_hot_reload, asset_hot_reload, check_revision, profiler, capture, false, false) orelse return;
             const ios_lib = b.addLibrary(.{
                 .name = "main",
                 .linkage = .static,
@@ -1908,7 +1936,7 @@ fn addIosExample(b: *std.Build, effekseer: bool) void {
             const on_sim = o.destination == .simulator;
             const app = if (ios_app.unavailable(b, o)) |message| ios_app.failed(b, message) else blk: {
                 const ios_target = ios_app.target(b, o);
-                const modules = addHost(b, ios_target, .safe, effekseer, false, null, null, null, null, null, false) orelse return;
+                const modules = addHost(b, ios_target, .safe, effekseer, false, null, null, null, null, null, false, false) orelse return;
                 const game = b.createModule(.{ .root_source_file = b.path(spec.root), .target = ios_target, .optimize = .safe });
                 // The Metal check's text effects step draws with the built-in `gk_ui_fx` effects.
                 game.addImport("gk_ui_fx", modules.ui.module("gk_ui_fx"));
@@ -2981,7 +3009,7 @@ fn sdlOptimize(optimize: std.builtin.OptimizeMode) std.builtin.OptimizeMode {
     return if (optimize == .debug) .ReleaseFast else optimize;
 }
 
-fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, effekseer: bool, agent_control: ?bool, ui_hot_reload: ?bool, asset_hot_reload: ?bool, check_revision: ?bool, profiler: ?bool, capture: ?bool, animation: bool) ?Modules {
+fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, effekseer: bool, agent_control: ?bool, ui_hot_reload: ?bool, asset_hot_reload: ?bool, check_revision: ?bool, profiler: ?bool, capture: ?bool, animation: bool, headers_only: bool) ?Modules {
     const stb = b.lazyDependency("stb", .{}) orelse return null;
     const android = target.result.abi.isAndroid();
     const ios = target.result.os.tag == .ios;
@@ -3005,12 +3033,18 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     translate.addIncludePath(source.path("include"));
     if (android) Android.init(b, target).addTranslateHeaders(translate);
     // On a Mac with Xcode the SDK comes from `xcrun` (`sdl_ios.zig` adds its paths where they are needed, and Zig's own Darwin libc
-    // headers cover the host's C files). Elsewhere IOS_SDKROOT names it and its headers are added by hand.
+    // headers cover the host's C files). Elsewhere IOS_SDKROOT names it and its headers are added by hand. Only `headers_only` (the
+    // `ios-check` step of `cross`, which compiles and never links) may fall back to Zig's own Darwin headers without it.
     const ios_on_mac = ios and Ios.sdkPath(b, target) != null;
-    if (ios and !ios_on_mac) {
-        const sdk = b.graph.environ_map.get("IOS_SDKROOT") orelse @panic("Set IOS_SDKROOT to the iPhoneOS SDK");
-        translate.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
-    }
+    const ios_headers: ?std.Build.LazyPath = if (!ios or ios_on_mac)
+        null
+    else if (b.graph.environ_map.get("IOS_SDKROOT")) |sdk|
+        .{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) }
+    else if (headers_only)
+        std.Build.LazyPath.zig_lib.path(b, "libc/include/any-darwin-any")
+    else
+        @panic("Set IOS_SDKROOT to the iPhoneOS SDK");
+    if (ios_headers) |headers| translate.addSystemIncludePath(headers);
     const host = b.createModule(.{
         .root_source_file = b.path("root.zig"),
         .target = target,
@@ -3044,10 +3078,7 @@ fn addHost(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     host.addCSourceFile(.{ .file = b.path("src/gpu/image.c"), .flags = decoderCFlags(optimize) });
     host.addCSourceFile(.{ .file = b.path("src/audio/vorbis.c"), .flags = decoderCFlags(optimize) });
     host.addCSourceFile(.{ .file = b.path("src/hw_rseq.c") });
-    if (ios and !ios_on_mac) {
-        const sdk = b.graph.environ_map.get("IOS_SDKROOT").?;
-        host.addSystemIncludePath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr", "include" }) });
-    }
+    if (ios_headers) |headers| host.addSystemIncludePath(headers);
     if (!ios) {
         host.addSystemIncludePath(source.path("src/video/khronos"));
         host.addCSourceFile(.{ .file = b.path("src/vulkan_probe.c") });
