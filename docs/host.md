@@ -6492,7 +6492,8 @@ profiler) are untested on iOS: use `.ReleaseSafe`. The example's iOS apps are bu
 step). Zig compiles only what a build reaches, and the iOS-only bodies are reached only on iOS, so the check's root (`tests/ios_check.zig`)
 is an engine game whose exported SDL callbacks reach the host app, the engine plugins, the keyboard inset and the reduced-motion read,
 and it references every iOS entry point that no callback calls by itself: the share sheet, haptics, power, notifications (with
-`ios_optin.c`'s weak default beside the strong export), credentials, Game Center identity and the store. It is built twice (release,
+`ios_optin.c`'s weak default compiled beside the strong export: only compiled, since the archive is never linked, and
+`test-ios-optin` is what checks the weak and strong pairing at link time), credentials, Game Center identity and the store. It is built twice (release,
 and Debug with agent control) as an archive that is never linked. Without `IOS_SDKROOT` it uses Zig's own Darwin headers
 (`lib/libc/include/any-darwin-any`, as the text engine's iOS build does), which cover SDL's headers and the host's C files; the
 Objective-C bridge (`ios_bridge.m`) and the Swift glue need the SDK and are not compiled then. Until 0.3.0-rc.2 `cross` skipped

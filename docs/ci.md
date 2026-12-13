@@ -21,7 +21,7 @@ run in progress. A tag run is never cancelled.
 | Job | Command | Notes |
 |---|---|---|
 | `test-all` | `cd suite && zig build test-all -j4 --summary all` | Every package's tests, on Mesa lavapipe (software Vulkan). |
-| `cross` | `cd suite && zig build cross -j4 --summary all` | Compile checks for Android arm64 and x86_64, Windows and the consumer builds. libgabkit, the text engine and the SDL host (its Zig code and C files, against Zig's Darwin headers, not linked) also compile for iOS; the host's Objective-C bridge and Swift glue and the ozz probe need `IOS_SDKROOT` (macOS only) and are skipped. |
+| `cross` | `cd suite && zig build cross -j4 --summary all` | Compile checks for Android arm64 and x86_64, Windows and the consumer builds. libgabkit, the text engine and the SDL host (its Zig code and C files, against Zig's Darwin headers, not linked) also compile for iOS; the host's Objective-C bridge (`ios_bridge.m`) builds only on a Mac, through `xcrun`, and the Swift glue type-check and the ozz probe need `IOS_SDKROOT`, so all three are skipped here. |
 | `test-package` | `zig build test-package --summary all` | On `v*` tags and by hand (Run workflow). Start it on the release branch before tagging, or run it locally. Packs the release tarball and builds `templates/minimal` from it in an empty cache, so it uses the network and no cache. |
 
 `-j4` matches the four cores of a standard runner. The local `-j10` figure (cold cache under 11 GB) is the upper bound, so
