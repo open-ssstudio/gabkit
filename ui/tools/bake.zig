@@ -4,7 +4,7 @@ const cli = @import("cli.zig");
 const fonts = @import("font_catalog.zig");
 const Io = std.Io;
 
-const usage = "usage: ui-bake <dir with .ui.zon> -o out.uib [--palette p.json] [--rich-names names.zon] [--verify] [--fonts map.zon] [--emit-zig FILE] [--depfile FILE] [--material-layout NAME.layout.zon]...\n";
+const usage = "usage: ui-bake <dir with .ui.zon> -o out.uib [--palette p.json] [--rich-names names.zon] [--verify] [--fonts map.zon] [--emit-zig FILE] [--depfile FILE] [--material-layout NAME.layout.zon]... [--stats]\n";
 
 pub fn main(init: std.process.Init) !void {
     try cli.main(init, "ui-bake", run);
@@ -20,6 +20,7 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     var palette_path: ?[]const u8 = null;
     var rich_names_path: ?[]const u8 = null;
     var verify = false;
+    var stats = false;
     var font_map_path: ?[]const u8 = null;
     var zig_path: ?[]const u8 = null;
     var depfile_path: ?[]const u8 = null;
@@ -46,6 +47,8 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
             try layout_paths.append(a, args[i]);
         } else if (std.mem.eql(u8, args[i], "--verify") and !verify) {
             verify = true;
+        } else if (std.mem.eql(u8, args[i], "--stats") and !stats) {
+            stats = true;
         } else {
             try err.writeAll(usage);
             return 2;
@@ -155,7 +158,43 @@ fn run(init: std.process.Init, args: []const [:0]const u8, out: *Io.Writer, err:
     try out.print("baked {s}: {d} bytes, {d} documents, {d} nodes, {d} states, {d} component instances, {d} textures\n", .{
         args[2], bytes.len, model.documents.len, model.nodes.len, states, instances, model.textures.len,
     });
+    if (stats) try printStats(out, decoded, bytes.len, std.mem.readInt(u16, bytes[4..6], .little));
     return 0;
+}
+
+/// Where the file's bytes go: each record array of the model, the string pool, and each document's clips.
+fn printStats(out: *Io.Writer, model: ui.uib.Model, total: usize, wire_version: u16) Io.Writer.Error!void {
+    var records: usize = 0;
+    try out.print("{s:<24} {s:>8} {s:>10}\n", .{ "records", "count", "bytes" });
+    inline for (@typeInfo(ui.uib.Model).@"struct".field_names) |name| {
+        const items = @field(model, name);
+        if (@typeInfo(@TypeOf(items)) == .pointer) {
+            const size = if (comptime std.mem.eql(u8, name, "blocks"))
+                ui.uib.blockBytes(model, model.tracks)
+            else
+                ui.uib.recordBytes(items, wire_version);
+            records += size;
+            try out.print("{s:<24} {d:>8} {d:>10}\n", .{ name, items.len, size });
+        }
+    }
+    try out.print("{s:<24} {s:>8} {d:>10}\n", .{ "header, counts, strings", "", total - records });
+    try out.print("{s:<24} {s:>6} {s:>6} {s:>7} {s:>10}\n", .{ "clips by document", "clips", "tracks", "blocks", "bytes" });
+    for (model.documents) |d| {
+        const clips = d.clips(model);
+        if (clips.len == 0) continue;
+        var size = ui.uib.recordBytes(clips, wire_version);
+        var tracks: usize = 0;
+        var blocks: usize = 0;
+        for (clips) |c| {
+            const owned = c.tracks.of(ui.uib.Track, model.tracks);
+            tracks += owned.len;
+            size += ui.uib.recordBytes(owned, wire_version) + ui.uib.recordBytes(c.keys.of(ui.uib.ClipKey, model.clip_keys), wire_version) +
+                ui.uib.recordBytes(c.pivots.of(ui.uib.Pivot, model.pivots), wire_version);
+            for (owned) |t| blocks += t.blocks.len;
+            size += ui.uib.blockBytes(model, owned);
+        }
+        try out.print("{s:<24} {d:>6} {d:>6} {d:>7} {d:>10}\n", .{ d.name, clips.len, tracks, blocks, size });
+    }
 }
 
 fn conflictingPaths(err: *Io.Writer, output: []const u8, other: []const u8) Io.Writer.Error!u8 {

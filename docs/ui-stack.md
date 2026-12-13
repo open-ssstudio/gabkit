@@ -1666,7 +1666,7 @@ plays as a cue ("Cue keys" below).
 document's instance (the indices the generated bindings use), merges every block of one node and target into one track,
 sorts tracks by node then target, blocks by start and keys by time, and resolves the `from` of each tween (or marks the
 first one to capture the value at play). Every rule above fails the bake with a message that names the clip, track and
-block. The records are fixed-size and flat, with no names or pointers ([ui-bin.md](formats/ui-bin.md) v13); a document's
+block. The records are flat, with no names or pointers, and a block keeps only the fields its kind uses ([ui-bin.md](formats/ui-bin.md) v13); a document's
 clip and event names are kept beside them for the bindings and hot reload. An extending component does not inherit its
 base's clips.
 

@@ -228,6 +228,104 @@ pub const MaterialParam = struct {
     }
 };
 
+// ---- compact block records (docs/formats/ui-bin.md, "v13 clips") ------------------------------------------------------
+//
+// A block record keeps only what its kind uses: a header word (kind, ease, capture, fade, and whether it is a step), its
+// start, its duration unless it is a step, a tween's `from` unless it is a step or captures, `to`, and then a tween's
+// curve when its ease is `custom_curve`, an oscillation's `hz`, a ring's `decay` and a shake's `seed`. Values take only
+// the lanes of the block's track, which comes before the blocks in the file. The reader fills the rest as the baker
+// leaves it: zero lanes, `from = to` on a step, `curve = no_index`.
+
+const block_signature = "block{header:u32;start:f32;duration:?f32;from:?[lanes]f32;to:[lanes]f32;curve:?u32;hz:?f32;decay:?f32;seed:?u32;}";
+/// Header bits: kind 0..1, ease 2..9, capture 10, fade 11..12, step 13. The others are zero.
+const header_bits: u32 = (1 << 14) - 1;
+/// A block record has at least a header, a start and one lane of `to`.
+const min_block_size = 12;
+
+/// The lanes a track's values take: 1, 2 or 4, or a material parameter's own. Null for a `param` that names none.
+fn blockLanes(track: Track) ?usize {
+    if (track.target == .material) return (MaterialParam.of(track.param) orelse return null).lanes;
+    return switch (track.target.valueKind()) {
+        .pair => 2,
+        .color, .numbers => 4,
+        .number, .boolean => 1,
+    };
+}
+
+fn isStep(b: Block) bool {
+    return b.kind == .tween and b.duration == 0;
+}
+
+/// The block as a compact record keeps it: what `Decoder.block` gives back.
+fn keptBlock(b: Block, lanes: usize) Block {
+    var kept: Block = .{
+        .kind = b.kind,
+        .start = b.start,
+        .duration = b.duration,
+        .from = @splat(0),
+        .to = @splat(0),
+        .ease = b.ease,
+        .curve = if (b.kind == .tween and b.ease == .custom_curve) b.curve else no_index,
+        .capture = b.capture,
+        .hz = if (b.kind == .tween) 0 else b.hz,
+        .decay = if (b.kind == .ring) b.decay else 0,
+        .seed = if (b.kind == .shake) b.seed else 0,
+        .fade = b.fade,
+    };
+    @memcpy(kept.to[0..lanes], b.to[0..lanes]);
+    if (isStep(b)) {
+        kept.from = kept.to;
+    } else if (b.kind == .tween and !b.capture) @memcpy(kept.from[0..lanes], b.from[0..lanes]);
+    return kept;
+}
+
+/// Writes `blocks` in the order and lanes of the tracks that own them, which tile them. A block with a value the record
+/// would drop (a lane past its track's, a field its kind does not use) is refused.
+fn encodeBlocks(w: anytype, tracks: []const Track, blocks: []const Block) Encoder.Error!void {
+    try w.count(blocks.len);
+    var next: u64 = 0;
+    for (tracks) |track| {
+        if (track.blocks.start != next or track.blocks.end() > blocks.len) return error.InvalidModel;
+        next = track.blocks.end();
+        const lanes = blockLanes(track) orelse return error.InvalidModel;
+        for (track.blocks.of(Block, blocks)) |b| try encodeBlock(w, b, lanes);
+    }
+    if (next != blocks.len) return error.InvalidModel;
+}
+
+fn encodeBlock(w: anytype, b: Block, lanes: usize) Encoder.Error!void {
+    if (!std.meta.eql(keptBlock(b, lanes), b)) return error.InvalidModel;
+    const step = isStep(b);
+    try w.word(@as(u32, @intFromEnum(b.kind)) | @as(u32, @intFromEnum(b.ease)) << 2 | @as(u32, @intFromBool(b.capture)) << 10 |
+        @as(u32, @intFromEnum(b.fade)) << 11 | @as(u32, @intFromBool(step)) << 13);
+    try w.word(@bitCast(b.start));
+    if (!step) try w.word(@bitCast(b.duration));
+    if (b.kind == .tween and !step and !b.capture) for (b.from[0..lanes]) |v| try w.word(@bitCast(v));
+    for (b.to[0..lanes]) |v| try w.word(@bitCast(v));
+    switch (b.kind) {
+        .tween => if (b.ease == .custom_curve) try w.word(b.curve),
+        .ring => {
+            try w.word(@bitCast(b.hz));
+            try w.word(@bitCast(b.decay));
+        },
+        .shake => {
+            try w.word(@bitCast(b.hz));
+            try w.word(b.seed);
+        },
+        .wobble => try w.word(@bitCast(b.hz)),
+    }
+}
+
+/// The bytes the blocks of `tracks` take in a file, for size reports (`ui-bake --stats`).
+pub fn blockBytes(model: Model, tracks: []const Track) usize {
+    var size: RecordSize = .{ .wire_version = clip_version };
+    for (tracks) |track| {
+        const lanes = blockLanes(track) orelse continue;
+        for (track.blocks.of(Block, model.blocks)) |b| encodeBlock(&size, b, lanes) catch {};
+    }
+    return size.bytes;
+}
+
 pub const RichCatalog = struct {
     styles: []const text.StyleId = &.{},
     fx: []const u16 = &.{},
@@ -361,7 +459,13 @@ fn encodeValue(w: anytype, v: anytype) Encoder.Error!void {
             inline for (info.field_names) |field| {
                 if ((T != schema.Node or !skipNodeField(field)) and
                     (T != Model or !std.mem.eql(u8, field, "rich_catalog")) and
-                    w.wire_version >= fieldVersion(T, field)) try encodeValue(w, @field(v, field));
+                    w.wire_version >= fieldVersion(T, field))
+                {
+                    if (T == Model and comptime std.mem.eql(u8, field, "blocks"))
+                        try encodeBlocks(w, v.tracks, v.blocks)
+                    else
+                        try encodeValue(w, @field(v, field));
+                }
             }
         },
         .@"union" => switch (v) {
@@ -393,6 +497,36 @@ const DecodedSize = struct {
         size.bytes +|= 8 +| value.len;
     }
 };
+
+/// Counts the record bytes a value takes in a file, each string as its 8-byte reference (the pool is shared).
+const RecordSize = struct {
+    bytes: usize = 0,
+    wire_version: u16,
+
+    fn blob(size: *RecordSize, bytes: []const u8) Encoder.Error!void {
+        size.bytes += 4 + bytes.len + (4 - bytes.len % 4) % 4;
+    }
+
+    fn word(size: *RecordSize, _: u32) Encoder.Error!void {
+        size.bytes += 4;
+    }
+
+    fn count(size: *RecordSize, _: usize) Encoder.Error!void {
+        size.bytes += 4;
+    }
+
+    fn string(size: *RecordSize, _: []const u8) Encoder.Error!void {
+        size.bytes += 8;
+    }
+};
+
+/// The bytes the records of one of the model's arrays take in a file of `wire_version` (`fileVersion`), without the
+/// count before them and without the string pool. For size reports (`ui-bake --stats`).
+pub fn recordBytes(items: anytype, wire_version: u16) usize {
+    var size: RecordSize = .{ .wire_version = wire_version };
+    for (items) |item| encodeValue(&size, item) catch unreachable;
+    return size.bytes;
+}
 
 fn fieldVersion(comptime T: type, comptime name: []const u8) u16 {
     if (T == schema.Transition and std.mem.eql(u8, name, "clip")) return clip_version;
@@ -458,6 +592,7 @@ fn signature(comptime T: type, comptime wire_version: u16) []const u8 {
     if (T == schema.String.BakedRich) return "{key:?string;wire:blob;}";
 
     if (T == []const u8) return "string;";
+    if (T == Block) return block_signature;
     // The ease tag list grows with gk_motion. A blob stores the numeric value and the reader checks it is named.
     if (T == motion.Ease) return "u8;";
     return switch (@typeInfo(T)) {
@@ -514,7 +649,7 @@ comptime {
 const mask_schema_id: u64 = 0xe49465153f3ef9ee;
 const view3d_schema_id: u64 = 0x132195791c8b3edd;
 const fill_schema_id: u64 = 0x4e52df830a198fa3;
-const clip_schema_id: u64 = 0x2b1b3f88a95ce74e;
+const clip_schema_id: u64 = 0xbc35c3a73d9a58d3;
 comptime {
     if (version != clip_version) @compileError("pin the schema id of the new wire version");
 }
@@ -848,6 +983,69 @@ const Decoder = struct {
         return s;
     }
 
+    /// The model's blocks, read in the order and lanes of `tracks`, which must tile them.
+    fn blocks(r: *Decoder, tracks: []const Track) ReadError![]const Block {
+        const n = try r.word();
+        if (n > (r.records.len - r.pos) / min_block_size) return error.BadUiBinary;
+        const out = try r.arena.alloc(Block, n);
+        var next: u64 = 0;
+        for (tracks) |track| {
+            if (track.blocks.start != next or track.blocks.end() > n) return error.BadUiBinary;
+            next = track.blocks.end();
+            const lanes = blockLanes(track) orelse return error.BadUiBinary;
+            for (out[track.blocks.start..][0..track.blocks.len]) |*b| b.* = try r.block(lanes);
+        }
+        if (next != n) return error.BadUiBinary;
+        return out;
+    }
+
+    fn block(r: *Decoder, lanes: usize) ReadError!Block {
+        const header = try r.word();
+        if (header & ~header_bits != 0) return error.BadUiBinary;
+        const kind: BlockKind = @enumFromInt(header & 3);
+        const step = header >> 13 & 1 != 0;
+        if (step and kind != .tween) return error.BadUiBinary;
+        var b: Block = .{
+            .kind = kind,
+            .start = try r.value(f32),
+            .duration = 0,
+            .from = @splat(0),
+            .to = @splat(0),
+            .ease = @enumFromInt(@as(u8, @truncate(header >> 2))),
+            .curve = no_index,
+            .capture = header >> 10 & 1 != 0,
+            .hz = 0,
+            .decay = 0,
+            .seed = 0,
+            .fade = std.enums.fromInt(schema.ClipWobble.Fade, header >> 11 & 3) orelse return error.BadUiBinary,
+        };
+        if (!step) {
+            b.duration = try r.value(f32);
+            // A zero-length tween is written as a step.
+            if (kind == .tween and b.duration == 0) return error.BadUiBinary;
+        }
+        if (kind == .tween and !step and !b.capture) for (b.from[0..lanes]) |*v| {
+            v.* = try r.value(f32);
+        };
+        for (b.to[0..lanes]) |*v| v.* = try r.value(f32);
+        if (step) b.from = b.to;
+        switch (kind) {
+            .tween => if (b.ease == .custom_curve) {
+                b.curve = try r.word();
+            },
+            .ring => {
+                b.hz = try r.value(f32);
+                b.decay = try r.value(f32);
+            },
+            .shake => {
+                b.hz = try r.value(f32);
+                b.seed = try r.word();
+            },
+            .wobble => b.hz = try r.value(f32),
+        }
+        return b;
+    }
+
     fn value(r: *Decoder, comptime T: type) ReadError!T {
         if (T == []const u8) return r.string();
         if (T == schema.String) {
@@ -935,6 +1133,8 @@ const Decoder = struct {
                 inline for (info.field_names, info.field_types) |field, Field| {
                     @field(out, field) = if (T == schema.Node and skipNodeField(field))
                         info.field_attrs[std.meta.fieldIndex(T, field).?].defaultValue(Field).?
+                    else if (comptime T == Model and std.mem.eql(u8, field, "blocks"))
+                        if (r.wire_version < clip_version) &.{} else try r.blocks(out.tracks)
                     else if (comptime T == schema.Node and std.mem.eql(u8, field, "rotation"))
                         if (r.wire_version < 4) 0 else try r.value(Field)
                     else if (comptime T == schema.Text and std.mem.eql(u8, field, "shrink"))
@@ -3304,4 +3504,61 @@ test "a blob whose documents with clips instantiate too many nodes in all is rej
     const bytes = try write(gpa, over);
     defer gpa.free(bytes);
     try std.testing.expectError(error.BadUiBinary, read(gpa, a, bytes));
+}
+
+test "a block record keeps only what its kind uses, and the reader refuses forged headers and counts" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const blocks = [_]Block{
+        .{ .kind = .ring, .start = 0, .duration = 1, .from = @splat(0), .to = .{ 3, 0, 0, 0 }, .ease = .unset, .curve = no_index, .capture = false, .hz = 2, .decay = 0.1, .seed = 0, .fade = .none },
+        .{ .kind = .tween, .start = 0, .duration = 0.5, .from = .{ -2, 0, 0, 0 }, .to = .{ 5, 0, 0, 0 }, .ease = .linear, .curve = no_index, .capture = false, .hz = 0, .decay = 0, .seed = 0, .fade = .none },
+        .{ .kind = .tween, .start = 0.6, .duration = 0, .from = .{ 7, 0, 0, 0 }, .to = .{ 7, 0, 0, 0 }, .ease = .linear, .curve = no_index, .capture = false, .hz = 0, .decay = 0, .seed = 0, .fade = .none },
+    };
+    const model: Model = .{
+        .textures = &.{},
+        .documents = &.{.{ .name = "S", .kind = .screen, .canvas = null, .base = null, .root = 0, .exposes = &.{}, .states = &.{}, .behaviors = &.{}, .clip_names = &.{"c"} }},
+        .nodes = &.{.{ .end = 1, .component = null, .local = .{ .name = "R" } }},
+        .clips = &.{.{ .length = 1, .loop = false, .then = no_index, .reduced = no_index, .tracks = .{ .len = 1 }, .keys = .{}, .pivots = .{} }},
+        .tracks = &.{.{ .node = 0, .target = .offset_x, .blocks = .{ .len = blocks.len } }},
+        .blocks = &blocks,
+    };
+    const good = try write(gpa, model);
+    defer gpa.free(good);
+    try std.testing.expectEqualDeep(model.blocks, (try read(gpa, arena.allocator(), good)).blocks);
+    // A ring is 6 words, a tween 5 (one lane each of from and to) and a step 3.
+    try std.testing.expectEqual(@as(usize, 56), blockBytes(model, model.tracks));
+
+    // The blocks follow the tracks; the count of blocks is the word before them.
+    var size: RecordSize = .{ .wire_version = clip_version };
+    try encodeValue(&size, model.rich_catalog);
+    inline for (.{ "textures", "documents", "nodes", "clips", "tracks" }) |field| try encodeValue(&size, @field(model, field));
+    const at = header_size + size.bytes + 4;
+    const tween = at + 24;
+    const Case = struct { pos: usize, word: u32 };
+    const cases = [_]Case{
+        .{ .pos = at, .word = get(u32, good, at) | 1 << 20 }, // a header bit past the known ones
+        .{ .pos = at, .word = get(u32, good, at) | 1 << 13 }, // a ring marked as a step
+        .{ .pos = at, .word = get(u32, good, at) | 3 << 11 }, // a fade that does not exist
+        .{ .pos = tween + 8, .word = 0 }, // a tween of no length not written as a step
+        .{ .pos = at - 4, .word = 4 }, // more blocks than the tracks own
+        .{ .pos = at - 4, .word = 2 }, // fewer
+    };
+    for (cases) |case| {
+        const bytes = try gpa.dupe(u8, good);
+        defer gpa.free(bytes);
+        put(u32, bytes, case.pos, case.word);
+        refreshHash(bytes);
+        try std.testing.expectError(error.BadUiBinary, read(gpa, arena.allocator(), bytes));
+    }
+
+    // A value the record would drop cannot be written.
+    var lossy = blocks;
+    lossy[1].hz = 1;
+    var forged = model;
+    forged.blocks = &lossy;
+    try std.testing.expectError(error.InvalidModel, write(gpa, forged));
+    lossy = blocks;
+    lossy[2].to[1] = 1;
+    try std.testing.expectError(error.InvalidModel, write(gpa, forged));
 }

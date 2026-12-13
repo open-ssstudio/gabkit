@@ -731,7 +731,12 @@ test "the reader rejects forged clip records" {
         model.blocks = m.blocks;
         model.clip_keys = m.keys;
         model.pivots = m.pivots;
-        const bytes = try uib.write(gpa, model);
+        // The compact block records follow the tracks, so a model whose tracks do not tile the blocks in order, or whose
+        // blocks have values past their track's lanes, cannot be written at all.
+        const bytes = uib.write(gpa, model) catch |err| {
+            try std.testing.expectEqual(error.InvalidModel, err);
+            continue;
+        };
         defer gpa.free(bytes);
         _ = uib.read(gpa, a, bytes) catch |err| {
             try std.testing.expectEqual(error.BadUiBinary, err);
